@@ -13,7 +13,7 @@ Based on VODKA v0.7.0.
 - Added **Pre-Flight VRAM Check** on the Play page (reporting background VRAM-heavy apps with safe close actions), a **Total Playtime** tracker, **Save Profiles** with atomic swap and rollback, **Display Monitor** selection (`LARP_MONITOR`), a **Quick-Play Desktop Shortcut** (`--play`), and a **PC Setup** MMCSS audio service check.
 - Upgraded the **F9 performance overlay** with 4-corner placement (`LARP_PERF_OVERLAY_POS`), translucent background opacity (`25%–100%` via `LARP_PERF_OVERLAY_OPACITY`, keeping text and bars crisp, configurable in **Settings → Graphics** and **F10 → Picture**), and live GPU/CPU temperature readouts.
 - Added automatic local `.jpg` export of in-game Phone Camera and Photo Mode shots to `<data_dir>\7952987A\Photos` (with existing-photo backfill, an **Open Photos Folder** button in **Settings → Game & Paths**, and `LARP_PHOTO_EXPORT=0` opt-out) along with the 2-byte ultrawide phone-photo aspect-ratio fix.
-- Switched default launcher accents to purple and removed the Fluxer link button.
+- Switched default launcher accents to purple and removed the Fluxer and Ko-fi sidebar link buttons.
 
 ### Stability and performance
 - Extended the game-thread CPU priority cap to 16-thread CPUs for steadier frame pacing.
