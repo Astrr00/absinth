@@ -126,9 +126,18 @@ pub struct LaunchOptions {
     pub mfg_unlocker: PathBuf,
     /// Start the game when a shader preparation started in the launcher succeeds (the frontend starts it).
     pub play_after_shaders: bool,
+    /// Optional ID of the currently applied one-click graphics profile.
+    pub active_graphics_profile: Option<String>,
+    /// Optional Xbox-style chime when an achievement unlocks in-game (`LARP_ACHIEVEMENT_SOUND`).
+    #[serde(default = "default_true")]
+    pub achievement_sound: bool,
     /// Custom environment variables (Settings -> Advanced), one `KEY=VALUE` line each, as typed:
     /// `#` comments and blank lines are kept. Checked by [`custom_env`].
     pub custom_env: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for LaunchOptions {
@@ -177,6 +186,8 @@ impl Default for LaunchOptions {
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
             play_after_shaders: false,
+            active_graphics_profile: None,
+            achievement_sound: true,
             custom_env: Vec::new(),
         }
     }
@@ -635,6 +646,13 @@ impl Config {
             "Mip bias must be a finite number"
         );
         ensure!(
+            options
+                .active_graphics_profile
+                .as_deref()
+                .is_none_or(|id| !id.contains(['\0', '\r', '\n']) && id.chars().count() <= 128),
+            "Invalid graphics profile selection"
+        );
+        ensure!(
             matches!(options.anisotropy.as_str(), "default" | "2" | "4" | "8" | "16"),
             "Choose Default, 2×, 4×, 8× or 16× for anisotropic filtering."
         );
@@ -688,7 +706,7 @@ pub fn absolute(path: &Path) -> Result<PathBuf> {
     Ok(path.to_owned())
 }
 
-fn is_in_source_tree(path: &Path) -> bool {
+pub(crate) fn is_in_source_tree(path: &Path) -> bool {
     path.ancestors().any(|dir| dir.join(".larp-root").is_file())
 }
 
@@ -1404,5 +1422,31 @@ mod tests {
         assert_eq!(saved["launch"]["frameGenerationUi"], true);
         let restored: Config = serde_json::from_value(saved).unwrap();
         assert!(restored.launch.frame_generation_ui);
+    }
+
+    #[test]
+    fn achievement_sound_defaults_enabled_and_active_graphics_profile_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        fs::write(&path, r#"{"launch":{"console":"series-s"}}"#).unwrap();
+        let mut config = Config::load(dir.path()).unwrap();
+        assert!(config.launch.achievement_sound);
+        assert_eq!(config.launch.active_graphics_profile, None);
+
+        config.launch.achievement_sound = false;
+        config.launch.active_graphics_profile = Some("8gb-smooth".into());
+        config.save(dir.path()).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["launch"]["achievementSound"], false);
+        assert_eq!(saved["launch"]["activeGraphicsProfile"], "8gb-smooth");
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+
+        let mut bad_ctrl = config.clone();
+        bad_ctrl.launch.active_graphics_profile = Some("bad\nprofile".into());
+        assert!(bad_ctrl.validate().is_err());
+
+        let mut bad_len = config.clone();
+        bad_len.launch.active_graphics_profile = Some("x".repeat(129));
+        assert!(bad_len.validate().is_err());
     }
 }

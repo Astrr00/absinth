@@ -14,7 +14,7 @@ export type Language =
   | 'pl'
   | 'tr'
   | 'ko'
-export type Tab = 'Play' | 'Achievements' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Console'
+export type Tab = 'Play' | 'Achievements' | 'Photos' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
@@ -77,6 +77,8 @@ export interface LaunchOptions {
   useMfgUnlocker: boolean
   mfgUnlocker: string
   playAfterShaders: boolean
+  achievementSound: boolean
+  activeGraphicsProfile?: string | null
   /** Settings -> Advanced -> Environment variables, one KEY=VALUE line each, comments kept. */
   customEnv: string[]
 }
@@ -331,4 +333,80 @@ export interface PhotosFolderInfo {
 
 export interface ShortcutResult {
   path: string
+}
+
+export interface PhotoItem {
+  fileName: string
+  sizeBytes: number
+  width: number | null
+  height: number | null
+  modifiedAt: number
+  createdAt: number | null
+}
+
+export interface PhotosPayload {
+  folder: string
+  photos: PhotoItem[]
+}
+
+export interface SessionSettingsSnapshot {
+  console: string
+  resolution: string
+  ultrawide: boolean
+  upscaler: string
+  upscalerMode: string
+  frameGeneration: string
+  displaySync: string
+  textureDetail: string
+  profileName: string | null
+}
+
+export interface SessionRecord {
+  id: string
+  pid: number
+  startedAt: number
+  endedAt: number
+  durationSecs: number
+  frames: number
+  avgFps: number
+  avgFrameMs: number | null
+  low1Fps: number | null
+  low01Fps: number | null
+  p95Ms: number | null
+  p95Fps: number | null
+  p99Ms: number | null
+  p99Fps: number | null
+  hitchCount: number
+  vramPeakMb: number | null
+  settings: SessionSettingsSnapshot
+}
+
+export interface ProfileLaunchOverrides {
+  console?: string | null
+  resolution?: string | null
+  ultrawide?: boolean | null
+  anisotropy?: string | null
+  dlssPreset?: string | null
+  dlssInt8?: string | null
+  autoMipBias?: boolean | null
+  mipBias?: number | null
+  useMfgUnlocker?: boolean | null
+  frameGenerationUi?: boolean | null
+  asyncCompute?: boolean | null
+}
+
+export interface GraphicsProfile {
+  id: string
+  name: string
+  builtin: boolean
+  createdAt: number | null
+  launch: ProfileLaunchOverrides
+  settings: Values
+}
+
+export interface AppliedGraphicsProfile {
+  profileId: string
+  profileName: string
+  launch: LaunchOptions
+  settings: Values
 }

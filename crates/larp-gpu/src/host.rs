@@ -15022,8 +15022,10 @@ impl Meter {
         };
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            let is_hitch = thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active();
+            crate::session_perf::record_frame(dt_us, is_hitch);
             self.intervals.push(dt_us);
-            if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
+            if is_hitch {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
                 tracing::warn!(
@@ -15049,6 +15051,10 @@ impl Meter {
                     "hitch: frame interval exceeded threshold"
                 );
             }
+        } else if let Some(host) = host()
+            && let Some([own, _]) = host.video_memory_groups()
+        {
+            crate::session_perf::record_vram_bytes(own[1]);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -15067,6 +15073,12 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        if let Some(host) = host()
+            && let Some([own, _]) = host.video_memory_groups()
+        {
+            crate::session_perf::record_vram_bytes(own[1]);
+        }
+        crate::session_perf::maybe_flush_periodic();
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();

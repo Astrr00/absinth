@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0 - Photo gallery, session performance history, graphics profiles & pipeline speedups
+
+### Absinth launcher features
+- Added a dedicated **Photos** gallery tab for auto-exported in-game `.jpg` photos (`<data_dir>\7952987A\Photos`) with pure-Rust image metadata parsing (JPEG/PNG/BMP/WebP), resolution/date/size display, fullscreen lightbox (`ArrowLeft`/`ArrowRight`/`Escape`), clipboard copy (with Win32 `CF_HDROP` fallback), and two-step confirmed delete with path-traversal and symlink protection.
+- Added **Session Performance History**: records a 100 µs frame-time histogram and 1/s DXGI VRAM peak independently of the F9 overlay (`session-latest.json`), keeps up to 100 sessions in `session-history.json` with live launcher updates, displays **Avg FPS**, **1% Low**, **0.1% Low**, **p95**, **p99**, **Hitch Count**, and **VRAM Peak (MB)**, and includes a **Baseline (A) vs. Target (B)** comparison view.
+- Added **One-Click Graphics Profiles** with built-in starter presets (**8 GB Smooth**, **Max Visual Quality**, **Balanced VRR + FG**) that preserve your resolution and ultrawide settings, plus custom profile saving, renaming, deleting, and clean switching.
+- Enhanced **Achievements** with an optional Xbox-style unlock chime (`LARP_ACHIEVEMENT_SOUND`, runtime-only without rebuilding pipelines, plus **Unlock sound** toggle and **Test sound** preview) and JSON progress export/backup and restore (with automatic `.bak` backup).
+- Translated all new UI strings across all 12 launcher locales while keeping the purple `#9d4edd` theme and Absinth branding.
+
+### Pipeline, stutter and shader optimizations
+- Cached runtime compute pipelines during Balanced and Full shader preparation (`#1780`).
+- Reduced per-draw and upload CPU overhead by avoiding atomic writes on repeated title pipeline binds (`#1777`), short-circuiting heap upload scans on proven pending overlap (`#1776`), and skipping draw-history locking for already persisted pipeline keys (`#1786`).
+- Improved pipeline worker memory recovery during startup (`#1768`), queue contention accounting for bounded pipeline waits (`#1762`), targeted quad/mesh/pixel pipeline preloading (`#1767`, `#1778`, `#1785` / `LARP_PRELOAD_MESH_PAIRS`), and long-stall pipeline diagnostics (`#1779`).
+- Added transitive shader finiteness analysis (`#1795`) to remove redundant `legacy_mul` NaN/Inf guards in heavy G-buffer shaders while preserving NaN/Inf safety. *(Triggers a one-time CPU shader re-translation on first shader prep.)*
+
 ## 0.3.0 - Ultrawide map fix, weather/time controls, clouds, RT & streaming speedups
 
 ### Ultrawide, graphics, weather and HDR

@@ -371,6 +371,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_WEATHER_FIX",
     "LARP_RAIN_FIX",
     "LARP_DISCORD_RPC",
+    "LARP_ACHIEVEMENT_SOUND",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
     "LARP_DS_TRIGGER_STRENGTH",
@@ -645,6 +646,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if !launch.discord_rpc {
         child.env("LARP_DISCORD_RPC", "0");
     }
+    child.env(
+        "LARP_ACHIEVEMENT_SOUND",
+        if launch.achievement_sound { "1" } else { "0" },
+    );
     // GPU crash diagnostics: the engine's device-removed data (DRED) switch,
     // set only when on. Not managed: a `LARP_D3D12_DRED` a user set by hand
     // is a diagnostic override and still reaches the game with this off.
@@ -989,6 +994,7 @@ struct RunReport {
     unknown_prepare: bool,
     compatibility_mode: bool,
     diagnostics: Diagnostics,
+    stdout_perf: Option<crate::session_history::ParsedPerfMetrics>,
 }
 
 struct Output {
@@ -1117,6 +1123,23 @@ impl Runner {
                     Ok(None) => {}
                     Err(error) => {
                         output.note(format!("Could not save playtime: {error:#}"));
+                    }
+                }
+                match crate::session_history::record_session_for(
+                    &config,
+                    &base_dir,
+                    report.pid,
+                    report.started,
+                    ended_at,
+                    report.elapsed_secs,
+                    report.stdout_perf.clone(),
+                ) {
+                    Ok(Some(history)) => {
+                        let _ = output.app.emit("session-history-updated", &history);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        output.note(format!("Could not save session history: {error:#}"));
                     }
                 }
             }
@@ -1293,6 +1316,7 @@ impl Runner {
         thread::spawn(move || read_lines(stderr, "stderr", error_send));
         let mut unknown_prepare = false;
         let mut diagnostics = Diagnostics::default();
+        let mut perf_collector = crate::session_history::StdoutPerfCollector::default();
         let mut exit = None;
         let mut elapsed_secs = 0u64;
         let mut disconnected = false;
@@ -1318,6 +1342,9 @@ impl Runner {
             for line in &lines {
                 let lower = line.text.to_ascii_lowercase();
                 diagnostics.observe(line, &lower);
+                if output.status.kind == Kind::Play {
+                    perf_collector.observe_line(&line.text, pid);
+                }
                 unknown_prepare |= unsupported_preparation(&lower);
                 if output.status.kind == Kind::Shaders {
                     if let Some((done, total)) = progress(&line.text) {
@@ -1357,6 +1384,9 @@ impl Runner {
             }
         }
         self.active.lock().unwrap().child = None;
+        let stdout_perf = (output.status.kind == Kind::Play)
+            .then(|| perf_collector.into_metrics())
+            .flatten();
         Ok(RunReport {
             exit: exit.unwrap(),
             pid,
@@ -1365,6 +1395,7 @@ impl Runner {
             unknown_prepare,
             compatibility_mode: false,
             diagnostics,
+            stdout_perf,
         })
     }
 }
@@ -1965,6 +1996,7 @@ mod tests {
             unknown_prepare: false,
             compatibility_mode: false,
             diagnostics: diagnostics(&[PIECES]),
+            stdout_perf: None,
         };
         let diagnose = || diagnose_exit(Kind::Play, &report, temp.path(), Path::new(""));
         let log = data.join("crashes.log");
@@ -2891,5 +2923,42 @@ mod tests {
         assert_eq!(launch_env(&child, "LARP_PERF_OVERLAY_POS"), Some("top-right".into()));
         assert_eq!(launch_env(&child, "LARP_PERF_OVERLAY_OPACITY"), Some("45".into()));
         assert_eq!(launch_env(&child, "LARP_PHOTO_EXPORT"), Some("0".into()));
+    }
+
+    #[test]
+    fn play_sets_achievement_sound_env_for_play_only() {
+        assert!(is_managed_larp_env("LARP_ACHIEVEMENT_SOUND"));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("absinth.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let launch_env = |child: &Command, name: &str| {
+            child
+                .get_envs()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .and_then(|(_, value)| value.map(|v| v.to_owned()))
+        };
+
+        for enabled in [true, false] {
+            config.launch.achievement_sound = enabled;
+            let expected = if enabled { "1" } else { "0" };
+            let play = prepare_command(&config, &root, Kind::Play).unwrap();
+            assert_eq!(launch_env(&play, "LARP_ACHIEVEMENT_SOUND"), Some(expected.into()));
+
+            let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
+            assert_eq!(launch_env(&shaders, "LARP_ACHIEVEMENT_SOUND"), None);
+        }
     }
 }

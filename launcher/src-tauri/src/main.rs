@@ -4,14 +4,17 @@ mod achievements;
 mod bindings;
 mod config;
 mod cpu;
+mod graphics_profiles;
 mod hardware;
 mod mods;
 mod pcsetup;
+mod photos;
 mod playtime;
 mod process;
 mod runtimes;
 mod save_import;
 mod save_profiles;
+mod session_history;
 mod settings;
 mod shortcut;
 mod updater;
@@ -243,6 +246,33 @@ fn achievements_status(data_dir: PathBuf) -> Reply<achievements::AchievementsPay
         config::data_dir(&data_dir).unwrap_or(data_dir)
     };
     reply(achievements::status(&resolved))
+}
+
+#[tauri::command]
+fn export_achievements(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    destination: PathBuf,
+) -> Reply<()> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(achievements::export_to(&state.base, &data_dir, &destination))
+}
+
+#[tauri::command]
+fn import_achievements(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    source: PathBuf,
+) -> Reply<achievements::AchievementsPayload> {
+    let _operation = state
+        .operations
+        .try_lock()
+        .map_err(|_| "Another launcher operation is in progress".to_owned())?;
+    let _settings = settings_write(&state.settings_io)?;
+    if state.runner.busy() || vram_check::is_game_process_running() {
+        return Err("Close Absinth before restoring achievements.".into());
+    }
+    reply(achievements::import_from(&data_dir, &source))
 }
 
 #[tauri::command]
@@ -665,6 +695,130 @@ fn open_photos_folder(state: State<'_, Launcher>, config: Config) -> Reply<Photo
 }
 
 #[tauri::command]
+fn list_photos(state: State<'_, Launcher>, config: Config) -> Reply<photos::PhotosPayload> {
+    reply(photos::list(&config.paths.data_dir, &state.base))
+}
+
+#[tauri::command]
+fn read_photo(
+    state: State<'_, Launcher>,
+    config: Config,
+    file_name: String,
+) -> Reply<tauri::ipc::Response> {
+    reply(
+        photos::read(&config.paths.data_dir, &state.base, &file_name)
+            .map(tauri::ipc::Response::new),
+    )
+}
+
+#[tauri::command]
+fn copy_photo(state: State<'_, Launcher>, config: Config, file_name: String) -> Reply<()> {
+    reply(photos::copy_to_clipboard(
+        &config.paths.data_dir,
+        &state.base,
+        &file_name,
+    ))
+}
+
+#[tauri::command]
+fn delete_photo(
+    state: State<'_, Launcher>,
+    config: Config,
+    file_name: String,
+) -> Reply<photos::PhotosPayload> {
+    reply(photos::delete(
+        &config.paths.data_dir,
+        &state.base,
+        &file_name,
+    ))
+}
+
+#[tauri::command]
+fn session_history_list(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<Vec<session_history::SessionRecord>> {
+    reply(session_history::load_for(
+        &config.paths.data_dir,
+        &state.base,
+    ))
+}
+
+#[tauri::command]
+fn session_history_clear(state: State<'_, Launcher>, config: Config) -> Reply<()> {
+    let _lock = settings_write(&state.settings_io)?;
+    reply(session_history::clear_for(
+        &config.paths.data_dir,
+        &state.base,
+    ))
+}
+
+#[tauri::command]
+fn graphics_profiles_list(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<Vec<graphics_profiles::GraphicsProfile>> {
+    reply(graphics_profiles::list(
+        &config.paths.data_dir,
+        &state.base,
+    ))
+}
+
+#[tauri::command]
+fn graphics_profile_save(
+    state: State<'_, Launcher>,
+    config: Config,
+    name: String,
+    settings: Values,
+    include_display: bool,
+) -> Reply<Vec<graphics_profiles::GraphicsProfile>> {
+    let _lock = settings_write(&state.settings_io)?;
+    reply(graphics_profiles::save(
+        &state.base,
+        &config,
+        name,
+        settings,
+        include_display,
+    ))
+}
+
+#[tauri::command]
+fn graphics_profile_apply(
+    state: State<'_, Launcher>,
+    config: Config,
+    id: String,
+) -> Reply<graphics_profiles::AppliedGraphicsProfile> {
+    let _lock = settings_write(&state.settings_io)?;
+    reply(graphics_profiles::apply(&state.base, &config, &id))
+}
+
+#[tauri::command]
+fn graphics_profile_delete(
+    state: State<'_, Launcher>,
+    config: Config,
+    id: String,
+) -> Reply<Vec<graphics_profiles::GraphicsProfile>> {
+    let _lock = settings_write(&state.settings_io)?;
+    reply(graphics_profiles::delete(&state.base, &config, &id))
+}
+
+#[tauri::command]
+fn graphics_profile_rename(
+    state: State<'_, Launcher>,
+    config: Config,
+    id: String,
+    new_name: String,
+) -> Reply<Vec<graphics_profiles::GraphicsProfile>> {
+    let _lock = settings_write(&state.settings_io)?;
+    reply(graphics_profiles::rename(
+        &state.base,
+        &config,
+        &id,
+        new_name,
+    ))
+}
+
+#[tauri::command]
 fn open_cache(path: PathBuf) -> Reply<()> {
     reply((|| {
         validate_path("cacheDir", &path)?;
@@ -823,6 +977,8 @@ fn main() {
             save_window_state,
             load_settings,
             achievements_status,
+            export_achievements,
+            import_achievements,
             save_settings,
             load_bindings,
             save_bindings,
@@ -838,6 +994,17 @@ fn main() {
             open_logs,
             open_cache,
             open_photos_folder,
+            list_photos,
+            read_photo,
+            copy_photo,
+            delete_photo,
+            session_history_list,
+            session_history_clear,
+            graphics_profiles_list,
+            graphics_profile_save,
+            graphics_profile_apply,
+            graphics_profile_delete,
+            graphics_profile_rename,
             list_mods,
             check_mods_dir,
             toggle_mod,

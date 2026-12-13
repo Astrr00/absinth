@@ -1,17 +1,22 @@
 import { runtimePlan, vendor } from './runtimePlan'
 import { updateFrameMetrics } from './frameMetrics'
-import { renderAchievements, renderAchievementsList, type AchievementsViewState } from './achievements'
+import { playAchievementChime, renderAchievements, renderAchievementsList, type AchievementsViewState } from './achievements'
+import { clearAllPhotoUrls, copyPhotoToClipboard, photoCacheKey, photoMimeType, renderPhotos, revokeStalePhotoUrls, type PhotoCacheEntry, type PhotosViewState } from './photos'
+import { renderSessionHistoryCard, type SessionHistoryViewState } from './sessionHistory'
+import { graphicsProfileDisplayName, renderGraphicsProfilesSection, renderQuickGraphicsProfiles } from './graphicsProfiles'
 import { renderMods, type ModChange, type ModList } from './mods'
 import { refreshHint, vramHint, vramTight, type HintSettings } from './settingsHints'
 import { parseCustomEnv, type CustomEnvProblem } from './customEnv'
 import { ShaderStats } from './shaderStats'
 import './achievements.css'
+import './photos.css'
+import './sessionHistory.css'
 import './mods.css'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open, save } from '@tauri-apps/plugin-dialog'
 import {
   advancedEngineFields,
   allowsNative,
@@ -69,6 +74,7 @@ import {
 import type {
   AchievementFilter,
   AchievementsPayload,
+  AppliedGraphicsProfile,
   AutoCenterMode,
   Bindings,
   BindingsPayload,
@@ -77,6 +83,7 @@ import type {
   Config,
   Definition,
   DisplayInfo,
+  GraphicsProfile,
   Hardware,
   LaunchOptions,
   LiveTelemetry,
@@ -87,6 +94,7 @@ import type {
   PathCheckState,
   Paths,
   PhotosFolderInfo,
+  PhotosPayload,
   PlaytimeStats,
   PresetId,
   ProcessKind,
@@ -96,6 +104,7 @@ import type {
   SaveProfileInfo,
   SaveProfilesList,
   SaveSource,
+  SessionRecord,
   SetupCheck,
   SettingsTab,
   ShortcutResult,
@@ -116,6 +125,7 @@ import './shell.css'
 const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Play', label: 'Play', icon: icons.play },
   { id: 'Achievements', label: 'Achievements', icon: icons.trophy },
+  { id: 'Photos', label: 'Photos', icon: icons.photos },
   { id: 'Setup', label: 'PC Setup', icon: icons.setup },
   { id: 'Settings', label: 'Settings', icon: icons.settings },
   { id: 'Mods', label: 'Mods', icon: icons.mods },
@@ -343,7 +353,29 @@ let achievementsRequest = 0
 let achievementFilter: AchievementFilter = 'all'
 let achievementQuery = ''
 let achievementShowSecrets = false
+let achievementsBackupBusy = false
 const achievementPeeked = new Set<number>()
+
+let photosPayload: PhotosPayload | null = null
+let photosLoading = false
+let photosRequest = 0
+let photoLoadGeneration = 0
+let photoBusyFile: string | null = null
+let photoConfirmDelete: string | null = null
+let photoLightboxFile: string | null = null
+const photoCache = new Map<string, PhotoCacheEntry>()
+
+let sessionHistory: SessionRecord[] = []
+let sessionHistoryRequest = 0
+let sessionHistoryCompareOpen = false
+let sessionHistoryBaseId: string | null = null
+let sessionHistoryTargetId: string | null = null
+let sessionHistoryConfirmClear = false
+let sessionHistoryBusy = false
+
+let graphicsProfiles: GraphicsProfile[] = []
+let graphicsProfilesRequest = 0
+let graphicsProfilesBusy = false
 
 function achievementViewState(): AchievementsViewState {
   return {
@@ -351,7 +383,500 @@ function achievementViewState(): AchievementsViewState {
     query: achievementQuery,
     showSecrets: achievementShowSecrets,
     peeked: achievementPeeked,
+    soundEnabled: config?.launch?.achievementSound !== false,
+    backupBusy: achievementsBackupBusy,
   }
+}
+
+function photosViewState(): PhotosViewState {
+  const urls = new Map<string, string>()
+  for (const [name, entry] of photoCache.entries()) {
+    urls.set(name, entry.url)
+  }
+  return {
+    payload: photosPayload,
+    loading: photosLoading,
+    busyFile: photoBusyFile,
+    confirmDelete: photoConfirmDelete,
+    lightboxFile: photoLightboxFile,
+    urls,
+    photoExportEnabled: config?.launch?.photoExport !== false,
+  }
+}
+
+function sessionHistoryViewState(): SessionHistoryViewState {
+  return {
+    records: sessionHistory,
+    compareOpen: sessionHistoryCompareOpen,
+    baseId: sessionHistoryBaseId,
+    targetId: sessionHistoryTargetId,
+    confirmClear: sessionHistoryConfirmClear,
+    busy: sessionHistoryBusy,
+  }
+}
+
+function updateSessionHistoryCard(): void {
+  const host = el('play-session-history')
+  if (host) replaceContent(host, renderSessionHistoryCard(sessionHistoryViewState()))
+}
+
+async function refreshSessionHistory(): Promise<void> {
+  const request = ++sessionHistoryRequest
+  const dataDir = config.paths.dataDir
+  try {
+    const records = await invoke<SessionRecord[]>('session_history_list', { config })
+    if (request !== sessionHistoryRequest || dataDir !== config.paths.dataDir) return
+    sessionHistory = records
+    if (sessionHistory.length >= 2) {
+      if (!sessionHistoryBaseId || !sessionHistory.some(r => r.id === sessionHistoryBaseId)) {
+        sessionHistoryBaseId = sessionHistory[1].id
+      }
+      if (!sessionHistoryTargetId || !sessionHistory.some(r => r.id === sessionHistoryTargetId)) {
+        sessionHistoryTargetId = sessionHistory[0].id
+      }
+    } else {
+      sessionHistoryCompareOpen = false
+      sessionHistoryBaseId = null
+      sessionHistoryTargetId = null
+    }
+    if (tab === 'Play') updateSessionHistoryCard()
+  } catch {
+    // Non-fatal: keep last session list.
+  }
+}
+
+async function clearSessionHistory(): Promise<void> {
+  if (sessionHistoryBusy) return
+  sessionHistoryBusy = true
+  updateSessionHistoryCard()
+  try {
+    await invoke<void>('session_history_clear', { config })
+    sessionHistory = []
+    sessionHistoryCompareOpen = false
+    sessionHistoryConfirmClear = false
+    sessionHistoryBaseId = null
+    sessionHistoryTargetId = null
+    setNotice(t('Cleared session performance history.'))
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    sessionHistoryBusy = false
+    if (tab === 'Play') updateSessionHistoryCard()
+  }
+}
+
+async function refreshGraphicsProfiles(): Promise<void> {
+  const request = ++graphicsProfilesRequest
+  const dataDir = config.paths.dataDir
+  try {
+    const list = await invoke<GraphicsProfile[]>('graphics_profiles_list', { config })
+    if (request !== graphicsProfilesRequest || dataDir !== config.paths.dataDir) return
+    graphicsProfiles = list
+    if (tab === 'Play') updateQuickGraphics()
+    else if (tab === 'Settings' && settingsTab === 'graphics') drawSettingsTabContent()
+  } catch {
+    // Non-fatal: keep last profile list.
+  }
+}
+
+async function applyGraphicsProfile(id: string): Promise<void> {
+  if (!id || graphicsProfilesBusy || isBusyProcess() || updateInstalling) return
+  graphicsProfilesBusy = true
+  if (tab === 'Play') updateQuickGraphics()
+  else if (tab === 'Settings' && settingsTab === 'graphics') drawSettingsTabContent()
+  try {
+    await flushPendingWrites()
+    settingsRequest++
+    const applied = await invoke<AppliedGraphicsProfile>('graphics_profile_apply', { config, id })
+    config.launch = applied.launch
+    values = applied.settings
+    const profile = graphicsProfiles.find(p => p.id === applied.profileId)
+    const displayName = profile ? graphicsProfileDisplayName(profile) : applied.profileName
+    flashSaved(t('Profile · {0}', displayName))
+    setNotice(t('Applied graphics profile “{0}”.', displayName))
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    graphicsProfilesBusy = false
+    if (tab === 'Play') updateQuickGraphics()
+    else if (tab === 'Settings' && (settingsTab === 'graphics' || settingsTab === 'upscaling')) drawSettingsTabContent()
+    updateChrome()
+  }
+}
+
+function showSaveGraphicsProfileDialog(): void {
+  if (graphicsProfilesBusy || isBusyProcess() || updateInstalling || document.querySelector('dialog.version-picker')) return
+  const dialog = document.createElement('dialog')
+  dialog.className = 'version-picker profile-dialog'
+  dialog.setAttribute('aria-labelledby', 'gfx-dialog-title')
+  dialog.innerHTML = `
+    <h2 id="gfx-dialog-title">${tx('Save Graphics Profile')}</h2>
+    <p>${tx('Save your current graphics and upscaling settings as a one-click preset.')}</p>
+    <div class="profile-dialog-fields">
+      <label class="profile-dialog-label" for="gfx-profile-name-input">${tx('Profile name')}</label>
+      <input type="text" class="input" id="gfx-profile-name-input" maxlength="48" autocomplete="off" placeholder="${tx('e.g. Ultrawide RT')}">
+      <label class="profile-dialog-check">
+        <input type="checkbox" id="gfx-include-display">
+        <span>${tx('Include display resolution & ultrawide')}</span>
+      </label>
+    </div>
+    <div class="version-actions">
+      <button class="btn" type="button" data-dialog-cancel>${tx('Cancel')}</button>
+      <button class="btn primary" type="button" data-dialog-submit disabled>${tx('Save Profile')}</button>
+    </div>`
+  const input = dialog.querySelector<HTMLInputElement>('#gfx-profile-name-input')!
+  const includeDisplayEl = dialog.querySelector<HTMLInputElement>('#gfx-include-display')!
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-dialog-cancel]')!
+  const submit = dialog.querySelector<HTMLButtonElement>('[data-dialog-submit]')!
+  const sync = () => { submit.disabled = !input.value.trim() }
+  input.oninput = sync
+  input.onkeydown = event => {
+    if (event.key === 'Enter' && !submit.disabled) {
+      event.preventDefault()
+      submit.click()
+    }
+  }
+  cancel.onclick = () => dialog.close()
+  submit.onclick = async () => {
+    const name = input.value.trim()
+    const includeDisplay = includeDisplayEl.checked
+    if (!name) return
+    dialog.close()
+    if (graphicsProfilesBusy || isBusyProcess() || updateInstalling) return
+    graphicsProfilesBusy = true
+    if (tab === 'Settings' && settingsTab === 'graphics') drawSettingsTabContent()
+    try {
+      await flushPendingWrites()
+      const currentSettings = { ...values, ...pendingSettingWrites }
+      graphicsProfiles = await invoke<GraphicsProfile[]>('graphics_profile_save', {
+        config,
+        name,
+        settings: currentSettings,
+        includeDisplay,
+      })
+      const created = graphicsProfiles.find(p => !p.builtin && p.name === name)
+      if (created) {
+        config.launch.activeGraphicsProfile = created.id
+        void saveConfig().catch(() => undefined)
+      }
+      setNotice(t('Saved graphics profile “{0}”.', name))
+    } catch (error) {
+      setNotice(error, true)
+    } finally {
+      graphicsProfilesBusy = false
+      if (tab === 'Play') updateQuickGraphics()
+      else if (tab === 'Settings' && settingsTab === 'graphics') drawSettingsTabContent()
+    }
+  }
+  dialog.onclose = () => dialog.remove()
+  app.append(dialog)
+  dialog.showModal()
+  input.focus()
+}
+
+function showRenameGraphicsProfileDialog(profile: GraphicsProfile): void {
+  if (profile.builtin || graphicsProfilesBusy || isBusyProcess() || updateInstalling || document.querySelector('dialog.version-picker')) return
+  const dialog = document.createElement('dialog')
+  dialog.className = 'version-picker profile-dialog'
+  dialog.setAttribute('aria-labelledby', 'gfx-dialog-title')
+  dialog.innerHTML = `
+    <h2 id="gfx-dialog-title">${tx('Rename Graphics Profile')}</h2>
+    <div class="profile-dialog-fields">
+      <label class="profile-dialog-label" for="gfx-rename-input">${tx('Profile name')}</label>
+      <input type="text" class="input" id="gfx-rename-input" maxlength="48" autocomplete="off" value="${esc(profile.name)}">
+    </div>
+    <div class="version-actions">
+      <button class="btn" type="button" data-dialog-cancel>${tx('Cancel')}</button>
+      <button class="btn primary" type="button" data-dialog-submit>${tx('Rename')}</button>
+    </div>`
+  const input = dialog.querySelector<HTMLInputElement>('#gfx-rename-input')!
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-dialog-cancel]')!
+  const submit = dialog.querySelector<HTMLButtonElement>('[data-dialog-submit]')!
+  const sync = () => {
+    const trimmed = input.value.trim()
+    submit.disabled = !trimmed || trimmed === profile.name
+  }
+  sync()
+  input.oninput = sync
+  input.onkeydown = event => {
+    if (event.key === 'Enter' && !submit.disabled) {
+      event.preventDefault()
+      submit.click()
+    }
+  }
+  cancel.onclick = () => dialog.close()
+  submit.onclick = async () => {
+    const newName = input.value.trim()
+    if (!newName || newName === profile.name) return
+    dialog.close()
+    if (graphicsProfilesBusy || isBusyProcess() || updateInstalling) return
+    graphicsProfilesBusy = true
+    if (tab === 'Settings' && settingsTab === 'graphics') drawSettingsTabContent()
+    try {
+      graphicsProfiles = await invoke<GraphicsProfile[]>('graphics_profile_rename', {
+        config,
+        id: profile.id,
+        newName,
+      })
+      setNotice(t('Renamed graphics profile to “{0}”.', newName))
+    } catch (error) {
+      setNotice(error, true)
+    } finally {
+      graphicsProfilesBusy = false
+      if (tab === 'Play') updateQuickGraphics()
+      else if (tab === 'Settings' && settingsTab === 'graphics') drawSettingsTabContent()
+    }
+  }
+  dialog.onclose = () => dialog.remove()
+  app.append(dialog)
+  dialog.showModal()
+  input.focus()
+  input.select()
+}
+
+function showDeleteGraphicsProfileDialog(profile: GraphicsProfile): void {
+  if (profile.builtin || graphicsProfilesBusy || isBusyProcess() || updateInstalling || document.querySelector('dialog.version-picker')) return
+  const dialog = document.createElement('dialog')
+  dialog.className = 'version-picker profile-dialog'
+  dialog.setAttribute('aria-labelledby', 'gfx-dialog-title')
+  dialog.innerHTML = `
+    <h2 id="gfx-dialog-title">${tx('Delete Graphics Profile')}</h2>
+    <p>${tx('Delete graphics profile “{0}”?', profile.name)}</p>
+    <div class="version-actions">
+      <button class="btn" type="button" data-dialog-cancel autofocus>${tx('Cancel')}</button>
+      <button class="btn danger" type="button" data-dialog-submit>${tx('Delete')}</button>
+    </div>`
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-dialog-cancel]')!
+  const submit = dialog.querySelector<HTMLButtonElement>('[data-dialog-submit]')!
+  cancel.onclick = () => dialog.close()
+  submit.onclick = async () => {
+    dialog.close()
+    if (profile.builtin || graphicsProfilesBusy || isBusyProcess() || updateInstalling) return
+    graphicsProfilesBusy = true
+    if (tab === 'Settings' && settingsTab === 'graphics') drawSettingsTabContent()
+    try {
+      graphicsProfiles = await invoke<GraphicsProfile[]>('graphics_profile_delete', {
+        config,
+        id: profile.id,
+      })
+      if (config.launch.activeGraphicsProfile === profile.id) {
+        config.launch.activeGraphicsProfile = null
+        void saveConfig().catch(() => undefined)
+      }
+      setNotice(t('Deleted graphics profile “{0}”.', profile.name))
+    } catch (error) {
+      setNotice(error, true)
+    } finally {
+      graphicsProfilesBusy = false
+      if (tab === 'Play') updateQuickGraphics()
+      else if (tab === 'Settings' && settingsTab === 'graphics') drawSettingsTabContent()
+    }
+  }
+  dialog.onclose = () => dialog.remove()
+  app.append(dialog)
+  dialog.showModal()
+  cancel.focus()
+}
+
+function applyPhotoUrlToDom(fileName: string, url: string): void {
+  const placeholder = document.querySelector<HTMLElement>(`[data-photo-placeholder="${CSS.escape(fileName)}"]`)
+  if (placeholder) {
+    const img = document.createElement('img')
+    img.className = 'photo-thumb-img'
+    img.dataset.photoImg = fileName
+    img.src = url
+    img.alt = fileName
+    img.loading = 'lazy'
+    placeholder.replaceWith(img)
+  } else {
+    const img = document.querySelector<HTMLImageElement>(`img[data-photo-img="${CSS.escape(fileName)}"]`)
+    if (img && img.src !== url) img.src = url
+  }
+  if (photoLightboxFile === fileName) {
+    const lbImg = document.querySelector<HTMLImageElement>(`img[data-photo-lightbox-img="${CSS.escape(fileName)}"]`)
+    if (lbImg) {
+      if (lbImg.src !== url) lbImg.src = url
+    } else if (tab === 'Photos') {
+      renderPane()
+    }
+  }
+}
+
+async function loadMissingPhotoBlobs(payload: PhotosPayload, generation: number): Promise<void> {
+  const queue = payload.photos.filter(item => {
+    const existing = photoCache.get(item.fileName)
+    return !existing || existing.key !== photoCacheKey(payload.folder, item)
+  })
+  if (!queue.length) return
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+    while (cursor < queue.length) {
+      if (generation !== photoLoadGeneration) return
+      const item = queue[cursor++]
+      try {
+        const bytes = await invoke<ArrayBuffer>('read_photo', { config, fileName: item.fileName })
+        if (generation !== photoLoadGeneration) return
+        const blob = new Blob([bytes], { type: photoMimeType(item.fileName) })
+        const url = URL.createObjectURL(blob)
+        const prev = photoCache.get(item.fileName)
+        if (prev) URL.revokeObjectURL(prev.url)
+        photoCache.set(item.fileName, {
+          key: photoCacheKey(payload.folder, item),
+          url,
+          blob,
+        })
+        if (tab === 'Photos') applyPhotoUrlToDom(item.fileName, url)
+      } catch {
+        // Skip unreadable individual photo without failing the whole grid.
+      }
+    }
+  })
+  await Promise.all(workers)
+}
+
+async function refreshPhotos(): Promise<void> {
+  const request = ++photosRequest
+  const dataDir = config.paths.dataDir
+  photosLoading = true
+  if (tab === 'Photos' && !photosPayload) renderPane()
+  try {
+    const next = await invoke<PhotosPayload>('list_photos', { config })
+    if (request !== photosRequest || dataDir !== config.paths.dataDir) return
+    revokeStalePhotoUrls(photoCache, next)
+    photosPayload = next
+    if (photoConfirmDelete && !next.photos.some(p => p.fileName === photoConfirmDelete)) {
+      photoConfirmDelete = null
+    }
+    if (photoLightboxFile && !next.photos.some(p => p.fileName === photoLightboxFile)) {
+      photoLightboxFile = null
+    }
+    if (tab === 'Photos') {
+      renderPane()
+      const meta = el('topbar-meta')
+      if (meta) meta.textContent = getTopbarSubtitle()
+    }
+    void loadMissingPhotoBlobs(next, ++photoLoadGeneration)
+  } catch (error) {
+    if (request === photosRequest && tab === 'Photos') setNotice(error, true)
+  } finally {
+    if (request === photosRequest) {
+      photosLoading = false
+      if (tab === 'Photos') renderPane()
+    }
+  }
+}
+
+async function deletePhotoFile(fileName: string): Promise<void> {
+  if (photoBusyFile) return
+  photoBusyFile = fileName
+  if (tab === 'Photos') renderPane()
+  try {
+    const next = await invoke<PhotosPayload>('delete_photo', { config, fileName })
+    revokeStalePhotoUrls(photoCache, next)
+    const oldPhotos = photosPayload?.photos ?? []
+    photosPayload = next
+    photoConfirmDelete = null
+    if (photoLightboxFile === fileName) {
+      if (next.photos.length === 0) {
+        photoLightboxFile = null
+      } else {
+        const oldIdx = oldPhotos.findIndex(p => p.fileName === fileName)
+        const nextIdx = Math.min(Math.max(0, oldIdx), next.photos.length - 1)
+        photoLightboxFile = next.photos[nextIdx].fileName
+      }
+    }
+    setNotice(t('Deleted photo “{0}”.', fileName))
+    void loadMissingPhotoBlobs(next, ++photoLoadGeneration)
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    photoBusyFile = null
+    if (tab === 'Photos') {
+      renderPane()
+      const meta = el('topbar-meta')
+      if (meta) meta.textContent = getTopbarSubtitle()
+    }
+  }
+}
+
+function stepPhotoLightbox(delta: number): void {
+  const photos = photosPayload?.photos ?? []
+  if (!photos.length || !photoLightboxFile) return
+  const idx = photos.findIndex(p => p.fileName === photoLightboxFile)
+  if (idx < 0) return
+  const nextIdx = (idx + delta + photos.length) % photos.length
+  photoLightboxFile = photos[nextIdx].fileName
+  photoConfirmDelete = null
+  if (tab === 'Photos') renderPane()
+}
+
+async function exportAchievementsBackup(): Promise<void> {
+  if (achievementsBackupBusy) return
+  const destination = await save({
+    title: t('Export achievements backup'),
+    defaultPath: 'absinth-achievements-backup.json',
+    filters: [{ name: t('JSON files'), extensions: ['json'] }],
+  })
+  if (typeof destination !== 'string' || !destination) return
+  achievementsBackupBusy = true
+  if (tab === 'Achievements') renderPane()
+  try {
+    await invoke<void>('export_achievements', { dataDir: config.paths.dataDir, destination })
+    setNotice(t('Exported achievements backup to {0}.', destination))
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    achievementsBackupBusy = false
+    if (tab === 'Achievements') renderPane()
+  }
+}
+
+async function importAchievementsBackup(): Promise<void> {
+  if (achievementsBackupBusy || isBusyProcess() || updateInstalling) return
+  const source = await open({
+    title: t('Restore achievements backup'),
+    multiple: false,
+    filters: [{ name: t('JSON files'), extensions: ['json'] }],
+  })
+  if (typeof source !== 'string' || !source || document.querySelector('dialog.version-picker')) return
+
+  const dialog = document.createElement('dialog')
+  dialog.className = 'version-picker profile-dialog'
+  dialog.setAttribute('aria-labelledby', 'ach-restore-title')
+  dialog.innerHTML = `
+    <h2 id="ach-restore-title">${tx('Restore achievements backup?')}</h2>
+    <p>${tx('This replaces your current achievement progress with the selected backup file. Your existing achievements.json will be backed up as achievements.json.bak first.')}</p>
+    <div class="version-actions">
+      <button class="btn" type="button" data-dialog-cancel autofocus>${tx('Cancel')}</button>
+      <button class="btn primary" type="button" data-dialog-submit>${tx('Restore backup')}</button>
+    </div>`
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-dialog-cancel]')!
+  const submit = dialog.querySelector<HTMLButtonElement>('[data-dialog-submit]')!
+  cancel.onclick = () => dialog.close()
+  submit.onclick = async () => {
+    dialog.close()
+    if (achievementsBackupBusy || isBusyProcess() || updateInstalling) return
+    achievementsBackupBusy = true
+    if (tab === 'Achievements') renderPane()
+    try {
+      const next = await invoke<AchievementsPayload>('import_achievements', {
+        dataDir: config.paths.dataDir,
+        source,
+      })
+      achievements = next
+      setNotice(t('Restored achievements backup.'))
+    } catch (error) {
+      setNotice(error, true)
+    } finally {
+      achievementsBackupBusy = false
+      if (tab === 'Achievements') renderPane()
+      else updateChrome()
+    }
+  }
+  dialog.onclose = () => dialog.remove()
+  app.append(dialog)
+  dialog.showModal()
+  cancel.focus()
 }
 
 async function refreshAchievements(): Promise<void> {
@@ -843,6 +1368,14 @@ function getTopbarSubtitle(): string {
       return achievements
         ? t('{0} / {1} unlocked · {2} / {3} G', achievements.unlockedCount, achievements.totalCount, achievements.earnedGamerscore, achievements.totalGamerscore)
         : t('Loading achievements…')
+    case 'Photos': {
+      const count = photosPayload?.photos.length ?? 0
+      return photosPayload
+        ? count === 1
+          ? t('1 photo')
+          : t('{0} photos', count.toLocaleString(getLanguage()))
+        : t('In-game photo gallery')
+    }
     case 'Setup':
       return t('Check your PC for common problems.')
     case 'Settings':
@@ -1425,6 +1958,7 @@ function renderQuickGraphicsInner(): string {
       </div>`
 
   return `
+    ${renderQuickGraphicsProfiles(graphicsProfiles, config.launch.activeGraphicsProfile, graphicsProfilesBusy || isBusyProcess() || updateInstalling)}
     <div class="quick-grid">
       ${row(
         t('Console profile'),
@@ -1684,6 +2218,8 @@ function renderPlay(): string {
         </div>
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
       </section>
+
+      <div id="play-session-history">${renderSessionHistoryCard(sessionHistoryViewState())}</div>
 
       <section class="vram-card" id="play-vram-card" aria-label="${tx('Background VRAM')}">
         ${renderVramCardInner()}
@@ -2837,6 +3373,7 @@ function drawSettingsTabContent(): void {
 
   if (settingsTab === 'graphics') {
     replaceContent(host, `
+      ${renderGraphicsProfilesSection(graphicsProfiles, config.launch.activeGraphicsProfile, graphicsProfilesBusy || isBusyProcess() || updateInstalling)}
       ${renderSettingsHints()}
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
@@ -3528,6 +4065,9 @@ function renderPane(): void {
     case 'Achievements':
       replaceContent(pane, renderAchievements(achievements, achievementViewState()))
       break
+    case 'Photos':
+      replaceContent(pane, renderPhotos(photosViewState()))
+      break
     case 'Setup':
       replaceContent(pane, renderSetup())
       if (document.activeElement?.id === 'saves-heading') document.activeElement.scrollIntoView({ block: 'start' })
@@ -4011,9 +4551,16 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     if (key === 'dataDir') {
       saveSourcesRequest++
       saveSources = null
+      if (typeof photoCache !== 'undefined') clearAllPhotoUrls(photoCache)
+      photosPayload = null
+      photoLightboxFile = null
+      photoConfirmDelete = null
       void refreshAchievements()
       void refreshPlaytime()
       void refreshSaveProfiles()
+      if (typeof refreshPhotos === 'function') void refreshPhotos()
+      if (typeof refreshSessionHistory === 'function') void refreshSessionHistory()
+      if (typeof refreshGraphicsProfiles === 'function') void refreshGraphicsProfiles()
       if (tab === 'Setup') {
         renderPane()
         void refreshSaveSources()
@@ -4729,15 +5276,19 @@ function selectTab(next: Tab, focus = false): void {
       void refreshPlaytime()
       void refreshVramUsage()
       void refreshSaveProfiles()
+      void refreshSessionHistory()
+      void refreshGraphicsProfiles()
     }
     if (tab === 'Settings') {
       void refreshMonitors()
       void refreshSaveProfiles()
+      void refreshGraphicsProfiles()
     }
     if (tab === 'Runtimes' && !runtimeBusy) void refreshRuntimes()
     if (tab === 'Setup') void refreshSetup()
     if (tab === 'Mods') void refreshMods()
     if (tab === 'Achievements') void refreshAchievements()
+    if (tab === 'Photos') void refreshPhotos()
   }
   if (focus) el('tab-' + next)?.focus()
 }
@@ -4753,6 +5304,53 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'ach-refresh':
       await refreshAchievements()
+      break
+    case 'ach-test-sound': {
+      const ok = await playAchievementChime()
+      if (!ok) setNotice(t('Audio preview is unavailable in this environment.'), true)
+      break
+    }
+    case 'ach-export':
+      await exportAchievementsBackup()
+      break
+    case 'ach-import':
+      await importAchievementsBackup()
+      break
+    case 'photos-refresh':
+      await refreshPhotos()
+      break
+    case 'photos-enable-export':
+      setLaunchOptionValue('photoExport', true)
+      if (tab === 'Photos') renderPane()
+      break
+    case 'photo-close':
+      photoLightboxFile = null
+      photoConfirmDelete = null
+      if (tab === 'Photos') renderPane()
+      break
+    case 'photo-prev':
+      stepPhotoLightbox(-1)
+      break
+    case 'photo-next':
+      stepPhotoLightbox(1)
+      break
+    case 'session-toggle-compare':
+      sessionHistoryCompareOpen = !sessionHistoryCompareOpen
+      updateSessionHistoryCard()
+      break
+    case 'session-clear-ask':
+      sessionHistoryConfirmClear = true
+      updateSessionHistoryCard()
+      break
+    case 'session-clear-cancel':
+      sessionHistoryConfirmClear = false
+      updateSessionHistoryCard()
+      break
+    case 'session-clear-confirm':
+      await clearSessionHistory()
+      break
+    case 'gfx-profile-save':
+      showSaveGraphicsProfileDialog()
       break
     case 'mods-open':
       await invoke('open_mods_folder', { config, kind: triggerBtn?.dataset.folder })
@@ -5069,7 +5667,7 @@ function updateLocksClose(): boolean {
 function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()
-  const version = boot?.appVersion || '0.3.0'
+  const version = boot?.appVersion || '0.4.0'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -5322,6 +5920,36 @@ function wireEvents(): void {
       } else if (button.dataset.achFilter) {
         achievementFilter = button.dataset.achFilter as AchievementFilter
         renderPane()
+      } else if (button.dataset.photoOpen) {
+        photoLightboxFile = button.dataset.photoOpen
+        photoConfirmDelete = null
+        renderPane()
+        el('photo-lightbox-close')?.focus()
+      } else if (button.dataset.photoCopy) {
+        const fileName = button.dataset.photoCopy
+        const blob = photoCache.get(fileName)?.blob
+        await copyPhotoToClipboard(fileName, blob, async name => {
+          await invoke<void>('copy_photo', { config, fileName: name })
+        })
+        flashCopied(button, 1500)
+      } else if (button.dataset.photoDelete) {
+        photoConfirmDelete = button.dataset.photoDelete
+        renderPane()
+      } else if (button.dataset.photoCancelDelete) {
+        photoConfirmDelete = null
+        renderPane()
+      } else if (button.dataset.photoConfirmDelete) {
+        await deletePhotoFile(button.dataset.photoConfirmDelete)
+      } else if (button.dataset.gfxApply) {
+        await applyGraphicsProfile(button.dataset.gfxApply)
+      } else if (button.dataset.gfxRename) {
+        const id = button.dataset.gfxRename
+        const profile = graphicsProfiles.find(p => p.id === id)
+        if (profile) showRenameGraphicsProfileDialog(profile)
+      } else if (button.dataset.gfxDelete) {
+        const id = button.dataset.gfxDelete
+        const profile = graphicsProfiles.find(p => p.id === id)
+        if (profile) showDeleteGraphicsProfileDialog(profile)
       } else if (button.dataset.achPeek) {
         const id = Number.parseInt(button.dataset.achPeek, 10)
         if (!Number.isNaN(id)) {
@@ -5453,6 +6081,10 @@ function wireEvents(): void {
       void saveCustomEnv(target.value)
     } else if (target.dataset.playProfileSwitch !== undefined) {
       void switchSaveProfile(target.value)
+    } else if (target.dataset.sessionSelect) {
+      if (target.dataset.sessionSelect === 'base') sessionHistoryBaseId = target.value
+      else if (target.dataset.sessionSelect === 'target') sessionHistoryTargetId = target.value
+      updateSessionHistoryCard()
     } else if (target.dataset.optionRange && target instanceof HTMLInputElement) {
       const key = target.dataset.optionRange as keyof LaunchOptions
       const field = launchFields.find(f => f.key === key)
@@ -5664,6 +6296,25 @@ function wireEvents(): void {
           setPaletteOpen(false)
         }
         return
+      }
+      if (tab === 'Photos' && photoLightboxFile) {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          photoLightboxFile = null
+          photoConfirmDelete = null
+          renderPane()
+          return
+        }
+        if (event.key === 'ArrowLeft') {
+          event.preventDefault()
+          stepPhotoLightbox(document.documentElement.dir === 'rtl' ? 1 : -1)
+          return
+        }
+        if (event.key === 'ArrowRight') {
+          event.preventDefault()
+          stepPhotoLightbox(document.documentElement.dir === 'rtl' ? -1 : 1)
+          return
+        }
       }
 
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
@@ -5895,7 +6546,7 @@ function mountShell(): void {
           </nav>
           <div class="rail-footer">
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates (GitHub, mirror git.gtahub.st)')}">
-              <span class="rail-update-ver">v0.3.0</span>
+              <span class="rail-update-ver">v0.4.0</span>
               <span class="rail-update-label">${tx('Check updates')}</span>
             </button>
           </div>
@@ -6002,6 +6653,8 @@ async function main(): Promise<void> {
           void refreshPlaytime()
           void refreshSaveProfiles()
           void refreshVramUsage()
+          if (typeof refreshSessionHistory === 'function') void refreshSessionHistory()
+          if (typeof refreshPhotos === 'function') void refreshPhotos()
         }
       }
       updateChrome()
@@ -6041,7 +6694,27 @@ async function main(): Promise<void> {
       playtime = payload
       if (tab === 'Play') updatePlayStatusStrip()
     }),
+    listen<SessionRecord[]>('session-history-updated', ({ payload }) => {
+      sessionHistory = payload
+      if (sessionHistory.length >= 2) {
+        if (!sessionHistoryBaseId || !sessionHistory.some(r => r.id === sessionHistoryBaseId)) {
+          sessionHistoryBaseId = sessionHistory[1].id
+        }
+        if (!sessionHistoryTargetId || !sessionHistory.some(r => r.id === sessionHistoryTargetId)) {
+          sessionHistoryTargetId = sessionHistory[0].id
+        }
+      } else {
+        sessionHistoryCompareOpen = false
+        sessionHistoryBaseId = null
+        sessionHistoryTargetId = null
+      }
+      if (tab === 'Play') updateSessionHistoryCard()
+    }),
   ])
+
+  window.addEventListener('beforeunload', () => {
+    clearAllPhotoUrls(photoCache)
+  })
 
   applyThemeToDocument(config.theme)
   wireEvents()
@@ -6074,6 +6747,9 @@ async function main(): Promise<void> {
   void refreshVramUsage()
   void refreshMonitors()
   void refreshSaveProfiles()
+  void refreshSessionHistory()
+  void refreshGraphicsProfiles()
+  void refreshPhotos()
   if (config.paths.larpExe) {
     void refreshRuntimes(false)
   }

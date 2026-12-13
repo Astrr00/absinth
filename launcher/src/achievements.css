@@ -19,6 +19,20 @@
   line-height: 1.5;
 }
 
+.ach-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ach-sound-toggle {
+  padding: 4px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
 .ach-summary {
   padding: 16px 18px;
   display: grid;

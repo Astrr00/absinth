@@ -320,6 +320,15 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    if let Ok(perf_dir) = cfg.data_subdir("7952987A") {
+        larp_gpu::session_perf::init(perf_dir.join("session-latest.json"));
+    }
+    let mut perf_suspend_reg = 0usize;
+    let _ = larp_hle::modules::lifecycle::RegisterAppStateChangeNotification(
+        Some(on_app_suspend_session_perf),
+        std::ptr::null_mut(),
+        &raw mut perf_suspend_reg,
+    );
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
@@ -329,10 +338,23 @@ pub fn run(
     // the loader's atexit handler ends the other threads.
     larp_hle::modules::lifecycle::drain_saves();
     crate::achievements::flush();
+    larp_gpu::session_perf::flush();
+    {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
     crate::discord_rpc::shutdown();
     larp_gpu::overlay::shutdown_temps();
     println!("title exited with {code}");
     Ok(())
+}
+
+extern "system" fn on_app_suspend_session_perf(quiesced: u8, _context: *mut std::ffi::c_void) {
+    if quiesced != 0 {
+        larp_gpu::session_perf::flush();
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
 }
 
 /// The title's calls into the console's ray-tracing structure builder

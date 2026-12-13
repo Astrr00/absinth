@@ -55,6 +55,138 @@ fn achievements_enabled() -> bool {
     }
 }
 
+fn sound_enabled_in(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn achievement_sound_enabled() -> bool {
+    sound_enabled_in(std::env::var("LARP_ACHIEVEMENT_SOUND").ok().as_deref())
+}
+
+const CHIME_SAMPLE_RATE: u32 = 44_100;
+const CHIME_SAMPLES: usize = 48_510; // ~1.10 seconds @ 44.1 kHz
+
+fn synthesize_unlock_chime_wav() -> Vec<u8> {
+    use std::f64::consts::TAU;
+
+    let data_bytes = (CHIME_SAMPLES * 2) as u32;
+    let riff_size = 36u32 + data_bytes;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format = 1
+    wav.extend_from_slice(&1u16.to_le_bytes()); // channels = 1 (mono)
+    wav.extend_from_slice(&CHIME_SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(CHIME_SAMPLE_RATE * 2).to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    let total_secs = CHIME_SAMPLES as f64 / f64::from(CHIME_SAMPLE_RATE);
+    for i in 0..CHIME_SAMPLES {
+        let t = i as f64 / f64::from(CHIME_SAMPLE_RATE);
+        let mut sample = 0.0f64;
+
+        // First chime note: B4 (493.88 Hz) with soft octave/fifth shimmer.
+        if t < 0.55 {
+            let env1 = (t / 0.008).min(1.0) * (-t * 6.5).exp();
+            let fade1 = ((0.55 - t) / 0.03).clamp(0.0, 1.0);
+            let tone1 = (TAU * 493.88 * t).sin()
+                + 0.25 * (TAU * 987.77 * t).sin()
+                + 0.08 * (TAU * 1481.65 * t).sin();
+            sample += 0.45 * env1 * fade1 * tone1;
+        }
+
+        // Second chime note: E5 (659.25 Hz) + warm B5 (987.77 Hz) shimmer starting at 0.14s.
+        if t >= 0.14 {
+            let t2 = t - 0.14;
+            let env2 = (t2 / 0.010).min(1.0) * (-t2 * 3.8).exp();
+            let tail_fade = ((total_secs - t) / 0.06).clamp(0.0, 1.0);
+            let tone2 = (TAU * 659.25 * t2).sin()
+                + 0.35 * (TAU * 987.77 * t2).sin()
+                + 0.12 * (TAU * 1318.51 * t2).sin();
+            sample += 0.72 * env2 * tail_fade * tone2;
+        }
+
+        // Master gain keeps peak comfortably below +/-1.0 (zero clipping).
+        let scaled = (sample * 0.34).clamp(-0.98, 0.98);
+        let pcm = (scaled * f64::from(i16::MAX)).round() as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    wav
+}
+
+fn chime_wav() -> &'static [u8] {
+    static CHIME_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    CHIME_WAV.get_or_init(synthesize_unlock_chime_wav)
+}
+
+type PlaySoundWFn = unsafe extern "system" fn(*const u16, *mut std::ffi::c_void, u32) -> i32;
+
+fn play_sound_fn() -> Option<PlaySoundWFn> {
+    static PLAY_SOUND: OnceLock<Option<PlaySoundWFn>> = OnceLock::new();
+    *PLAY_SOUND.get_or_init(|| {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+            fn GetProcAddress(
+                module: *mut std::ffi::c_void,
+                name: *const u8,
+            ) -> *const std::ffi::c_void;
+        }
+        let dll: [u16; 10] = [
+            b'w' as u16,
+            b'i' as u16,
+            b'n' as u16,
+            b'm' as u16,
+            b'm' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        // SAFETY: NUL-terminated UTF-16 DLL name; `winmm.dll` stays loaded for process lifetime.
+        let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: NUL-terminated ASCII symbol name matching Win32 `PlaySoundW`.
+        let proc = unsafe { GetProcAddress(module, c"PlaySoundW".as_ptr().cast()) };
+        if proc.is_null() {
+            return None;
+        }
+        // SAFETY: verified non-null `PlaySoundW` entry point from `winmm.dll`.
+        Some(unsafe { std::mem::transmute::<*const std::ffi::c_void, PlaySoundWFn>(proc) })
+    })
+}
+
+fn play_unlock_chime() {
+    if !achievement_sound_enabled() {
+        return;
+    }
+    let Some(play_sound) = play_sound_fn() else {
+        return;
+    };
+    let wav = chime_wav();
+    const SND_MEMORY_ASYNC_NODEFAULT: u32 = 0x0000_0007; // SND_ASYNC | SND_NODEFAULT | SND_MEMORY
+    // SAFETY: `wav` is `'static` (`OnceLock<Vec<u8>>`) valid for the entire process lifetime.
+    unsafe {
+        let _ = play_sound(
+            wav.as_ptr().cast(),
+            std::ptr::null_mut(),
+            SND_MEMORY_ASYNC_NODEFAULT,
+        );
+    }
+}
+
 fn german_ui() -> bool {
     std::env::var("LARP_GAME_LANG")
         .ok()
@@ -375,74 +507,82 @@ extern "system" fn update_progress(index: i32, current: f32, max: f32, _flags: u
     }
 
     let now_unix = unix_now();
-    let mut rt = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let prev_pct = rt.store.entries[idx].percent;
-    let Some(outcome) = rt.store.apply_update(idx, current, max, max_prog, now_unix) else {
-        return true;
-    };
+    let play_chime = {
+        let mut rt = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_pct = rt.store.entries[idx].percent;
+        let Some(outcome) = rt.store.apply_update(idx, current, max, max_prog, now_unix) else {
+            return true;
+        };
 
-    if outcome.platinum_unlocked {
-        let plat_rec = ctx.base + ctx.spec.table;
-        unsafe {
-            ((plat_rec + OFF_PERCENT) as *mut u32).write_unaligned(100);
-            ((plat_rec + OFF_PROGRESS) as *mut u32).write_unaligned(1);
-            ((plat_rec + OFF_UNLOCKED) as *mut u8).write_unaligned(1);
+        if outcome.platinum_unlocked {
+            let plat_rec = ctx.base + ctx.spec.table;
+            unsafe {
+                ((plat_rec + OFF_PERCENT) as *mut u32).write_unaligned(100);
+                ((plat_rec + OFF_PROGRESS) as *mut u32).write_unaligned(1);
+                ((plat_rec + OFF_UNLOCKED) as *mut u8).write_unaligned(1);
+            }
         }
-    }
 
-    if outcome.changed {
-        let immediate = outcome.newly_unlocked
-            || outcome.platinum_unlocked
-            || max_prog <= 500
-            || rt.store.entries[idx].percent != prev_pct
-            || rt.last_flush.elapsed() >= PROGRESS_FLUSH_INTERVAL;
+        if outcome.changed {
+            let immediate = outcome.newly_unlocked
+                || outcome.platinum_unlocked
+                || max_prog <= 500
+                || rt.store.entries[idx].percent != prev_pct
+                || rt.last_flush.elapsed() >= PROGRESS_FLUSH_INTERVAL;
 
-        if immediate {
-            if let Err(error) = rt.store.save_atomic(&ctx.file) {
-                tracing::warn!(%error, "achievements: could not save achievements.json");
-                rt.dirty = true;
+            if immediate {
+                if let Err(error) = rt.store.save_atomic(&ctx.file) {
+                    tracing::warn!(%error, "achievements: could not save achievements.json");
+                    rt.dirty = true;
+                } else {
+                    rt.dirty = false;
+                    rt.last_flush = Instant::now();
+                }
             } else {
-                rt.dirty = false;
-                rt.last_flush = Instant::now();
+                rt.dirty = true;
             }
-        } else {
-            rt.dirty = true;
-        }
 
-        if outcome.newly_unlocked {
-            let meta = &ACHIEVEMENTS[idx];
-            println!(
-                "achievement    unlocked #{} {} (+{}G)",
-                meta.xbox_id, meta.title_en, meta.gamerscore
-            );
-            rt.toast_queue.push_back(idx);
-        } else if rt.store.entries[idx].percent != prev_pct || max_prog <= 500 {
-            let meta = &ACHIEVEMENTS[idx];
-            let p = rt.store.entries[idx].progress;
-            println!(
-                "achievement    progress #{} {} ({}/{})",
-                meta.xbox_id, meta.title_en, p, max_prog
-            );
-        }
+            if outcome.newly_unlocked {
+                let meta = &ACHIEVEMENTS[idx];
+                println!(
+                    "achievement    unlocked #{} {} (+{}G)",
+                    meta.xbox_id, meta.title_en, meta.gamerscore
+                );
+                rt.toast_queue.push_back(idx);
+            } else if rt.store.entries[idx].percent != prev_pct || max_prog <= 500 {
+                let meta = &ACHIEVEMENTS[idx];
+                let p = rt.store.entries[idx].progress;
+                println!(
+                    "achievement    progress #{} {} ({}/{})",
+                    meta.xbox_id, meta.title_en, p, max_prog
+                );
+            }
 
-        if outcome.platinum_unlocked && idx != 0 {
-            let plat = &ACHIEVEMENTS[0];
-            println!(
-                "achievement    unlocked #{} {} (100%)",
-                plat.xbox_id, plat.title_en
-            );
-            rt.toast_queue.push_back(0);
-        }
+            if outcome.platinum_unlocked && idx != 0 {
+                let plat = &ACHIEVEMENTS[0];
+                println!(
+                    "achievement    unlocked #{} {} (100%)",
+                    plat.xbox_id, plat.title_en
+                );
+                rt.toast_queue.push_back(0);
+            }
 
-        if !rt.toast_queue.is_empty() && rt.active_toast_until.is_none() {
-            if let Some(first) = rt.toast_queue.pop_front() {
-                overlay::show_toast(build_toast_panel(first));
-                rt.active_toast_until = Some(Instant::now() + TOAST_DURATION);
+            if !rt.toast_queue.is_empty() && rt.active_toast_until.is_none() {
+                if let Some(first) = rt.toast_queue.pop_front() {
+                    overlay::show_toast(build_toast_panel(first));
+                    rt.active_toast_until = Some(Instant::now() + TOAST_DURATION);
+                }
+            }
+            if rt.dirty || rt.active_toast_until.is_some() || !rt.toast_queue.is_empty() {
+                NEEDS_TICK_WORK.store(true, Ordering::Release);
             }
         }
-        if rt.dirty || rt.active_toast_until.is_some() || !rt.toast_queue.is_empty() {
-            NEEDS_TICK_WORK.store(true, Ordering::Release);
-        }
+
+        outcome.newly_unlocked || outcome.platinum_unlocked
+    };
+    drop(_guard);
+    if play_chime {
+        play_unlock_chime();
     }
 
     true
@@ -464,6 +604,43 @@ mod tests {
                     assert!(usize::from(span.column) + span.text.len() <= usize::from(panel.columns));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn unlock_chime_wav_has_valid_pcm_header_and_nonzero_unclipped_samples() {
+        let wav = chime_wav();
+        assert_eq!(wav.len(), 44 + CHIME_SAMPLES * 2);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 36 + (CHIME_SAMPLES * 2) as u32);
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(wav[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1); // PCM
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1); // mono
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 44_100);
+        assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 88_200);
+        assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), (CHIME_SAMPLES * 2) as u32);
+
+        let mut max_abs = 0i32;
+        for chunk in wav[44..].chunks_exact(2) {
+            let sample = i32::from(i16::from_le_bytes([chunk[0], chunk[1]]));
+            max_abs = max_abs.max(sample.abs());
+        }
+        assert!(max_abs > 1_000, "chime audio is too quiet: {max_abs}");
+        assert!(max_abs < i32::from(i16::MAX), "chime audio clipped: {max_abs}");
+    }
+
+    #[test]
+    fn achievement_sound_env_parsing_defaults_on_and_respects_off_words() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes"), Some(" TRUE ")] {
+            assert!(sound_enabled_in(on), "{on:?} should enable sound");
+        }
+        for off in [Some("0"), Some("off"), Some("false"), Some("no"), Some(" OFF "), Some("False"), Some("NO")] {
+            assert!(!sound_enabled_in(off), "{off:?} should disable sound");
         }
     }
 }

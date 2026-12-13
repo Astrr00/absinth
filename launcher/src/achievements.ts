@@ -8,6 +8,47 @@ export interface AchievementsViewState {
   query: string
   showSecrets: boolean
   peeked: ReadonlySet<number>
+  soundEnabled?: boolean
+  backupBusy?: boolean
+}
+
+export async function playAchievementChime(): Promise<boolean> {
+  const AudioCtx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+  if (!AudioCtx) return false
+  const ctx = new AudioCtx()
+  if (ctx.state === 'suspended') {
+    await ctx.resume()
+  }
+  const now = ctx.currentTime
+  const master = ctx.createGain()
+  master.gain.setValueAtTime(0.85, now)
+  master.connect(ctx.destination)
+
+  const tone = (freq: number, start: number, duration: number, peak: number, type: OscillatorType = 'sine') => {
+    const osc = ctx.createOscillator()
+    const gain = ctx.createGain()
+    osc.type = type
+    osc.frequency.setValueAtTime(freq, start)
+    gain.gain.setValueAtTime(0.0001, start)
+    gain.gain.linearRampToValueAtTime(peak, start + 0.014)
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + duration)
+    osc.connect(gain)
+    gain.connect(master)
+    osc.start(start)
+    osc.stop(start + duration + 0.02)
+  }
+
+  // Warm two-note Xbox-style chime: B4 -> E5 + B5 harmonic shimmer
+  tone(493.88, now, 0.42, 0.16, 'sine')
+  tone(987.77, now, 0.28, 0.045, 'triangle')
+  tone(659.25, now + 0.14, 0.85, 0.18, 'sine')
+  tone(1318.51, now + 0.14, 0.65, 0.04, 'sine')
+  tone(987.77, now + 0.16, 0.72, 0.055, 'sine')
+
+  window.setTimeout(() => {
+    void ctx.close().catch(() => undefined)
+  }, 1250)
+  return true
 }
 
 export function achievementText(item: AchievementItem, lang: string = getLanguage()): { title: string; desc: string } {
@@ -117,9 +158,29 @@ export function renderAchievements(
   data: AchievementsPayload | undefined,
   state: AchievementsViewState,
 ): string {
-  const refresh = `<button type="button" class="btn sm" id="ach-refresh" data-action="ach-refresh">${icons.refresh}<span>${esc(t('Refresh'))}</span></button>`
+  const soundEnabled = state.soundEnabled !== false
+  const backupBusy = !!state.backupBusy
+  const headActions = `
+    <div class="ach-head-actions">
+      <label class="ach-spoiler-toggle ach-sound-toggle">
+        <span>${esc(t('Unlock sound'))}</span>
+        ${renderSwitch('option', 'achievementSound', 'Unlock sound', soundEnabled)}
+      </label>
+      <button type="button" class="btn sm" id="ach-test-sound" data-action="ach-test-sound">
+        ${icons.volume}<span>${esc(t('Test sound'))}</span>
+      </button>
+      <button type="button" class="btn sm" id="ach-export" data-action="ach-export"${backupBusy ? ' disabled' : ''}>
+        ${icons.download}<span>${esc(t('Export backup'))}</span>
+      </button>
+      <button type="button" class="btn sm" id="ach-import" data-action="ach-import"${backupBusy ? ' disabled' : ''}>
+        ${icons.upload}<span>${esc(t('Restore backup'))}</span>
+      </button>
+      <button type="button" class="btn sm" id="ach-refresh" data-action="ach-refresh">
+        ${icons.refresh}<span>${esc(t('Refresh'))}</span>
+      </button>
+    </div>`
   if (!data) {
-    return `<div class="ach-page"><div class="ach-head"><p class="setting-desc">${esc(t('Loading achievements…'))}</p>${refresh}</div></div>`
+    return `<div class="ach-page"><div class="ach-head"><p class="setting-desc">${esc(t('Loading achievements…'))}</p>${headActions}</div></div>`
   }
 
   const lang = getLanguage()
@@ -148,7 +209,7 @@ export function renderAchievements(
   return `<div class="ach-page">
     <div class="ach-head">
       <p class="setting-desc">${esc(t('Earn all 55 console achievements offline while playing. Progress saves automatically in your data folder.'))}</p>
-      ${refresh}
+      ${headActions}
     </div>
 
     <section class="card ach-summary" aria-label="${esc(t('Completion'))}">
