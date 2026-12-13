@@ -136,6 +136,59 @@ fn elevated_powershell(script: &str) -> Result<()> {
 // Hardware facts
 // ---------------------------------------------------------------------------
 
+/// Live hardware-accelerated GPU scheduling state reported by the graphics kernel
+/// (`D3DKMT_WDDM_2_7_CAPS`). Ordered so `.max()` across duplicate DXGI entries
+/// for the same card (such as a virtual display mirror) picks the real GPU's caps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WddmHags {
+    Unsupported,
+    Off,
+    On,
+}
+
+#[cfg(any(windows, test))]
+fn wddm_hags(bits: u32) -> WddmHags {
+    if bits & 2 != 0 {
+        WddmHags::On
+    } else if bits & 1 != 0 {
+        WddmHags::Off
+    } else {
+        WddmHags::Unsupported
+    }
+}
+
+/// Queries the running WDDM 2.7 hardware-scheduling state of `luid` through
+/// `gdi32` (`D3DKMTQueryAdapterInfo`). Needs no administrator rights, and works
+/// on Windows 11 builds that enable HAGS by default without creating `HwSchMode`.
+#[cfg(windows)]
+fn adapter_hags(luid: windows::Win32::Foundation::LUID) -> Option<WddmHags> {
+    use windows::Wdk::Graphics::Direct3D::{
+        D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO,
+        D3DKMT_WDDM_2_7_CAPS, D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid,
+        D3DKMTQueryAdapterInfo, KMTQAITYPE_WDDM_2_7_CAPS,
+    };
+
+    let mut open = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: luid, hAdapter: 0 };
+    // SAFETY: `open` holds the adapter LUID from DXGI; Windows fills `hAdapter`.
+    if unsafe { D3DKMTOpenAdapterFromLuid(&mut open) }.is_err() {
+        return None;
+    }
+    let mut caps = D3DKMT_WDDM_2_7_CAPS::default();
+    let mut query = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: open.hAdapter,
+        Type: KMTQAITYPE_WDDM_2_7_CAPS,
+        pPrivateDriverData: (&raw mut caps).cast(),
+        PrivateDriverDataSize: std::mem::size_of::<D3DKMT_WDDM_2_7_CAPS>() as u32,
+    };
+    // SAFETY: `query` points to `caps` with its exact byte size, and `hAdapter`
+    // is closed right after regardless of the query outcome.
+    let status = unsafe { D3DKMTQueryAdapterInfo(&mut query) };
+    let close = D3DKMT_CLOSEADAPTER { hAdapter: open.hAdapter };
+    let _ = unsafe { D3DKMTCloseAdapter(&close) };
+    // SAFETY: `Value` is the plain `u32` view of the 4-byte WDDM 2.7 bitfield union.
+    status.is_ok().then(|| wddm_hags(unsafe { caps.Anonymous.Value }))
+}
+
 #[derive(Debug, Default)]
 struct Facts {
     gpu: String,
@@ -143,6 +196,8 @@ struct Facts {
     vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     nvidia_driver: Option<(u32, u32)>,
+    /// Live WDDM 2.7 hardware-scheduling state of the primary GPU.
+    hags: Option<WddmHags>,
     /// Physical GPUs: real ones (not software, not a virtual display adapter
     /// without video memory), a card listed twice counted once.
     adapters: usize,
@@ -170,13 +225,12 @@ fn facts() -> Facts {
         if desc.VendorId == 0x10de {
             // A card listed again (a virtual display driver) may answer on
             // only one of its entries, so ask each of them.
-            facts.nvidia_driver = all
-                .iter()
-                .zip(&cards)
-                .filter(|(_, card)| **card == cards[first])
+            let entries = || all.iter().zip(&cards).filter(|(_, card)| **card == cards[first]);
+            facts.nvidia_driver = entries()
                 // SAFETY: a plain DXGI query on an adapter DXGI returned.
                 .find_map(|((adapter, _), _)| unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok())
                 .map(|umd| nvidia_version(umd as u64));
+            facts.hags = entries().filter_map(|((_, desc), _)| adapter_hags(desc.AdapterLuid)).max();
         }
     }
     let mut memory = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
@@ -556,17 +610,39 @@ fn hw_sch_mode() -> Option<u32> {
 }
 
 fn check_hags(facts: &Facts) -> Option<Check> {
-    (facts.vendor == 0x10de).then(|| hags_check(hw_sch_mode()))
+    if facts.vendor != 0x10de {
+        return None;
+    }
+    hags_check(facts.hags, hw_sch_mode())
 }
 
-fn hags_check(mode: Option<u32>) -> Check {
+fn hags_check(hags: Option<WddmHags>, mode: Option<u32>) -> Option<Check> {
     let title = "Hardware-accelerated GPU scheduling";
-    match mode {
-        Some(2) => Check::new("hags", title, Status::Ok, "On (needed for DLSS Frame Generation)."),
-        Some(1) => Check::new("hags", title, Status::Warn, "Off: DLSS Frame Generation cannot run without it.").fix("Turn on", true, true),
-        // A missing override, an unknown mode or a failed read cannot establish Off (#269).
-        _ => Check::new("hags", title, Status::Info, "Could not be checked."),
-    }
+    Some(match (hags, mode) {
+        (Some(WddmHags::Unsupported), _) => return None,
+        (Some(WddmHags::On), Some(1)) => Check::new(
+            "hags",
+            title,
+            Status::Warn,
+            "Set to turn off after restart: DLSS Frame Generation cannot run without it.",
+        )
+        .fix("Turn on", true, true),
+        (Some(WddmHags::On), _) | (None, Some(2)) => {
+            Check::new("hags", title, Status::Ok, "On (needed for DLSS Frame Generation).")
+        }
+        (Some(WddmHags::Off), Some(2)) => Check::new(
+            "hags",
+            title,
+            Status::Warn,
+            "Turned on; restart Windows for it to take effect.",
+        ),
+        (Some(WddmHags::Off), _) | (None, Some(1)) => {
+            Check::new("hags", title, Status::Warn, "Off: DLSS Frame Generation cannot run without it.")
+                .fix("Turn on", true, true)
+        }
+        // Only reached when both the kernel query and an explicit registry value are unavailable (#269).
+        (None, _) => Check::new("hags", title, Status::Info, "Could not be checked."),
+    })
 }
 
 /// The primary display against the fastest rate it offers at its resolution.
@@ -776,10 +852,19 @@ const REMAPPERS: &[(&str, &str)] = &[
     ("joytokey.exe", "JoyToKey"),
     ("antimicrox.exe", "AntiMicroX"),
 ];
-const OVERLAYS: &[(&str, &str)] = &[("rtss.exe", "RivaTuner Statistics Server"), ("msiafterburner.exe", "MSI Afterburner")];
+const OVERLAYS: &[(&str, &str)] = &[
+    ("rtss.exe", "RivaTuner Statistics Server"),
+    ("rtsshooksloader64.exe", "RivaTuner Statistics Server"),
+    ("rtsshooksloader.exe", "RivaTuner Statistics Server"),
+];
+const AFTERBURNER_EXE: &str = "msiafterburner.exe";
 
 fn running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str> {
-    let mut found: Vec<&'static str> = list.iter().filter(|(exe, _)| procs.iter().any(|p| p == exe)).map(|(_, n)| *n).collect();
+    let mut found: Vec<&'static str> = list
+        .iter()
+        .filter(|(exe, _)| procs.iter().any(|p| p.eq_ignore_ascii_case(exe)))
+        .map(|(_, n)| *n)
+        .collect();
     found.dedup();
     found
 }
@@ -809,14 +894,27 @@ fn check_controllers(procs: &[String]) -> Check {
 
 fn check_overlays(procs: &[String]) -> Option<Check> {
     let found = running(OVERLAYS, procs);
-    (!found.is_empty()).then(|| {
-        Check::new(
+    if !found.is_empty() {
+        Some(Check::new(
             "overlays",
             "Overlays",
             Status::Warn,
-            format!("{} running: its overlay can crash Frame Generation or cost frames. Close it if you have problems.", found.join(", ")),
-        )
-    })
+            format!(
+                "{} running: its overlay can crash Frame Generation or cost frames. Close it if you have problems.",
+                found.join(", ")
+            ),
+        ))
+    } else if procs.iter().any(|p| p.eq_ignore_ascii_case(AFTERBURNER_EXE)) {
+        // Afterburner's on-screen display comes from RivaTuner; alone it does not hook the game.
+        Some(Check::new(
+            "overlays",
+            "Overlays",
+            Status::Info,
+            "MSI Afterburner is running without RivaTuner, so no overlay hooks the game. If you see GPU crashes, try resetting any GPU overclock.",
+        ))
+    } else {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -1121,16 +1219,82 @@ mod tests {
     }
 
     #[test]
-    fn only_explicitly_disabled_hags_offers_an_admin_fix() {
-        let on = hags_check(Some(2));
-        assert_eq!((on.status, on.fix), (Status::Ok, None));
-        let off = hags_check(Some(1));
-        assert_eq!((off.status, off.fix), (Status::Warn, Some("Turn on")));
-        assert!(off.admin && off.reboot);
+    fn hags_combines_live_wddm_caps_with_registry_reboot_state() {
+        assert_eq!(wddm_hags(0), WddmHags::Unsupported);
+        assert_eq!(wddm_hags(0b001), WddmHags::Off);
+        assert_eq!(wddm_hags(0b011), WddmHags::On);
+        assert_eq!(wddm_hags(0b111), WddmHags::On);
+        // Duplicate DXGI entries for one card pick the real adapter's caps over a virtual mirror.
+        assert_eq!([WddmHags::Unsupported, WddmHags::On].into_iter().max(), Some(WddmHags::On));
+        assert_eq!([WddmHags::Unsupported, WddmHags::Off].into_iter().max(), Some(WddmHags::Off));
+
+        for mode in [None, Some(1), Some(2)] {
+            assert!(hags_check(Some(WddmHags::Unsupported), mode).is_none());
+        }
+        // Windows 11 enables HAGS by default without creating HwSchMode.
+        for mode in [None, Some(2), Some(0)] {
+            let on = hags_check(Some(WddmHags::On), mode).unwrap();
+            assert_eq!((on.status, on.fix), (Status::Ok, None));
+            assert_eq!(on.detail, "On (needed for DLSS Frame Generation).");
+        }
+        // Turned off in the registry while still active in this session.
+        let disabling = hags_check(Some(WddmHags::On), Some(1)).unwrap();
+        assert_eq!((disabling.status, disabling.fix), (Status::Warn, Some("Turn on")));
+        assert!(disabling.admin && disabling.reboot);
+        assert_eq!(
+            disabling.detail,
+            "Set to turn off after restart: DLSS Frame Generation cannot run without it."
+        );
+
+        // Live kernel Off without HwSchMode=2 offers the admin fix (including Win10 default None).
+        for mode in [None, Some(1)] {
+            let off = hags_check(Some(WddmHags::Off), mode).unwrap();
+            assert_eq!((off.status, off.fix), (Status::Warn, Some("Turn on")));
+            assert!(off.admin && off.reboot);
+            assert_eq!(off.detail, "Off: DLSS Frame Generation cannot run without it.");
+        }
+        // Turned on in this session, waiting for a Windows restart: warn without re-offering UAC.
+        let pending = hags_check(Some(WddmHags::Off), Some(2)).unwrap();
+        assert_eq!((pending.status, pending.fix), (Status::Warn, None));
+        assert!(!pending.admin && !pending.reboot);
+        assert_eq!(pending.detail, "Turned on; restart Windows for it to take effect.");
+
+        // Fallback when the kernel query is unavailable.
+        let reg_on = hags_check(None, Some(2)).unwrap();
+        assert_eq!((reg_on.status, reg_on.fix), (Status::Ok, None));
+        let reg_off = hags_check(None, Some(1)).unwrap();
+        assert_eq!((reg_off.status, reg_off.fix), (Status::Warn, Some("Turn on")));
+        assert!(reg_off.admin && reg_off.reboot);
         for mode in [None, Some(0), Some(3)] {
-            let unknown = hags_check(mode);
+            let unknown = hags_check(None, mode).unwrap();
             assert_eq!((unknown.status, unknown.fix), (Status::Info, None));
             assert!(!unknown.admin && !unknown.reboot);
+        }
+    }
+
+    #[test]
+    fn overlays_warn_on_rivatuner_and_only_note_afterburner_alone() {
+        let procs = |names: &[&str]| names.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(check_overlays(&procs(&["explorer.exe"])).is_none());
+
+        let ab_only = check_overlays(&procs(&["MSIAfterburner.exe"])).unwrap();
+        assert_eq!((ab_only.id, ab_only.title, ab_only.status, ab_only.fix), ("overlays", "Overlays", Status::Info, None));
+        assert_eq!(
+            ab_only.detail,
+            "MSI Afterburner is running without RivaTuner, so no overlay hooks the game. If you see GPU crashes, try resetting any GPU overclock."
+        );
+
+        for list in [
+            &["rtss.exe"][..],
+            &["RTSSHooksLoader64.exe"][..],
+            &["rtss.exe", "rtsshooksloader64.exe", "msiafterburner.exe"][..],
+        ] {
+            let warn = check_overlays(&procs(list)).unwrap();
+            assert_eq!((warn.id, warn.title, warn.status, warn.fix), ("overlays", "Overlays", Status::Warn, None));
+            assert_eq!(
+                warn.detail,
+                "RivaTuner Statistics Server running: its overlay can crash Frame Generation or cost frames. Close it if you have problems."
+            );
         }
     }
 

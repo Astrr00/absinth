@@ -323,6 +323,9 @@ function requiredMessages() {
     "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.",
     "Display refresh rate",
     "Open display settings",
+    "Set to turn off after restart: DLSS Frame Generation cannot run without it.",
+    "Turned on; restart Windows for it to take effect.",
+    "MSI Afterburner is running without RivaTuner, so no overlay hooks the game. If you see GPU crashes, try resetting any GPU overclock.",
   ]) {
     assert.ok(nativeSources.includes(JSON.stringify(message)), 'Native message changed: ' + message)
     required.add(message)
@@ -671,6 +674,11 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
         '{0} runs at {1} Hz, but {2} Hz is available at this resolution. Choose it in Windows display settings for smoother motion.'],
       ['AOC 24G2 runs at 60 Hz.', '{0} runs at {1} Hz.'],
     ]) assert.equal(backendText(sample), t(template, 'AOC 24G2', '60', '144'), code + ' ' + template)
+    for (const native of [
+      'Set to turn off after restart: DLSS Frame Generation cannot run without it.',
+      'Turned on; restart Windows for it to take effect.',
+      'MSI Afterburner is running without RivaTuner, so no overlay hooks the game. If you see GPU crashes, try resetting any GPU overclock.',
+    ]) assert.notEqual(backendText(native), native, code + ' ' + native)
     assert.notEqual(backendText('The cache folder does not exist yet. Prepare shaders first.'), 'The cache folder does not exist yet. Prepare shaders first.')
     assert.notEqual(backendText('The game could not read packs.rpf. Verify your game files and try again.'), 'The game could not read packs.rpf. Verify your game files and try again.')
     assert.equal(backendText('untouched diagnostic 0x1234'), 'untouched diagnostic 0x1234')
