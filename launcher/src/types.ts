@@ -51,10 +51,14 @@ export interface LaunchOptions {
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
   perfOverlay: boolean
+  perfOverlayPos: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'
+  perfOverlayOpacity: number
   hidePipelineBanner: boolean
   autoMinimize: boolean
   gameLanguage: string
+  monitor: string
   ultrawide: boolean
+  photoExport: boolean
   disableNativeMods: boolean
   allowTearing: boolean
   vsync: boolean
@@ -111,6 +115,7 @@ export interface Bootstrap {
   singleKeyActions: string[]
   definitions: Definition[]
   notice: string | null
+  autoPlay: boolean
 }
 
 export interface UpdateInfo {
@@ -269,4 +274,59 @@ export interface AchievementsPayload {
   earnedGamerscore: number
   totalGamerscore: number
   items: AchievementItem[]
+}
+
+export interface MonitorInfo {
+  deviceName: string
+  friendlyName: string
+  width: number
+  height: number
+  refreshHz: number
+  isPrimary: boolean
+}
+
+export interface VramApp {
+  pid: number
+  name: string
+  vramMb: number
+  canClose: boolean
+}
+
+export interface VramUsage {
+  totalUsedMb: number
+  apps: VramApp[]
+}
+
+export interface CloseAppResult {
+  closed: boolean
+  message: string
+}
+
+export interface PlaytimeStats {
+  totalSecs: number
+  sessionCount: number
+  lastPlayedAt: number | null
+  lastSessionSecs: number
+}
+
+export interface SaveProfileInfo {
+  id: string
+  name: string
+  createdAt: number
+  lastUsedAt: number
+  saveCount: number
+}
+
+export interface SaveProfilesList {
+  activeId: string
+  profiles: SaveProfileInfo[]
+}
+
+export interface PhotosFolderInfo {
+  path: string
+  count: number
+}
+
+export interface ShortcutResult {
+  path: string
 }

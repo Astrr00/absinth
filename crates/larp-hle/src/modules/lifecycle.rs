@@ -116,6 +116,23 @@ pub extern "system" fn CreateWindowExA(
 /// its proportions, and centred; what it shows is scaled to it (the swap
 /// chain stretches).
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    if parent.is_null()
+        && let Some(mon) = larp_gpu::monitor::requested_in_current_dpi()
+    {
+        if width > 0 && height > 0 {
+            let (left, top, w, h) = larp_gpu::monitor::center_in_work(mon.work, width, height);
+            tracing::debug!(
+                monitor = %mon.device_name,
+                left,
+                top,
+                width = w,
+                height = h,
+                "title window: placed on LARP_MONITOR"
+            );
+            return (left, top, w, h);
+        }
+        return (mon.work[0], mon.work[1], width, height);
+    }
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
@@ -320,6 +337,8 @@ pub fn wait_for_previous() {
 fn end() {
     // Release stiff DualSense triggers and stop pad rumble before ending.
     super::gameinput::shutdown();
+    // Release NVML / D3DKMT / ADL / PDH thermal handles cleanly before terminating.
+    larp_gpu::overlay::shutdown_temps();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.

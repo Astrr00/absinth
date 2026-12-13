@@ -50,10 +50,14 @@ pub fn borderless_watcher(mode: Borderless, want: Option<(u32, u32)>) {
             if aspect.is_none() && now.b > now.t { aspect = Some((now.r - now.l) as f64 / (now.b - now.t) as f64); }
             let style = GetWindowLongPtrW(f.hwnd, -16);
             if style & 0x00C00000 != 0 { SetWindowLongPtrW(f.hwnd, -16, (style & !0x00CF0000 & !0x00040000) | 0x80000000u32 as isize); }
-            let mon = MonitorFromWindow(f.hwnd, 2);
-            let mut mi = MonitorInfo { size: size_of::<MonitorInfo>() as u32, monitor: Rect::default(), work: Rect::default(), flags: 0 };
-            if GetMonitorInfoW(mon, &mut mi) == 0 { continue; }
-            let m = mi.monitor;
+            let m = if let Some(req) = crate::sys::requested_monitor_rect_in_current_dpi() {
+                req
+            } else {
+                let mon = MonitorFromWindow(f.hwnd, 2);
+                let mut mi = MonitorInfo { size: size_of::<MonitorInfo>() as u32, monitor: Rect::default(), work: Rect::default(), flags: 0 };
+                if GetMonitorInfoW(mon, &mut mi) == 0 { continue; }
+                mi.monitor
+            };
             let target = match (mode, aspect) { (Borderless::Fit, Some(a)) => fit(m, a), _ => m };
             let bars = (target.l, target.t, target.r, target.b) != (m.l, m.t, m.r, m.b);
             let fg = GetForegroundWindow() == f.hwnd;

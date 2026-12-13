@@ -38,7 +38,7 @@ function fixture() {
     window: { addEventListener() {}, setInterval() {} },
     drawSettingsTabContent() { button.isConnected = false },
     updateChrome() {}, setNotice(message) { state.notice = message },
-    started: [], starting: false, runtimeBusy: false, modsBusy: false, telemetry: {}, autoPlayPending: false,
+    started: [], starting: false, runtimeBusy: false, modsBusy: false, saveProfilesBusy: false, telemetry: {}, autoPlayPending: false,
     resetLiveMetrics() {}, isBusyProcess: () => state.starting, flushPendingWrites: () => state.configQueue,
     cacheWrite: undefined, structuredClone, configQueue: Promise.resolve(), savingCount: 0,
     updateSyncPill() {}, flashSaved() {}, reportSaveFailure(error) { state.notice = error },

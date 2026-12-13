@@ -264,6 +264,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
+        Target::PanelPos => larp_gpu::overlay::CornerPos::parse(&text).map(|p| f64::from(p as u32)),
+        Target::PanelOpacity => larp_gpu::overlay::parse_panel_opacity(&text).map(f64::from),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -317,6 +319,12 @@ fn ours(target: Target, value: Option<f64>) {
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
+        Target::PanelPos => larp_gpu::overlay::ask_panel_pos(
+            larp_gpu::overlay::CornerPos::from_u32(value.unwrap_or(0.0).round() as u32),
+        ),
+        Target::PanelOpacity => larp_gpu::overlay::ask_panel_opacity(
+            value.map_or(larp_gpu::overlay::DEFAULT_PANEL_OPACITY, |v| v.round() as u32),
+        ),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -342,6 +350,8 @@ fn ours_status(target: Target) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::PanelPos
+        | Target::PanelOpacity
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -721,7 +731,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => None,
+            | Target::PanelScale
+            | Target::PanelPos
+            | Target::PanelOpacity => None,
         }
     }
 }
@@ -759,7 +771,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => {}
+            | Target::PanelScale
+            | Target::PanelPos
+            | Target::PanelOpacity => {}
         }
     }
 }
@@ -1269,6 +1283,115 @@ mod tests {
         }
         press(TOGGLE);
         assert_eq!(first_person_fov(), Some(91.0));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn panel_pos_and_opacity_roundtrip_legacy_ini_and_respect_env() {
+        use larp_gpu::overlay::{CornerPos, DEFAULT_PANEL_OPACITY, panel_opacity, panel_pos};
+        use std::fs;
+
+        // Isolate global settings/overlay state and env vars in child processes.
+        const CHILD: &str = "LARP_TEST_PANEL_POS_OPACITY";
+        let Ok(case) = std::env::var(CHILD) else {
+            for (case, pos_env, op_env) in [
+                ("legacy_and_menu", None, None),
+                ("env_override", Some("bottom-right"), Some("60")),
+                ("env_invalid", Some("middle"), Some("10")),
+            ] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, case)
+                    .env_remove("LARP_PERF_OVERLAY_POS")
+                    .env_remove("LARP_PERF_OVERLAY_OPACITY");
+                if let Some(v) = pos_env {
+                    cmd.env("LARP_PERF_OVERLAY_POS", v);
+                }
+                if let Some(v) = op_env {
+                    cmd.env("LARP_PERF_OVERLAY_OPACITY", v);
+                }
+                let output = cmd.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{case}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+
+        assert!(file::default_text().contains("panel_pos = default\n"));
+        assert!(file::default_text().contains("panel_opacity = default\n"));
+
+        let path = std::env::temp_dir().join(format!("larp-panel-pos-{}.ini", std::process::id()));
+        // Legacy settings.ini without panel_pos or panel_opacity must load defaults cleanly.
+        let legacy = "[picture]\npanel_scale = 100%\n";
+        fs::write(&path, legacy).unwrap();
+        load(path.clone());
+
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        let row_of = |target: Target| {
+            SETTINGS
+                .iter()
+                .filter(|s| s.page == larp_game::settings::Page::Picture && !s.at_launch() && !s.ini_only())
+                .position(|s| s.target == target)
+                .unwrap()
+        };
+
+        match case.as_str() {
+            "legacy_and_menu" => {
+                assert_eq!(panel_pos(), CornerPos::TopLeft);
+                assert_eq!(panel_opacity(), DEFAULT_PANEL_OPACITY);
+
+                let pos_row = row_of(Target::PanelPos);
+                let op_row = row_of(Target::PanelOpacity);
+                assert_eq!(op_row, pos_row + 1);
+
+                press(TOGGLE);
+                for _ in 0..pos_row {
+                    press(DOWN);
+                }
+                // Cycle default -> top-left -> top-right -> save!
+                press(CONFIRM);
+                press(RIGHT);
+                press(RIGHT);
+                press(CONFIRM);
+                assert_eq!(panel_pos(), CornerPos::TopRight);
+                let saved = fs::read_to_string(&path).unwrap();
+                assert!(saved.contains("panel_pos = top-right"), "{saved}");
+
+                // Move down to panel_opacity, cycle default -> 25% -> 40% -> save!
+                press(DOWN);
+                press(CONFIRM);
+                press(RIGHT);
+                press(RIGHT);
+                press(CONFIRM);
+                assert_eq!(panel_opacity(), 40);
+                let saved = fs::read_to_string(&path).unwrap();
+                assert!(saved.contains("panel_opacity = 40%"), "{saved}");
+                press(TOGGLE);
+
+                // Reloading saved settings.ini restores exact values.
+                load(path.clone());
+                assert_eq!(panel_pos(), CornerPos::TopRight);
+                assert_eq!(panel_opacity(), 40);
+            }
+            "env_override" => {
+                assert_eq!(panel_pos(), CornerPos::BottomRight);
+                assert_eq!(panel_opacity(), 60);
+            }
+            "env_invalid" => {
+                // Invalid env vars fall back to defaults safely.
+                assert_eq!(panel_pos(), CornerPos::TopLeft);
+                assert_eq!(panel_opacity(), DEFAULT_PANEL_OPACITY);
+            }
+            other => panic!("unexpected case {other}"),
+        }
+
         fs::remove_file(path).unwrap();
     }
 

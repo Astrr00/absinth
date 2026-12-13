@@ -7,16 +7,24 @@ mod cpu;
 mod hardware;
 mod mods;
 mod pcsetup;
+mod playtime;
 mod process;
 mod runtimes;
 mod save_import;
+mod save_profiles;
 mod settings;
+mod shortcut;
 mod updater;
+mod vram_check;
 
 use std::{
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, ensure};
@@ -31,6 +39,7 @@ struct Launcher {
     operations: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<bool>>,
     runner: process::Runner,
+    auto_play: Arc<AtomicBool>,
 }
 
 type Reply<T> = std::result::Result<T, String>;
@@ -50,6 +59,17 @@ struct Bootstrap {
     single_key_actions: &'static [&'static str],
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
+    auto_play: bool,
+}
+
+fn has_play_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    args.into_iter()
+        .skip(1)
+        .any(|arg| arg.as_ref().eq_ignore_ascii_case(shortcut::QUICK_PLAY_ARG))
 }
 
 #[tauri::command]
@@ -64,6 +84,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         single_key_actions: bindings::SINGLE_KEY_ACTIONS,
         definitions: settings::definitions(),
         notice,
+        auto_play: state.auto_play.swap(false, Ordering::SeqCst),
     }
 }
 
@@ -107,6 +128,47 @@ fn hardware_info() -> hardware::Hardware {
 #[tauri::command(async)]
 fn display_info() -> Option<hardware::DisplayInfo> {
     hardware::primary_display().map(|monitor| monitor.info())
+}
+
+/// All active non-mirroring displays, primary first (#810, #261).
+#[tauri::command(async)]
+fn list_monitors() -> Vec<hardware::MonitorInfo> {
+    hardware::list_monitors()
+}
+
+/// Pre-Flight VRAM check (#915): live per-process dedicated GPU memory usage.
+#[tauri::command]
+async fn vram_usage() -> Reply<vram_check::VramUsage> {
+    async_runtime::spawn_blocking(|| reply(vram_check::vram_usage()))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Pre-Flight VRAM check (#915): safely sends `WM_CLOSE` to a non-system app.
+#[tauri::command]
+async fn close_vram_app(
+    pid: u32,
+    expected_name: Option<String>,
+) -> Reply<vram_check::CloseAppResult> {
+    async_runtime::spawn_blocking(move || {
+        reply(vram_check::close_vram_app(pid, expected_name.as_deref()))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Total playtime statistics (#1510, #1467).
+#[tauri::command]
+fn playtime_status(state: State<'_, Launcher>, config: Config) -> Reply<playtime::PlaytimeStats> {
+    reply(playtime::load_for(&config.paths.data_dir, &state.base))
+}
+
+/// Creates `Absinth (Quick Play).lnk` on the user's Desktop (#77).
+#[tauri::command]
+async fn create_desktop_shortcut() -> Reply<shortcut::ShortcutResult> {
+    async_runtime::spawn_blocking(|| reply(shortcut::create_desktop_shortcut()))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -399,6 +461,82 @@ fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) 
     reply(save_import::import_saves(&source, &data_dir))
 }
 
+// Serialize save-profile mutations with Play, shader prep, save imports, and
+// any externally running `absinth.exe` instance (#160).
+fn mutate_save_profiles<T>(
+    state: &Launcher,
+    config: &Config,
+    action: impl FnOnce(&Path) -> Result<T>,
+) -> Reply<T> {
+    let _operation = state
+        .operations
+        .try_lock()
+        .map_err(|_| "Another launcher operation is in progress".to_owned())?;
+    let _settings = state.settings_io.lock().unwrap();
+    if state.runner.busy() || vram_check::is_game_process_running() {
+        return Err("Close Absinth before changing save profiles.".into());
+    }
+    reply(
+        save_profiles::resolve_title_dir(&config.paths.data_dir, &state.base)
+            .and_then(|title| action(&title)),
+    )
+}
+
+#[tauri::command]
+fn save_profiles_list(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<save_profiles::SaveProfilesList> {
+    reply(
+        save_profiles::resolve_title_dir(&config.paths.data_dir, &state.base)
+            .and_then(|title| save_profiles::list(&title)),
+    )
+}
+
+#[tauri::command]
+fn save_profile_create(
+    state: State<'_, Launcher>,
+    config: Config,
+    name: String,
+    copy_current: bool,
+) -> Reply<save_profiles::SaveProfilesList> {
+    mutate_save_profiles(&state, &config, |title| {
+        save_profiles::create(title, &name, copy_current)
+    })
+}
+
+#[tauri::command]
+fn save_profile_switch(
+    state: State<'_, Launcher>,
+    config: Config,
+    target_id: String,
+) -> Reply<save_profiles::SaveProfilesList> {
+    mutate_save_profiles(&state, &config, |title| {
+        save_profiles::switch(title, &target_id)
+    })
+}
+
+#[tauri::command]
+fn save_profile_rename(
+    state: State<'_, Launcher>,
+    config: Config,
+    id: String,
+    new_name: String,
+) -> Reply<save_profiles::SaveProfilesList> {
+    mutate_save_profiles(&state, &config, |title| {
+        save_profiles::rename(title, &id, &new_name)
+    })
+}
+
+#[tauri::command]
+fn save_profile_delete(
+    state: State<'_, Launcher>,
+    config: Config,
+    id: String,
+) -> Reply<save_profiles::SaveProfilesList> {
+    mutate_save_profiles(&state, &config, |title| save_profiles::delete(title, &id))
+}
+
 #[tauri::command]
 fn open_link(name: String) -> Reply<()> {
     reply((|| {
@@ -480,6 +618,53 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     reply(fs::create_dir_all(&logs).context("Creating the logs folder").and_then(|_| open_directory(&logs)))
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PhotosFolderInfo {
+    path: PathBuf,
+    count: usize,
+}
+
+fn is_photo_extension(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("jpg")
+            || ext.eq_ignore_ascii_case("jpeg")
+            || ext.eq_ignore_ascii_case("png")
+            || ext.eq_ignore_ascii_case("webp")
+            || ext.eq_ignore_ascii_case("bmp")
+    })
+}
+
+fn prepare_photos_folder(data_dir: &Path, fallback_base: &Path) -> Result<PhotosFolderInfo> {
+    let title = save_profiles::resolve_title_dir(data_dir, fallback_base)?;
+    let photos = title.join("Photos");
+    fs::create_dir_all(&photos).context("Creating the Photos folder")?;
+    let mut count = 0usize;
+    for entry in fs::read_dir(&photos).with_context(|| format!("Reading {}", photos.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && !save_import::linked(&meta))
+            && is_photo_extension(&path)
+        {
+            count += 1;
+        }
+    }
+    Ok(PhotosFolderInfo {
+        path: photos,
+        count,
+    })
+}
+
+#[tauri::command]
+fn open_photos_folder(state: State<'_, Launcher>, config: Config) -> Reply<PhotosFolderInfo> {
+    reply((|| {
+        let info = prepare_photos_folder(&config.paths.data_dir, &state.base)?;
+        open_directory(&info.path)?;
+        Ok(info)
+    })())
+}
+
 #[tauri::command]
 fn open_cache(path: PathBuf) -> Reply<()> {
     reply((|| {
@@ -487,6 +672,41 @@ fn open_cache(path: PathBuf) -> Reply<()> {
         ensure!(path.is_dir(), "The cache folder does not exist yet. Prepare shaders first.");
         open_directory(&path)
     })())
+}
+
+#[test]
+fn prepare_photos_folder_creates_directory_and_counts_only_image_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let info = prepare_photos_folder(&data, temp.path()).unwrap();
+    let expected = data.join(save_import::TITLE).join("Photos");
+    assert_eq!(info.path, expected);
+    assert!(expected.is_dir());
+    assert_eq!(info.count, 0);
+
+    fs::write(expected.join("shot1.jpg"), b"\xff\xd8\xff").unwrap();
+    fs::write(expected.join("shot2.JPEG"), b"\xff\xd8\xff").unwrap();
+    fs::write(expected.join("shot3.png"), b"\x89PNG").unwrap();
+    fs::write(expected.join("notes.txt"), b"ignore").unwrap();
+    fs::create_dir(expected.join("subdir.jpg")).unwrap();
+
+    let after = prepare_photos_folder(&data, temp.path()).unwrap();
+    assert_eq!(after.count, 3);
+
+    // Unset data_dir falls back to <base>\data\7952987A\Photos.
+    let fallback = prepare_photos_folder(Path::new(""), temp.path()).unwrap();
+    assert_eq!(fallback.path, expected);
+    assert_eq!(fallback.count, 3);
+}
+
+#[test]
+fn play_cli_flag_detection_ignores_exe_name_and_matches_play_arg() {
+    assert!(!has_play_flag(["absinth-launcher.exe"]));
+    assert!(!has_play_flag(["--play"]));
+    assert!(!has_play_flag(["absinth-launcher.exe", "--other"]));
+    assert!(has_play_flag(["absinth-launcher.exe", "--play"]));
+    assert!(has_play_flag(["absinth-launcher.exe", "--PLAY"]));
+    assert!(has_play_flag(["absinth-launcher.exe", "--foo", "--play"]));
 }
 
 #[test]
@@ -561,11 +781,13 @@ fn main() {
             fs::create_dir_all(&webview_data)?;
             // Read before the window exists, so a maximized window never flashes at its normal size (#1150).
             let maximized = config::saved_maximized(&base);
+            let auto_play = has_play_flag(std::env::args_os());
             app.manage(Launcher {
                 base,
                 operations: Arc::default(),
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
+                auto_play: Arc::new(AtomicBool::new(auto_play)),
             });
             let window = &app.config().app.windows[0];
             let result = tauri::WebviewWindowBuilder::from_config(app, window)?
@@ -592,6 +814,11 @@ fn main() {
             bootstrap,
             hardware_info,
             display_info,
+            list_monitors,
+            vram_usage,
+            close_vram_app,
+            playtime_status,
+            create_desktop_shortcut,
             check_path,
             save_config,
             save_window_state,
@@ -611,6 +838,7 @@ fn main() {
             install_update,
             open_logs,
             open_cache,
+            open_photos_folder,
             list_mods,
             check_mods_dir,
             toggle_mod,
@@ -622,6 +850,11 @@ fn main() {
             pc_fix,
             find_saves,
             import_saves,
+            save_profiles_list,
+            save_profile_create,
+            save_profile_switch,
+            save_profile_rename,
+            save_profile_delete,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");

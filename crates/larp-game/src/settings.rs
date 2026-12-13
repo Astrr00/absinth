@@ -80,6 +80,10 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// F9 performance overlay screen corner (`top-left`, `top-right`, `bottom-left`, `bottom-right`).
+    PanelPos,
+    /// F9 performance overlay background and border opacity (`25%` to `100%`).
+    PanelOpacity,
 }
 
 impl Target {
@@ -105,6 +109,8 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::PanelPos => Some("top-left"),
+            Target::PanelOpacity => Some("85%"),
         }
     }
 
@@ -130,7 +136,9 @@ impl Target {
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => false,
+            | Target::PanelScale
+            | Target::PanelPos
+            | Target::PanelOpacity => false,
         }
     }
 }
@@ -336,6 +344,20 @@ const PANEL_SCALES: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
     c("200%", 2.0),
+];
+const PANEL_POSITIONS: &[Choice] = &[
+    c("top-left", 0.0),
+    c("top-right", 1.0),
+    c("bottom-left", 2.0),
+    c("bottom-right", 3.0),
+];
+const PANEL_OPACITIES: &[Choice] = &[
+    c("25%", 25.0),
+    c("40%", 40.0),
+    c("55%", 55.0),
+    c("70%", 70.0),
+    c("85%", 85.0),
+    c("100%", 100.0),
 ];
 
 const DENSITY_SCALE: &[Choice] = &[
@@ -772,6 +794,26 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_PANEL_SCALE"),
     },
+    Setting {
+        key: "panel_pos",
+        page: Page::Picture,
+        label: "Performance overlay position",
+        about: "Screen corner for the F9 performance overlay: top-left, top-right, bottom-left, or bottom-right.",
+        target: Target::PanelPos,
+        choices: PANEL_POSITIONS,
+        when: When::Now,
+        env: Some("LARP_PERF_OVERLAY_POS"),
+    },
+    Setting {
+        key: "panel_opacity",
+        page: Page::Picture,
+        label: "Performance overlay opacity",
+        about: "Background and border opacity for the F9 performance overlay (25% to 100%). Text stays opaque.",
+        target: Target::PanelOpacity,
+        choices: PANEL_OPACITIES,
+        when: When::Now,
+        env: Some("LARP_PERF_OVERLAY_OPACITY"),
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -942,6 +984,30 @@ mod tests {
         for (choice, percent) in def.choices.iter().zip([75, 100, 125, 150, 200]) {
             assert_eq!(choice.text, format!("{percent}%"));
             assert_eq!(choice.value, f64::from(percent) / 100.0);
+        }
+
+        let pos = SETTINGS.iter().find(|s| s.key == "panel_pos").unwrap();
+        assert_eq!(pos.page, Page::Picture);
+        assert_eq!(pos.target, Target::PanelPos);
+        assert_eq!(pos.target.layer_default(), Some("top-left"));
+        assert!(!pos.target.in_block() && !pos.at_launch() && !pos.ini_only());
+        assert_eq!(pos.when, When::Now);
+        assert_eq!(pos.env, Some("LARP_PERF_OVERLAY_POS"));
+        assert!(pos.label.len() < 32 && lines(pos.about, 74) <= 2);
+        let pos_names: Vec<&str> = pos.choices.iter().map(|c| c.text).collect();
+        assert_eq!(pos_names, ["top-left", "top-right", "bottom-left", "bottom-right"]);
+
+        let op = SETTINGS.iter().find(|s| s.key == "panel_opacity").unwrap();
+        assert_eq!(op.page, Page::Picture);
+        assert_eq!(op.target, Target::PanelOpacity);
+        assert_eq!(op.target.layer_default(), Some("85%"));
+        assert!(!op.target.in_block() && !op.at_launch() && !op.ini_only());
+        assert_eq!(op.when, When::Now);
+        assert_eq!(op.env, Some("LARP_PERF_OVERLAY_OPACITY"));
+        assert!(op.label.len() < 32 && lines(op.about, 74) <= 2);
+        for (choice, percent) in op.choices.iter().zip([25, 40, 55, 70, 85, 100]) {
+            assert_eq!(choice.text, format!("{percent}%"));
+            assert_eq!(choice.value, f64::from(percent));
         }
     }
 

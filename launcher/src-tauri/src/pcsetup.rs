@@ -645,6 +645,152 @@ fn hags_check(hags: Option<WddmHags>, mode: Option<u32>) -> Option<Check> {
     })
 }
 
+#[cfg(windows)]
+fn mmcss_start_type() -> Option<u32> {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+
+    let mut data = 0u32;
+    let mut size = std::mem::size_of_val(&data) as u32;
+    // SAFETY: the requested type and the buffer are both one DWORD.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SYSTEM\CurrentControlSet\Services\MMCSS"),
+            w!("Start"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut data).cast()),
+            Some(&mut size),
+        )
+    };
+    (status.is_ok() && size == 4).then_some(data)
+}
+
+#[cfg(not(windows))]
+fn mmcss_start_type() -> Option<u32> {
+    None
+}
+
+/// Queries live Windows service status for `MMCSS` via SCM (`SERVICE_QUERY_STATUS`,
+/// requires no admin privileges). Returns `Some(true)` when running/starting,
+/// `Some(false)` when stopped, or `None` when SCM cannot be queried.
+#[cfg(windows)]
+fn mmcss_running() -> Option<bool> {
+    use std::ffi::c_void;
+
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SERVICE_STOPPED: u32 = 0x0001;
+    const SERVICE_START_PENDING: u32 = 0x0002;
+    const SERVICE_RUNNING: u32 = 0x0004;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ServiceStatus {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenSCManagerW(
+            lp_machine_name: *const u16,
+            lp_database_name: *const u16,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn OpenServiceW(
+            h_sc_manager: *mut c_void,
+            lp_service_name: *const u16,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn QueryServiceStatus(
+            h_service: *mut c_void,
+            lp_service_status: *mut ServiceStatus,
+        ) -> i32;
+        fn CloseServiceHandle(h_sc_object: *mut c_void) -> i32;
+    }
+
+    // SAFETY: read-only SCM connect and service status query.
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return None;
+        }
+        let name: Vec<u16> = "MMCSS".encode_utf16().chain([0]).collect();
+        let svc = OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_STATUS);
+        if svc.is_null() {
+            let _ = CloseServiceHandle(scm);
+            return None;
+        }
+        let mut status = ServiceStatus::default();
+        let ok = QueryServiceStatus(svc, &mut status) != 0;
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+        if !ok {
+            return None;
+        }
+        match status.dw_current_state {
+            SERVICE_RUNNING | SERVICE_START_PENDING => Some(true),
+            SERVICE_STOPPED => Some(false),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn mmcss_running() -> Option<bool> {
+    None
+}
+
+fn check_mmcss() -> Check {
+    mmcss_check(mmcss_start_type(), mmcss_running())
+}
+
+fn mmcss_check(start: Option<u32>, running: Option<bool>) -> Check {
+    let title = "MMCSS audio service";
+    match (start, running) {
+        (Some(4), _) => Check::new(
+            "mmcss",
+            title,
+            Status::Warn,
+            "Multimedia Class Scheduler (MMCSS) is disabled. Real-time audio threads cannot be prioritized, which can cause audio crackling in-game.",
+        )
+        .fix("Enable MMCSS", true, true),
+        (Some(0..=2), Some(false)) => Check::new(
+            "mmcss",
+            title,
+            Status::Warn,
+            "Multimedia Class Scheduler (MMCSS) is stopped. Audio threads may miss real-time priority and cause audio crackling in-game. Restart Windows or start the MMCSS service.",
+        ),
+        (Some(3), Some(false)) => Check::new(
+            "mmcss",
+            title,
+            Status::Warn,
+            "Multimedia Class Scheduler (MMCSS) is stopped (Manual start). Enabling Automatic start helps prevent audio crackling in-game.",
+        )
+        .fix("Enable MMCSS", true, true),
+        (Some(0..=3), _) | (None, Some(true)) => Check::new(
+            "mmcss",
+            title,
+            Status::Ok,
+            "Multimedia Class Scheduler (MMCSS) is enabled (helps prevent audio crackling).",
+        ),
+        (None, Some(false)) => Check::new(
+            "mmcss",
+            title,
+            Status::Warn,
+            "Multimedia Class Scheduler (MMCSS) is stopped. Real-time audio threads may miss priority and cause audio crackling in-game.",
+        ),
+        _ => Check::new("mmcss", title, Status::Info, "Could not be checked."),
+    }
+}
+
 /// The primary display against the fastest rate it offers at its resolution.
 /// Only a link to Windows display settings, never a change from here: Windows
 /// Settings keeps a new mode only after the user confirms it, so a listed mode
@@ -968,6 +1114,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     }
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
+    checks.push(check_mmcss());
     checks.push(refresh_check(primary_display().as_ref()));
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
@@ -993,6 +1140,12 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name HwSchMode -Type DWord -Value 2",
             )?;
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
+        }
+        "mmcss" => {
+            elevated_powershell(
+                "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\MMCSS' -Name Start -Type DWord -Value 2",
+            )?;
+            Ok("MMCSS audio service enabled. Restart Windows to apply it.".into())
         }
         "nvprofile" => {
             if let Some(reason) = crate::cpu::incompatibility(exe) {
@@ -1317,6 +1470,53 @@ mod tests {
         let unknown = refresh_check(None);
         assert_eq!((unknown.status, unknown.fix), (Status::Info, None));
         assert_eq!(unknown.detail, "Could not be checked.");
+    }
+
+    #[test]
+    fn mmcss_warns_only_when_disabled_or_stopped() {
+        for (start, running) in [
+            (Some(2), Some(true)),
+            (Some(2), None),
+            (Some(3), Some(true)),
+            (Some(3), None),
+            (None, Some(true)),
+        ] {
+            let ok = mmcss_check(start, running);
+            assert_eq!((ok.id, ok.status, ok.fix), ("mmcss", Status::Ok, None), "{start:?}/{running:?}");
+            assert!(ok.detail.contains("audio crackling"));
+        }
+
+        for running in [Some(false), Some(true), None] {
+            let disabled = mmcss_check(Some(4), running);
+            assert_eq!(
+                (disabled.id, disabled.status, disabled.fix),
+                ("mmcss", Status::Warn, Some("Enable MMCSS")),
+                "{running:?}"
+            );
+            assert!(disabled.admin && disabled.reboot);
+            assert!(disabled.detail.contains("audio crackling"));
+        }
+
+        let stopped_auto = mmcss_check(Some(2), Some(false));
+        assert_eq!((stopped_auto.status, stopped_auto.fix), (Status::Warn, None));
+        assert!(stopped_auto.detail.contains("audio crackling"));
+
+        let stopped_manual = mmcss_check(Some(3), Some(false));
+        assert_eq!((stopped_manual.status, stopped_manual.fix), (Status::Warn, Some("Enable MMCSS")));
+
+        let unknown = mmcss_check(None, None);
+        assert_eq!((unknown.status, unknown.fix), (Status::Info, None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_mmcss_check_reports_enabled_without_false_positive() {
+        let check = check_mmcss();
+        assert_eq!(check.id, "mmcss");
+        // Verify on this host that an enabled MMCSS service is cleanly detected as Ok.
+        if mmcss_start_type() != Some(4) && mmcss_running() != Some(false) {
+            assert_eq!(check.status, Status::Ok, "unexpected status: {check:?}");
+        }
     }
 
     #[test]

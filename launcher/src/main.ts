@@ -68,6 +68,7 @@ import type {
   Bindings,
   BindingsPayload,
   Bootstrap,
+  CloseAppResult,
   Config,
   Definition,
   DisplayInfo,
@@ -76,23 +77,30 @@ import type {
   LiveTelemetry,
   LogFilter,
   LogLine,
+  MonitorInfo,
   Package,
   PathCheckState,
   Paths,
+  PhotosFolderInfo,
+  PlaytimeStats,
   PresetId,
   ProcessKind,
   ProcessStatus,
   PromptStyle,
   RuntimeProgress,
+  SaveProfileInfo,
+  SaveProfilesList,
   SaveSource,
   SetupCheck,
   SettingsTab,
+  ShortcutResult,
   SprintMode,
   StoredLogLine,
   Tab,
   UpdateInfo,
   UpdateProgress,
   Values,
+  VramUsage,
 } from './types'
 import { backendText } from './backend-text'
 import { esc, navigationIndex, renderChoices, renderSwitch } from './ui'
@@ -219,6 +227,21 @@ let autoPlayPending = false
 let customEnvDraft: string | undefined
 let customEnvChecked = false
 let windowStateRequest = 0
+let monitors: MonitorInfo[] = []
+let monitorsRequest = 0
+let playtime: PlaytimeStats | null = null
+let playtimeRequest = 0
+let vramUsage: VramUsage | null = null
+let vramLoading = false
+let vramError: string | null = null
+let vramClosingPid: number | null = null
+let vramRequest = 0
+let saveProfiles: SaveProfilesList | null = null
+let saveProfilesLoading = false
+let saveProfilesBusy = false
+let saveProfilesRequest = 0
+let startupAutoPlayPending = false
+let optionRangeSaveTimer: number | undefined
 
 /* ============================================================================
  * Utilities
@@ -1436,6 +1459,116 @@ function updateFactsBar(): void {
   if (bar) replaceContent(bar, renderFactsBarInner())
 }
 
+function formatPlaytime(stats: PlaytimeStats | null): string {
+  if (!stats || stats.totalSecs <= 0) return t('No playtime recorded yet')
+  const total = Math.floor(stats.totalSecs)
+  const duration =
+    total < 60
+      ? t('{0}s', total)
+      : total < 3600
+        ? t('{0}m', Math.floor(total / 60))
+        : t('{0}h {1}m', Math.floor(total / 3600), Math.floor((total % 3600) / 60))
+  const sessions = stats.sessionCount === 1 ? t('1 session') : t('{0} sessions', stats.sessionCount)
+  return `${duration} · ${sessions}`
+}
+
+function formatMonitorLabel(monitor: MonitorInfo): string {
+  const parts = [`${monitor.width}×${monitor.height}`]
+  if (monitor.refreshHz > 1) parts.push(`${monitor.refreshHz} Hz`)
+  if (monitor.isPrimary) parts.push(t('Primary'))
+  return `${monitor.friendlyName} (${parts.join(' · ')})`
+}
+
+function renderPlayStatusStripInner(): string {
+  const playtimeText = formatPlaytime(playtime)
+  const profiles = saveProfiles?.profiles ?? []
+  const showProfileSwitcher = profiles.length > 1
+  const locked = saveProfilesBusy || isBusyProcess() || updateInstalling
+  const profileHtml = showProfileSwitcher
+    ? `
+      <div class="play-profile-picker">
+        <label class="play-status-label" for="play-profile-select">${tx('Save profile')}</label>
+        <div class="select-wrap play-profile-select-wrap">
+          <select id="play-profile-select" class="select-native play-profile-select" data-play-profile-switch${locked ? ' disabled' : ''}>
+            ${profiles
+              .map(
+                p => `<option value="${esc(p.id)}"${p.id === saveProfiles?.activeId ? ' selected' : ''}>${esc(p.name)}</option>`,
+              )
+              .join('')}
+          </select>
+          <span class="select-chevron">${icons.chevron}</span>
+        </div>
+      </div>`
+    : ''
+
+  return `
+    <div class="play-playtime">
+      <span class="play-status-label">${tx('Total playtime')}</span>
+      <span class="play-playtime-val">${esc(playtimeText)}</span>
+    </div>
+    ${profileHtml}`
+}
+
+function updatePlayStatusStrip(): void {
+  const host = el('play-status-strip')
+  if (host) replaceContent(host, renderPlayStatusStripInner())
+}
+
+function renderVramCardInner(): string {
+  const apps = vramUsage?.apps ?? []
+  const hasApps = apps.length > 0
+  const dotCls = vramLoading && !vramUsage ? 'hollow' : vramError ? 'warn' : hasApps ? 'warn' : 'ok'
+  const appsMb = apps.reduce((sum, app) => sum + app.vramMb, 0)
+  const summary =
+    vramLoading && !vramUsage
+      ? t('Checking background GPU memory…')
+      : vramError
+        ? backendText(vramError)
+        : !vramUsage
+          ? t('Press Refresh to check background GPU memory.')
+          : hasApps
+            ? t('{0} MB used by background apps ({1} MB total)', appsMb, vramUsage.totalUsedMb)
+            : vramUsage.totalUsedMb > 0
+              ? t('No heavy background apps · {0} MB total in use', vramUsage.totalUsedMb)
+              : t('No heavy background apps using VRAM')
+
+  const rowsHtml = hasApps
+    ? `<div class="vram-app-list">${apps
+        .map(app => {
+          const closing = vramClosingPid === app.pid
+          return `
+            <div class="vram-app-row">
+              <span class="vram-app-name" title="${esc(app.name)}">${esc(app.name)}</span>
+              <span class="vram-app-mb">${app.vramMb} MB</span>
+              ${
+                app.canClose
+                  ? `<button type="button" class="btn sm ghost" data-action="vram-close" data-pid="${app.pid}" data-app-name="${esc(app.name)}"${vramClosingPid !== null ? ' disabled' : ''}>${closing ? tx('Closing…') : tx('Close')}</button>`
+                  : `<span class="vram-app-tag">${tx('Manual')}</span>`
+              }
+            </div>`
+        })
+        .join('')}</div>`
+    : ''
+
+  return `
+    <div class="vram-card-head">
+      <div class="vram-card-meta">
+        <span class="dot ${dotCls}"></span>
+        <span class="vram-card-title">${tx('Background VRAM')}</span>
+        <span class="vram-card-summary">${esc(summary)}</span>
+      </div>
+      <button type="button" class="btn sm ghost" data-action="vram-refresh"${vramLoading || vramClosingPid !== null ? ' disabled' : ''}>
+        ${icons.refresh}<span>${tx('Refresh')}</span>
+      </button>
+    </div>
+    ${rowsHtml}`
+}
+
+function updateVramCard(): void {
+  const host = el('play-vram-card')
+  if (host) replaceContent(host, renderVramCardInner())
+}
+
 function renderPlay(): string {
   if (!ready) {
     return `
@@ -1447,6 +1580,9 @@ function renderPlay(): string {
 
   return `
     <div class="play-stack">
+      <section class="play-status-strip" id="play-status-strip" aria-label="${tx('Total playtime')}">
+        ${renderPlayStatusStripInner()}
+      </section>
       <section class="live-panel" id="hero-telemetry" aria-label="${tx('Live game stats')}" hidden>
         <div class="live-stat">
           <span class="live-stat-label">${tx('Frame rate')}</span>
@@ -1500,6 +1636,10 @@ function renderPlay(): string {
           </button>
         </div>
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
+      </section>
+
+      <section class="vram-card" id="play-vram-card" aria-label="${tx('Background VRAM')}">
+        ${renderVramCardInner()}
       </section>
 
       <footer class="facts-bar" id="play-facts">${renderFactsBarInner()}</footer>
@@ -1622,6 +1762,10 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     }
   }
 
+  if (field.key === 'photoExport') {
+    extraAction = `<button type="button" class="btn sm" data-action="open-photos-folder">${icons.folder}<span>${tx('Open Photos Folder')}</span></button>`
+  }
+
   if (field.control === 'dll') {
     const strVal = String(val ?? '')
     return `
@@ -1669,6 +1813,21 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       </div>`
   } else if (field.control === 'toggle') {
     controlHtml = extraAction + renderSwitch('option', field.key, field.label, Boolean(val), dim.disabled)
+  } else if (field.control === 'range') {
+    const min = field.min ?? 0
+    const max = field.max ?? 100
+    const defVal = typeof boot.defaultLaunch[field.key] === 'number' ? Number(boot.defaultLaunch[field.key]) : min
+    const numVal = typeof val === 'number' && Number.isFinite(val) ? Math.min(max, Math.max(min, Math.round(val))) : defVal
+    const isDef = numVal === defVal
+    const pct = max > min ? ((numVal - min) / (max - min)) * 100 : 0
+    const text = field.unit ? `${numVal}${field.unit}` : String(numVal)
+    controlHtml = `
+      <div class="slider-control">
+        <input type="range" id="${id}" class="slider-input ${isDef ? 'is-default' : ''}"
+          data-option-range="${esc(field.key)}" min="${min}" max="${max}" step="1" value="${numVal}"
+          style="--fill:${pct}%" aria-label="${tx(field.label)}" aria-valuetext="${esc(text)}"${dim.disabled ? ' disabled' : ''}>
+        <span class="slider-readout ${isDef ? 'is-default' : ''}" id="option-range-readout-${esc(field.key)}">${esc(text)}</span>
+      </div>`
   } else {
     cellClass += ' num-cell'
     controlHtml = `
@@ -2123,12 +2282,18 @@ async function flushPendingWrites(): Promise<void> {
       colorSaveTimer = undefined
       void saveConfig().catch(() => undefined)
     }
+    if (optionRangeSaveTimer !== undefined) {
+      window.clearTimeout(optionRangeSaveTimer)
+      optionRangeSaveTimer = undefined
+      void saveConfig().catch(() => undefined)
+    }
     if (bindingsSaveTimer !== undefined) void persistBindings()
     void flushSettingWrites()
     const pending = [configQueue, settingsQueue, bindingsQueue]
     await Promise.all(pending)
     if (pending[0] === configQueue && pending[1] === settingsQueue && pending[2] === bindingsQueue &&
-        colorSaveTimer === undefined && bindingsSaveTimer === undefined && settingFlushTimer === undefined) break
+        colorSaveTimer === undefined && optionRangeSaveTimer === undefined &&
+        bindingsSaveTimer === undefined && settingFlushTimer === undefined) break
   }
   if (lastSaveFailure && lastSaveFailure !== previousFailure) throw lastSaveFailure.error
 }
@@ -2511,6 +2676,97 @@ async function saveCustomEnv(text: string): Promise<void> {
   if (customEnvDraft === text) customEnvDraft = undefined
 }
 
+function renderMonitorRow(): string {
+  const saved = (config.launch.monitor || 'auto').trim() || 'auto'
+  const modified = saved !== 'auto'
+  const hasSaved = saved === 'auto' || monitors.some(m => m.deviceName.toLowerCase() === saved.toLowerCase())
+  const optionsHtml = [
+    `<option value="auto"${saved === 'auto' ? ' selected' : ''}>${tx('Primary monitor (Auto)')}</option>`,
+    ...monitors.map(
+      m =>
+        `<option value="${esc(m.deviceName)}"${m.deviceName.toLowerCase() === saved.toLowerCase() ? ' selected' : ''}>${esc(formatMonitorLabel(m))}</option>`,
+    ),
+    ...(!hasSaved
+      ? [`<option value="${esc(saved)}" selected>${esc(saved)} (${tx('Disconnected')})</option>`]
+      : []),
+  ].join('')
+
+  return `
+    <div class="setting-row ${modified ? 'is-modified' : ''}" data-row-key="monitor">
+      <div class="setting-info">
+        <div class="setting-label-row">
+          <label class="setting-label" for="option-monitor">${tx('Display Monitor')}</label>
+          <span class="mod-dot" title="${tx('Modified from default')}"></span>
+        </div>
+        <p class="setting-desc">${tx('Choose which display the game opens on.')}</p>
+      </div>
+      <div class="setting-control-cell wide">
+        <button type="button" class="btn sm icon-only ghost revert-btn"
+          data-revert-kind="option" data-revert-key="monitor"
+          title="${tx('Reset {0}', t('Display Monitor'))}" aria-label="${tx('Reset {0}', t('Display Monitor'))}">${icons.revert}</button>
+        <div class="select-wrap">
+          <select id="option-monitor" class="select-native" data-option="monitor">
+            ${optionsHtml}
+          </select>
+          <span class="select-chevron">${icons.chevron}</span>
+        </div>
+      </div>
+    </div>`
+}
+
+function renderSaveProfilesSection(): string {
+  const locked = saveProfilesBusy || isBusyProcess() || updateInstalling
+  const profiles = saveProfiles?.profiles ?? []
+  const activeId = saveProfiles?.activeId ?? 'default'
+  const listHtml = saveProfilesLoading && !saveProfiles
+    ? `<div class="empty-state">${tx('Loading save profiles…')}</div>`
+    : profiles.length
+      ? profiles
+          .map(profile => {
+            const isActive = profile.id === activeId
+            const isDefault = profile.id === 'default'
+            const when = profile.lastUsedAt
+              ? new Date(profile.lastUsedAt * 1000).toLocaleDateString(getLanguage())
+              : ''
+            return `
+              <div class="setting-row profile-row ${isActive ? 'is-active-profile' : ''}" data-profile-row="${esc(profile.id)}">
+                <div class="setting-info">
+                  <div class="setting-label-row">
+                    <span class="dot ${isActive ? 'ok' : 'hollow'}"></span>
+                    <span class="setting-label">${esc(profile.name)}</span>
+                    ${isActive ? `<span class="runtime-tag profile-tag-active">${tx('Active')}</span>` : ''}
+                    ${isDefault ? `<span class="runtime-tag">${tx('Default')}</span>` : ''}
+                    <span class="runtime-tag">${tx('Saves: {0}', profile.saveCount)}</span>
+                  </div>
+                  ${when ? `<p class="setting-desc">${tx('Last used {0}', when)}</p>` : ''}
+                </div>
+                <div class="setting-control-cell profile-actions">
+                  ${
+                    !isActive
+                      ? `<button type="button" class="btn sm primary" data-action="profile-switch" data-profile-id="${esc(profile.id)}"${locked ? ' disabled' : ''}>${tx('Switch')}</button>`
+                      : ''
+                  }
+                  <button type="button" class="btn sm" data-action="profile-rename" data-profile-id="${esc(profile.id)}"${locked ? ' disabled' : ''}>${tx('Rename')}</button>
+                  <button type="button" class="btn sm ghost" data-action="profile-delete" data-profile-id="${esc(profile.id)}"${locked || isDefault || isActive ? ' disabled' : ''}>${tx('Delete')}</button>
+                </div>
+              </div>`
+          })
+          .join('')
+      : `<div class="empty-state">${tx('No save profiles loaded yet.')}</div>`
+
+  return `
+    <div class="adv-section" id="save-profiles-section">
+      <div class="section-head profiles-head">
+        <h3 class="adv-section-title">${tx('Save Profiles')}</h3>
+        <button type="button" class="btn sm" data-action="profile-create"${locked ? ' disabled' : ''}>
+          <span>${tx('New Profile')}</span>
+        </button>
+      </div>
+      ${isBusyProcess() ? `<p class="setting-desc profiles-lock-note">${tx('Close Absinth before switching or modifying save profiles.')}</p>` : ''}
+      <div class="flat-rows">${listHtml}</div>
+    </div>`
+}
+
 function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
@@ -2576,8 +2832,21 @@ function drawSettingsTabContent(): void {
             </button>
           </div>
         </div>
+        ${renderMonitorRow()}
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="setting-label">${tx('Quick-Play Desktop Shortcut')}</span>
+            <p class="setting-desc">${tx('Creates a Desktop shortcut that opens Absinth and starts the game immediately.')}</p>
+          </div>
+          <div class="setting-control-cell">
+            <button type="button" class="btn sm" data-action="create-desktop-shortcut">
+              ${icons.play}<span>${tx('Create Desktop Shortcut')}</span>
+            </button>
+          </div>
+        </div>
       </div>
+      ${renderSaveProfilesSection()}
       <div class="adv-section">
         <h3 class="adv-section-title">${esc(t('Paths & Driver Profile'))}</h3>
         <div class="flat-rows">
@@ -3340,6 +3609,278 @@ async function refreshSettings(report = false): Promise<void> {
   }
 }
 
+async function refreshMonitors(): Promise<void> {
+  const request = ++monitorsRequest
+  try {
+    const list = await invoke<MonitorInfo[]>('list_monitors')
+    if (request !== monitorsRequest) return
+    const changed = JSON.stringify(list) !== JSON.stringify(monitors)
+    monitors = list
+    if (changed && tab === 'Settings' && settingsTab === 'game') {
+      drawSettingsTabContent()
+    }
+  } catch {
+    // Keep last monitor list on transient failure.
+  }
+}
+
+async function refreshPlaytime(): Promise<void> {
+  const request = ++playtimeRequest
+  try {
+    const stats = await invoke<PlaytimeStats>('playtime_status', { config })
+    if (request !== playtimeRequest) return
+    playtime = stats
+    if (tab === 'Play') updatePlayStatusStrip()
+  } catch {
+    // Non-fatal: keep last reading.
+  }
+}
+
+async function refreshVramUsage(): Promise<void> {
+  const request = ++vramRequest
+  vramLoading = true
+  if (tab === 'Play') updateVramCard()
+  try {
+    const result = await invoke<VramUsage>('vram_usage')
+    if (request !== vramRequest) return
+    vramUsage = result
+    vramError = null
+  } catch (error) {
+    if (request !== vramRequest) return
+    vramError = String(error)
+  } finally {
+    if (request === vramRequest) {
+      vramLoading = false
+      if (tab === 'Play') updateVramCard()
+    }
+  }
+}
+
+async function closeVramApp(pid: number, expectedName?: string): Promise<void> {
+  if (vramClosingPid !== null) return
+  vramClosingPid = pid
+  if (tab === 'Play') updateVramCard()
+  try {
+    const res = await invoke<CloseAppResult>('close_vram_app', {
+      pid,
+      expectedName: expectedName || null,
+    })
+    setNotice(res.message, !res.closed)
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    vramClosingPid = null
+    await refreshVramUsage()
+  }
+}
+
+async function refreshSaveProfiles(): Promise<void> {
+  const request = ++saveProfilesRequest
+  saveProfilesLoading = true
+  try {
+    const list = await invoke<SaveProfilesList>('save_profiles_list', { config })
+    if (request !== saveProfilesRequest) return
+    saveProfiles = list
+    if (tab === 'Play') updatePlayStatusStrip()
+    else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  } catch {
+    // Non-fatal: keep last profile list.
+  } finally {
+    if (request === saveProfilesRequest) {
+      saveProfilesLoading = false
+    }
+  }
+}
+
+async function switchSaveProfile(targetId: string): Promise<void> {
+  if (!targetId || saveProfilesBusy || isBusyProcess() || updateInstalling) return
+  const target = saveProfiles?.profiles.find(p => p.id === targetId)
+  if (!target || target.id === saveProfiles?.activeId) return
+  saveProfilesBusy = true
+  if (tab === 'Play') updatePlayStatusStrip()
+  else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  try {
+    saveProfiles = await invoke<SaveProfilesList>('save_profile_switch', { config, targetId })
+    setNotice(t('Switched to save profile “{0}”.', target.name))
+    void refreshSettings()
+    void refreshAchievements()
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    saveProfilesBusy = false
+    if (tab === 'Play') updatePlayStatusStrip()
+    else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  }
+}
+
+function showCreateProfileDialog(): void {
+  if (saveProfilesBusy || isBusyProcess() || updateInstalling || document.querySelector('dialog.version-picker')) return
+  const dialog = document.createElement('dialog')
+  dialog.className = 'version-picker profile-dialog'
+  dialog.setAttribute('aria-labelledby', 'profile-dialog-title')
+  dialog.innerHTML = `
+    <h2 id="profile-dialog-title">${tx('New Save Profile')}</h2>
+    <p>${tx('Create an isolated save profile. Your existing saves stay safe in their current profile.')}</p>
+    <div class="profile-dialog-fields">
+      <label class="profile-dialog-label" for="profile-name-input">${tx('Profile name')}</label>
+      <input type="text" class="input" id="profile-name-input" maxlength="48" autocomplete="off" placeholder="${tx('e.g. Modded Run')}">
+      <label class="profile-dialog-check">
+        <input type="checkbox" id="profile-copy-check" checked>
+        <span>${tx('Copy current saves into the new profile')}</span>
+      </label>
+    </div>
+    <div class="version-actions">
+      <button class="btn" type="button" data-dialog-cancel>${tx('Cancel')}</button>
+      <button class="btn primary" type="button" data-dialog-submit disabled>${tx('Create Profile')}</button>
+    </div>`
+  const input = dialog.querySelector<HTMLInputElement>('#profile-name-input')!
+  const copyCheck = dialog.querySelector<HTMLInputElement>('#profile-copy-check')!
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-dialog-cancel]')!
+  const submit = dialog.querySelector<HTMLButtonElement>('[data-dialog-submit]')!
+  const sync = () => { submit.disabled = !input.value.trim() }
+  input.oninput = sync
+  input.onkeydown = event => {
+    if (event.key === 'Enter' && !submit.disabled) {
+      event.preventDefault()
+      submit.click()
+    }
+  }
+  cancel.onclick = () => dialog.close()
+  submit.onclick = async () => {
+    const name = input.value.trim()
+    const copyCurrent = copyCheck.checked
+    if (!name) return
+    dialog.close()
+    if (saveProfilesBusy || isBusyProcess() || updateInstalling) return
+    saveProfilesBusy = true
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+    try {
+      saveProfiles = await invoke<SaveProfilesList>('save_profile_create', { config, name, copyCurrent })
+      setNotice(t('Created save profile “{0}”.', name))
+    } catch (error) {
+      setNotice(error, true)
+    } finally {
+      saveProfilesBusy = false
+      if (tab === 'Play') updatePlayStatusStrip()
+      else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+    }
+  }
+  dialog.onclose = () => dialog.remove()
+  app.append(dialog)
+  dialog.showModal()
+  input.focus()
+}
+
+function showRenameProfileDialog(profile: SaveProfileInfo): void {
+  if (saveProfilesBusy || isBusyProcess() || updateInstalling || document.querySelector('dialog.version-picker')) return
+  const dialog = document.createElement('dialog')
+  dialog.className = 'version-picker profile-dialog'
+  dialog.setAttribute('aria-labelledby', 'profile-dialog-title')
+  dialog.innerHTML = `
+    <h2 id="profile-dialog-title">${tx('Rename Save Profile')}</h2>
+    <div class="profile-dialog-fields">
+      <label class="profile-dialog-label" for="profile-rename-input">${tx('Profile name')}</label>
+      <input type="text" class="input" id="profile-rename-input" maxlength="48" autocomplete="off" value="${esc(profile.name)}">
+    </div>
+    <div class="version-actions">
+      <button class="btn" type="button" data-dialog-cancel>${tx('Cancel')}</button>
+      <button class="btn primary" type="button" data-dialog-submit>${tx('Rename')}</button>
+    </div>`
+  const input = dialog.querySelector<HTMLInputElement>('#profile-rename-input')!
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-dialog-cancel]')!
+  const submit = dialog.querySelector<HTMLButtonElement>('[data-dialog-submit]')!
+  const sync = () => {
+    const trimmed = input.value.trim()
+    submit.disabled = !trimmed || trimmed === profile.name
+  }
+  sync()
+  input.oninput = sync
+  input.onkeydown = event => {
+    if (event.key === 'Enter' && !submit.disabled) {
+      event.preventDefault()
+      submit.click()
+    }
+  }
+  cancel.onclick = () => dialog.close()
+  submit.onclick = async () => {
+    const newName = input.value.trim()
+    if (!newName || newName === profile.name) return
+    dialog.close()
+    if (saveProfilesBusy || isBusyProcess() || updateInstalling) return
+    saveProfilesBusy = true
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+    try {
+      saveProfiles = await invoke<SaveProfilesList>('save_profile_rename', { config, id: profile.id, newName })
+      setNotice(t('Renamed save profile to “{0}”.', newName))
+    } catch (error) {
+      setNotice(error, true)
+    } finally {
+      saveProfilesBusy = false
+      if (tab === 'Play') updatePlayStatusStrip()
+      else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+    }
+  }
+  dialog.onclose = () => dialog.remove()
+  app.append(dialog)
+  dialog.showModal()
+  input.focus()
+  input.select()
+}
+
+function showDeleteProfileDialog(profile: SaveProfileInfo): void {
+  if (
+    saveProfilesBusy ||
+    isBusyProcess() ||
+    updateInstalling ||
+    profile.id === 'default' ||
+    profile.id === saveProfiles?.activeId ||
+    document.querySelector('dialog.version-picker')
+  ) {
+    return
+  }
+  const dialog = document.createElement('dialog')
+  dialog.className = 'version-picker profile-dialog'
+  dialog.setAttribute('aria-labelledby', 'profile-dialog-title')
+  dialog.innerHTML = `
+    <h2 id="profile-dialog-title">${tx('Delete Save Profile')}</h2>
+    <p>${tx('Delete save profile “{0}”? Its stored saves will be permanently removed.', profile.name)}</p>
+    <div class="version-actions">
+      <button class="btn" type="button" data-dialog-cancel autofocus>${tx('Cancel')}</button>
+      <button class="btn danger" type="button" data-dialog-submit>${tx('Delete')}</button>
+    </div>`
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-dialog-cancel]')!
+  const submit = dialog.querySelector<HTMLButtonElement>('[data-dialog-submit]')!
+  cancel.onclick = () => dialog.close()
+  submit.onclick = async () => {
+    dialog.close()
+    if (
+      saveProfilesBusy ||
+      isBusyProcess() ||
+      updateInstalling ||
+      profile.id === 'default' ||
+      profile.id === saveProfiles?.activeId
+    ) {
+      return
+    }
+    saveProfilesBusy = true
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+    try {
+      saveProfiles = await invoke<SaveProfilesList>('save_profile_delete', { config, id: profile.id })
+      setNotice(t('Deleted save profile “{0}”.', profile.name))
+    } catch (error) {
+      setNotice(error, true)
+    } finally {
+      saveProfilesBusy = false
+      if (tab === 'Play') updatePlayStatusStrip()
+      else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+    }
+  }
+  dialog.onclose = () => dialog.remove()
+  app.append(dialog)
+  dialog.showModal()
+  cancel.focus()
+}
+
 // The refresh rate or the monitor can change while the launcher is open. Redraw the hints and recheck only for a change.
 let displayRequest = 0
 async function refreshDisplay(): Promise<void> {
@@ -3421,6 +3962,8 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       saveSourcesRequest++
       saveSources = null
       void refreshAchievements()
+      void refreshPlaytime()
+      void refreshSaveProfiles()
       if (tab === 'Setup') {
         renderPane()
         void refreshSaveSources()
@@ -3488,7 +4031,7 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
 }
 
 async function launchProcess(kind: ProcessKind): Promise<void> {
-  if (isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
+  if (isBusyProcess() || runtimeBusy || modsBusy || saveProfilesBusy || updateInstalling) return
   if (!pathsReady(kind, pathStates)) return
   starting = true
   resetLiveMetrics(kind)
@@ -3696,13 +4239,19 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
  * ============================================================================ */
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: LaunchOptions[keyof LaunchOptions]): void {
+  if (optionRangeSaveTimer !== undefined) {
+    window.clearTimeout(optionRangeSaveTimer)
+    optionRangeSaveTimer = undefined
+  }
   Object.assign(config.launch, { [key]: value })
   const field = launchFields.find(f => f.key === key)
-  const label = key === 'resolution' ? t('Resolution') : t(field?.label ?? key)
+  const label = key === 'resolution' ? t('Resolution') : key === 'monitor' ? t('Display Monitor') : t(field?.label ?? key)
   const choice = field?.choices?.find(([id]) => id === String(value))
   const valStr = choice ? launchChoiceLabel(choice[1])
+    : key === 'monitor' ? (String(value) === 'auto' ? t('Primary monitor (Auto)') : String(value))
     : typeof value === 'boolean' ? (value ? t('On') : t('Off'))
-    : value == null ? t('Default') : formatChoiceLabel(String(value))
+    : value == null ? t('Default')
+    : field?.unit === '%' ? `${value}%` : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
 }
@@ -3769,6 +4318,10 @@ function applyBestPreset(): void {
 }
 
 async function resetActiveSettingsTab(): Promise<void> {
+  if (optionRangeSaveTimer !== undefined) {
+    window.clearTimeout(optionRangeSaveTimer)
+    optionRangeSaveTimer = undefined
+  }
   if (settingsTab === 'keybinds') {
     capturingBind = null
     await persistBindings(t('Keybinds reset'), true)
@@ -4106,6 +4659,15 @@ function selectTab(next: Tab, focus = false): void {
     const canvas = el('canvas')
     if (canvas) canvas.scrollTop = 0
     if (tab === 'Settings' || tab === 'Play') void refreshSettings()
+    if (tab === 'Play') {
+      void refreshPlaytime()
+      void refreshVramUsage()
+      void refreshSaveProfiles()
+    }
+    if (tab === 'Settings') {
+      void refreshMonitors()
+      void refreshSaveProfiles()
+    }
     if (tab === 'Runtimes' && !runtimeBusy) void refreshRuntimes()
     if (tab === 'Setup') void refreshSetup()
     if (tab === 'Mods') void refreshMods()
@@ -4291,6 +4853,51 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'open-logs':
       await invoke<void>('open_logs')
       break
+    case 'open-photos-folder': {
+      const info = await invoke<PhotosFolderInfo>('open_photos_folder', { config })
+      setNotice(
+        info.count === 0
+          ? t('Opened Photos folder (no photos exported yet).')
+          : info.count === 1
+            ? t('Opened Photos folder (1 photo).')
+            : t('Opened Photos folder ({0} photos).', info.count),
+      )
+      break
+    }
+    case 'create-desktop-shortcut': {
+      const res = await invoke<ShortcutResult>('create_desktop_shortcut')
+      setNotice(t('Desktop shortcut created: {0}', res.path))
+      break
+    }
+    case 'vram-refresh':
+      await refreshVramUsage()
+      break
+    case 'vram-close': {
+      const pid = Number.parseInt(triggerBtn?.dataset.pid ?? '', 10)
+      const expectedName = triggerBtn?.dataset.appName
+      if (!Number.isNaN(pid) && pid > 0) await closeVramApp(pid, expectedName)
+      break
+    }
+    case 'profile-create':
+      showCreateProfileDialog()
+      break
+    case 'profile-switch': {
+      const targetId = triggerBtn?.dataset.profileId ?? ''
+      if (targetId) await switchSaveProfile(targetId)
+      break
+    }
+    case 'profile-rename': {
+      const id = triggerBtn?.dataset.profileId ?? ''
+      const profile = saveProfiles?.profiles.find(p => p.id === id)
+      if (profile) showRenameProfileDialog(profile)
+      break
+    }
+    case 'profile-delete': {
+      const id = triggerBtn?.dataset.profileId ?? ''
+      const profile = saveProfiles?.profiles.find(p => p.id === id)
+      if (profile) showDeleteProfileDialog(profile)
+      break
+    }
     case 'open-link':
       await invoke<void>('open_link', { name: triggerBtn?.dataset.link ?? '' })
       break
@@ -4672,6 +5279,10 @@ function wireEvents(): void {
       } else if (button.dataset.settingsTab) {
         capturingBind = null
         settingsTab = button.dataset.settingsTab as SettingsTab
+        if (settingsTab === 'game') {
+          void refreshMonitors()
+          void refreshSaveProfiles()
+        }
         drawSettingsTabContent()
         const canvas = el('canvas')
         if (canvas) canvas.scrollTop = 0
@@ -4759,6 +5370,22 @@ function wireEvents(): void {
       refreshSettingsViewPreservingFocus()
     } else if (target.dataset.customEnv !== undefined) {
       void saveCustomEnv(target.value)
+    } else if (target.dataset.playProfileSwitch !== undefined) {
+      void switchSaveProfile(target.value)
+    } else if (target.dataset.optionRange && target instanceof HTMLInputElement) {
+      const key = target.dataset.optionRange as keyof LaunchOptions
+      const field = launchFields.find(f => f.key === key)
+      const min = field?.min ?? 0
+      const max = field?.max ?? 100
+      const num = Math.min(max, Math.max(min, Math.round(Number(target.value))))
+      if (Number.isFinite(num)) {
+        if (optionRangeSaveTimer) window.clearTimeout(optionRangeSaveTimer)
+        optionRangeSaveTimer = undefined
+        Object.assign(config.launch, { [key]: num })
+        const label = t(field?.label ?? key)
+        const valStr = field?.unit === '%' ? `${num}%` : String(num)
+        void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
+      }
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
     } else if (target.dataset.kbBool && bindingsState) {
@@ -4824,6 +5451,35 @@ function wireEvents(): void {
       // Keep the text across redraws. After a rejected save, show each fix as it is typed.
       customEnvDraft = target.value
       if (customEnvChecked) showCustomEnvProblems(parseCustomEnv(target.value).problems)
+    } else if (target.dataset.optionRange) {
+      const key = target.dataset.optionRange as keyof LaunchOptions
+      const field = launchFields.find(f => f.key === key)
+      const min = field?.min ?? 0
+      const max = field?.max ?? 100
+      const num = Math.min(max, Math.max(min, Math.round(Number(target.value))))
+      if (Number.isFinite(num)) {
+        Object.assign(config.launch, { [key]: num })
+        const defVal = typeof boot.defaultLaunch[key] === 'number' ? Number(boot.defaultLaunch[key]) : min
+        const isDef = num === defVal
+        const pct = max > min ? ((num - min) / (max - min)) * 100 : 0
+        const text = field?.unit ? `${num}${field.unit}` : String(num)
+        target.style.setProperty('--fill', `${pct}%`)
+        target.classList.toggle('is-default', isDef)
+        target.setAttribute('aria-valuetext', text)
+        const readout = el('option-range-readout-' + key)
+        if (readout) {
+          readout.textContent = text
+          readout.classList.toggle('is-default', isDef)
+        }
+        const row = target.closest<HTMLElement>('.setting-row')
+        if (row) row.classList.toggle('is-modified', !isDef)
+        if (optionRangeSaveTimer) window.clearTimeout(optionRangeSaveTimer)
+        optionRangeSaveTimer = window.setTimeout(() => {
+          optionRangeSaveTimer = undefined
+          const label = t(field?.label ?? key)
+          void saveConfig(`${label}: ${text}`).catch(() => undefined)
+        }, 180)
+      }
     } else if (target.dataset.slider) {
       const key = target.dataset.slider
       const idx = Number.parseInt(target.value, 10)
@@ -4981,6 +5637,7 @@ function wireEvents(): void {
     void refreshAchievements()
     void refreshSettings()
     void refreshDisplay()
+    void refreshMonitors()
   })
 
   window.setInterval(() => {
@@ -5227,6 +5884,10 @@ async function main(): Promise<void> {
       process = payload
       const autoPlay = takeAutoPlay(payload)
       if (tab === 'Mods' && wasActive !== process.active) renderPane()
+      if (wasActive !== process.active) {
+        if (tab === 'Play') updatePlayStatusStrip()
+        else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+      }
       if (process.active && !wasActive) resetLiveMetrics(process.kind)
       if (!process.active) {
         stopping = false
@@ -5241,6 +5902,9 @@ async function main(): Promise<void> {
         if (process.kind === 'play') {
           void refreshSettings()
           void refreshAchievements()
+          void refreshPlaytime()
+          void refreshSaveProfiles()
+          void refreshVramUsage()
         }
       }
       updateChrome()
@@ -5276,6 +5940,10 @@ async function main(): Promise<void> {
       updateProgress = payload
       drawUpdateUi()
     }),
+    listen<PlaytimeStats>('playtime-updated', ({ payload }) => {
+      playtime = payload
+      if (tab === 'Play') updatePlayStatusStrip()
+    }),
   ])
 
   applyThemeToDocument(config.theme)
@@ -5292,10 +5960,23 @@ async function main(): Promise<void> {
     setNotice(boot.notice + '\n' + boot.configPath, true)
   }
 
-  void refreshReady()
+  startupAutoPlayPending = Boolean(boot.autoPlay)
+  void refreshReady().then(() => {
+    if (!startupAutoPlayPending) return
+    startupAutoPlayPending = false
+    if (ready && !isBusyProcess() && !updateInstalling) {
+      void launchProcess('play')
+    } else if (!ready) {
+      setNotice(t('Quick Play could not start automatically because required paths are not ready yet.'), true)
+    }
+  })
   void refreshSettings()
   void refreshAchievements()
   void refreshBindings()
+  void refreshPlaytime()
+  void refreshVramUsage()
+  void refreshMonitors()
+  void refreshSaveProfiles()
   if (config.paths.larpExe) {
     void refreshRuntimes(false)
   }

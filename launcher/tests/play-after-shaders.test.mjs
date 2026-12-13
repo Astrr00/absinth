@@ -25,13 +25,14 @@ const source = ts.transpileModule(functions.map(node => node.getText(file)).join
 function fixture({ playAfterShaders = true } = {}) {
   const started = []
   const state = {
-    process: undefined, starting: false, stopping: false, runtimeBusy: false, modsBusy: false,
+    process: undefined, starting: false, stopping: false, runtimeBusy: false, modsBusy: false, saveProfilesBusy: false,
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, setupBusy: null, setupResults: {},
     tab: 'Play', autoPlayPending: false, shaderResult: undefined, telemetry: {}, pathStates: {},
     config: { launch: { playAfterShaders } }, started, failStart: false, failFix: false, setupChecks: [], notices: [],
     pathsReady: () => true, resetLiveMetrics() {}, updateChrome() {}, renderPane() {},
     setNotice(text, error = false) { state.notices.push([text, error]) },
     refineFailureNotice: status => ({ text: status.message, actions: [] }), refreshSettings() {}, refreshAchievements() {},
+    updatePlayStatusStrip() {}, drawSettingsTabContent() {}, refreshPlaytime() {}, refreshSaveProfiles() {}, refreshVramUsage() {},
     flushPendingWrites: async () => {}, changePath: async () => true, t: String, backendText: String,
     refreshSetup: async () => {},
     async invoke(command, args) {

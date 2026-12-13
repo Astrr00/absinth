@@ -64,7 +64,7 @@ export const pathFields: PathFieldMeta[] = [
   },
 ]
 
-export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'decimal' | 'dll'
+export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'range' | 'integer' | 'decimal' | 'dll'
 
 export interface LaunchFieldMeta {
   key: keyof LaunchOptions
@@ -102,6 +102,27 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'Performance Overlay',
     description: 'Press F9 to show FPS, frame time and video memory use.',
     control: 'toggle',
+  },
+  {
+    key: 'perfOverlayPos',
+    label: 'Overlay Position',
+    description: 'Screen corner for the F9 performance overlay.',
+    control: 'select',
+    choices: [
+      ['top-left', 'Top Left'],
+      ['top-right', 'Top Right'],
+      ['bottom-left', 'Bottom Left'],
+      ['bottom-right', 'Bottom Right'],
+    ],
+  },
+  {
+    key: 'perfOverlayOpacity',
+    label: 'Overlay Opacity',
+    description: 'Background opacity of the F9 performance overlay. Text stays crisp.',
+    control: 'range',
+    min: 25,
+    max: 100,
+    unit: '%',
   },
   {
     key: 'hidePipelineBanner',
@@ -221,6 +242,12 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'discordRpc',
     label: 'Discord Rich Presence',
     description: 'Shows your current location and activity in Discord while playing.',
+    control: 'toggle',
+  },
+  {
+    key: 'photoExport',
+    label: 'In-Game Photo Export',
+    description: 'Automatically saves Phone Camera and Photo Mode pictures as JPEG files in your Photos folder.',
     control: 'toggle',
   },
   {
@@ -476,6 +503,8 @@ export const graphicsTabFields: string[] = [
   'first_person_fov',
   'perfOverlay',
   'panel_scale',
+  'perfOverlayPos',
+  'perfOverlayOpacity',
   'hidePipelineBanner',
 ]
 
@@ -508,7 +537,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'discordRpc']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'discordRpc', 'photoExport']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */

@@ -356,9 +356,13 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
     "LARP_PERF_OVERLAY",
+    "LARP_PERF_OVERLAY_POS",
+    "LARP_PERF_OVERLAY_OPACITY",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
+    "LARP_MONITOR",
     "LARP_ULTRAWIDE",
+    "LARP_PHOTO_EXPORT",
     "LARP_MODS_DIR",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
@@ -597,6 +601,22 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.hide_pipeline_banner {
         child.env("LARP_HIDE_PIPELINE_BANNER", "1");
+    }
+    if launch.perf_overlay_pos != "top-left" && !launch.perf_overlay_pos.is_empty() {
+        child.env("LARP_PERF_OVERLAY_POS", &launch.perf_overlay_pos);
+    }
+    if launch.perf_overlay_opacity != 85 {
+        child.env(
+            "LARP_PERF_OVERLAY_OPACITY",
+            launch.perf_overlay_opacity.to_string(),
+        );
+    }
+    let monitor = launch.monitor.trim();
+    if !monitor.is_empty() && !monitor.eq_ignore_ascii_case("auto") {
+        child.env("LARP_MONITOR", monitor);
+    }
+    if !launch.photo_export {
+        child.env("LARP_PHOTO_EXPORT", "0");
     }
     if !launch.game_language.is_empty() && launch.game_language != "auto" {
         child.env("LARP_GAME_LANGUAGE", &launch.game_language);
@@ -930,6 +950,7 @@ struct RunReport {
     exit: ExitStatus,
     pid: u32,
     started: u64,
+    elapsed_secs: u64,
     unknown_prepare: bool,
     compatibility_mode: bool,
     diagnostics: Diagnostics,
@@ -1033,6 +1054,7 @@ impl Runner {
         };
         drop(active);
         let runner = self.clone();
+        let base_dir = base.to_owned();
         output.message(format!("Starting {}", kind.label()));
         thread::spawn(move || {
             output.note(format!(
@@ -1041,6 +1063,28 @@ impl Runner {
                 config.paths.larp_exe.display()
             ));
             let result = runner.run(first, &config, &root, nvidia, &mut output);
+            if kind == Kind::Play
+                && let Ok(ref report) = result
+            {
+                let ended_at = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                match crate::playtime::record_session_for(
+                    &config.paths.data_dir,
+                    &base_dir,
+                    report.elapsed_secs,
+                    ended_at,
+                ) {
+                    Ok(Some(stats)) => {
+                        let _ = output.app.emit("playtime-updated", &stats);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        output.note(format!("Could not save playtime: {error:#}"));
+                    }
+                }
+            }
             if kind == Kind::Play && config.launch.auto_minimize {
                 if let Some(window) = output.app.get_webview_window("main") {
                     let _ = window.unminimize();
@@ -1188,6 +1232,7 @@ impl Runner {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        let started_instant = Instant::now();
         let mut child = command.spawn().context("Starting vodka.exe")?;
         let pid = child.id();
         let stdout = child.stdout.take().unwrap();
@@ -1214,6 +1259,7 @@ impl Runner {
         let mut unknown_prepare = false;
         let mut diagnostics = Diagnostics::default();
         let mut exit = None;
+        let mut elapsed_secs = 0u64;
         let mut disconnected = false;
         let mut exited_at = None;
         while exit.is_none() || !disconnected {
@@ -1264,6 +1310,7 @@ impl Runner {
                     .unwrap()
                     .try_wait()?;
                 if exit.is_some() {
+                    elapsed_secs = started_instant.elapsed().as_secs();
                     exited_at = Some(Instant::now());
                 }
             }
@@ -1279,6 +1326,7 @@ impl Runner {
             exit: exit.unwrap(),
             pid,
             started,
+            elapsed_secs,
             unknown_prepare,
             compatibility_mode: false,
             diagnostics,
@@ -1812,6 +1860,7 @@ mod tests {
             exit: ExitStatus::from_raw(1),
             pid: 42,
             started: 17,
+            elapsed_secs: 0,
             unknown_prepare: false,
             compatibility_mode: false,
             diagnostics: diagnostics(&[PIECES]),
@@ -2351,6 +2400,10 @@ mod tests {
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
         launch.discord_rpc = false;
+        launch.monitor = r"\\.\DISPLAY2".into();
+        launch.perf_overlay_pos = "bottom-right".into();
+        launch.perf_overlay_opacity = 65;
+        launch.photo_export = false;
         launch.gpu_crash_diagnostics = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
@@ -2366,6 +2419,10 @@ mod tests {
             "LARP_KEPT_MIPS_MB",
             "LARP_DSTORAGE_CACHE_GB",
             "LARP_DISCORD_RPC",
+            "LARP_MONITOR",
+            "LARP_PERF_OVERLAY_POS",
+            "LARP_PERF_OVERLAY_OPACITY",
+            "LARP_PHOTO_EXPORT",
             "LARP_D3D12_DRED",
             "LARP_DUALSENSE",
             "LARP_DS_SDL",
@@ -2547,5 +2604,58 @@ mod tests {
             launch_env(&child, "LARP_DISCORD_APP_ID"),
             Some("1576319461319774308".into())
         );
+    }
+
+    #[test]
+    fn play_omits_default_monitor_overlay_photo_envs_and_emits_overrides() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let launch_env = |child: &Command, name: &str| {
+            child
+                .get_envs()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .and_then(|(_, value)| value.map(|v| v.to_owned()))
+        };
+
+        // Defaults must be omitted.
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        for key in [
+            "LARP_MONITOR",
+            "LARP_PERF_OVERLAY_POS",
+            "LARP_PERF_OVERLAY_OPACITY",
+            "LARP_PHOTO_EXPORT",
+        ] {
+            assert_eq!(launch_env(&child, key), None, "{key} should be omitted by default");
+        }
+
+        // Empty monitor is also omitted.
+        config.launch.monitor = "   ".into();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(launch_env(&child, "LARP_MONITOR"), None);
+
+        // Non-defaults emit exact contract values.
+        config.launch.monitor = r"\\.\DISPLAY2".into();
+        config.launch.perf_overlay_pos = "top-right".into();
+        config.launch.perf_overlay_opacity = 45;
+        config.launch.photo_export = false;
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(launch_env(&child, "LARP_MONITOR"), Some(r"\\.\DISPLAY2".into()));
+        assert_eq!(launch_env(&child, "LARP_PERF_OVERLAY_POS"), Some("top-right".into()));
+        assert_eq!(launch_env(&child, "LARP_PERF_OVERLAY_OPACITY"), Some("45".into()));
+        assert_eq!(launch_env(&child, "LARP_PHOTO_EXPORT"), Some("0".into()));
     }
 }

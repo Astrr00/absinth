@@ -33,6 +33,7 @@ use crate::runtime;
 
 mod layout;
 mod order;
+mod photos;
 #[cfg(test)]
 mod async_tests;
 use layout::{BLOB_COUNT, MANIFEST, QUOTA, container_dir, file_name, legacy_name, linked, manifest, version_number};
@@ -373,10 +374,12 @@ fn used_bytes(root: &Path) -> u64 {
 
 struct Provider {
     root: PathBuf,
+    photos_dir: Option<PathBuf>,
 }
 struct Container {
     name: String,
     dir: PathBuf,
+    photos_dir: Option<PathBuf>,
 }
 // An opaque update handle owns an Arc. Submit retains an immutable snapshot
 // in O(1); only changing a still-in-flight update needs a private copy.
@@ -384,6 +387,7 @@ struct Container {
 struct Update {
     name: String,
     dir: PathBuf,
+    photos_dir: Option<PathBuf>,
     display: Option<String>,
     /// Blob writes (`Some`) and deletions (`None`), in order.
     changes: Vec<(String, Option<Vec<u8>>)>,
@@ -409,7 +413,16 @@ impl Provider {
     /// configuration id), under `saves`. An empty id names no
     /// configuration, like none: as a folder name it would be the user's
     /// folder itself, where the other configurations' folders are.
+    #[cfg(test)]
     fn open(saves: &Path, config: Option<&str>) -> Result<Provider, HRESULT> {
+        Self::open_with_photos(saves, config, None)
+    }
+
+    fn open_with_photos(
+        saves: &Path,
+        config: Option<&str>,
+        photos_dir: Option<PathBuf>,
+    ) -> Result<Provider, HRESULT> {
         let config = config.filter(|c| !c.is_empty()).unwrap_or("default");
         let root = saves
             .join(format!("{:016X}", xuser::XUID))
@@ -418,9 +431,44 @@ impl Provider {
             save_warning!("create_provider", e.kind(), NO_ACCESS);
             NO_ACCESS
         })?;
-        let _saves = saves_lock();
-        summaries(&root); // converts old containers now
-        Ok(Provider { root })
+        let pending_backfill: Vec<(String, Vec<u8>)> = {
+            let _saves = saves_lock();
+            let list = summaries(&root); // converts old containers now
+            if photos::enabled() && photos_dir.is_some() {
+                list.into_iter()
+                    .filter(|s| photos::is_full_photo_container(&s.name))
+                    .filter_map(|s| {
+                        let container_path = s.dir.parent()?;
+                        let v = current_named(container_path, &s.name).ok()??;
+                        let idx = v.blobs.iter().position(|b| b == photos::PHOTO_BLOB_NAME)?;
+                        let bytes = std::fs::read(v.blob(idx)).ok()?;
+                        Some((s.name, bytes))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if let Some(dir) = photos_dir.as_deref()
+            && !pending_backfill.is_empty()
+        {
+            let mut exported = 0usize;
+            for (name, bytes) in pending_backfill {
+                if photos::try_export_blob(dir, &name, &bytes)
+                    == Some(photos::ExportOutcome::Exported)
+                {
+                    exported += 1;
+                }
+            }
+            if exported > 0 {
+                tracing::info!(
+                    exported,
+                    dir = %dir.display(),
+                    "photo export: backfilled existing in-game photos"
+                );
+            }
+        }
+        Ok(Provider { root, photos_dir })
     }
 
     fn remaining(&self) -> u64 {
@@ -432,6 +480,7 @@ impl Provider {
         Container {
             name: name.to_owned(),
             dir: container_dir(&self.root, name),
+            photos_dir: self.photos_dir.clone(),
         }
     }
 }
@@ -558,6 +607,32 @@ impl Update {
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
         }
+        // Best-effort live photo export: capture bytes before dropping the save
+        // turn, then write to `<data_dir>/<title_id>/Photos` outside the lock.
+        let mut live_photo_borrowed: Option<&[u8]> = None;
+        let mut live_photo_owned: Option<Vec<u8>> = None;
+        if photos::enabled()
+            && self.photos_dir.is_some()
+            && photos::is_full_photo_container(&self.name)
+            && let Some((idx, (_, source))) = blobs
+                .iter()
+                .enumerate()
+                .find(|(_, (blob_name, _))| *blob_name == photos::PHOTO_BLOB_NAME)
+        {
+            match source {
+                Source::Data(bytes) => live_photo_borrowed = Some(bytes),
+                Source::Kept(_) => {
+                    let committed = self.dir.join(format!("v{number}")).join(idx.to_string());
+                    live_photo_owned = std::fs::read(&committed).ok();
+                }
+            }
+        }
+        drop(_turn);
+        if let Some(photos_dir) = self.photos_dir.as_deref()
+            && let Some(bytes) = live_photo_borrowed.or(live_photo_owned.as_deref())
+        {
+            photos::try_export_blob(photos_dir, &self.name, bytes);
+        }
         S_OK
     }
 }
@@ -575,9 +650,9 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     std::fs::write(dir.join("v3/manifest"), manifest("test", "", &["missing"])).unwrap();
     commit(&dir, 4, "another slot", "", &[("checkpoint", Source::Data(b"wrong slot"))]).unwrap();
     std::fs::create_dir(dir.join("v09")).unwrap();
-    let c = Container { dir: dir.clone(), name: "test".into() };
+    let c = Container { dir: dir.clone(), name: "test".into(), photos_dir: None };
     assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
-    let update = Update { dir: dir.clone(), name: "test".into(), display: None,
+    let update = Update { dir: dir.clone(), name: "test".into(), photos_dir: None, display: None,
         changes: vec![("checkpoint".into(), Some(b"next".to_vec()))] };
     assert_eq!(update.submit(), S_OK);
     assert!(dir.join("v5/manifest").is_file());
@@ -608,7 +683,7 @@ mod legacy_tests {
         fs::write(first.join("v2/manifest"), manifest("first", "", &["torn"])).unwrap();
         assert_eq!(used_bytes(root), 8);
         let update = Update {
-            dir: first.clone(), name: "first".into(), display: None,
+            dir: first.clone(), name: "first".into(), photos_dir: None, display: None,
             changes: vec![("one".into(), Some(b"6".to_vec()))],
         };
         let old = current(&first).unwrap().unwrap();
@@ -678,7 +753,7 @@ mod legacy_tests {
         let root = &fixture.0;
         let name = "private_slot";
         let dir = container_dir(root, name);
-        let c = Container { dir: dir.clone(), name: name.into() };
+        let c = Container { dir: dir.clone(), name: name.into(), photos_dir: None };
         let enumerate = || {
             let mut calls = 0_usize;
             let null = std::ptr::null();
@@ -731,7 +806,7 @@ mod legacy_tests {
 
         let mut update = Arc::new(Update {
             name: "private_slot".into(), dir: container_dir(root, "private_slot"),
-            display: None, changes: Vec::new(),
+            photos_dir: None, display: None, changes: Vec::new(),
         });
         let mut bytes = vec![0; MAX_UPDATE + 1];
         let hr = write_blob(
@@ -774,7 +849,7 @@ mod legacy_tests {
         fs::create_dir(old.join("checkpoint")).unwrap();
         fs::write(old.join("checkpoint/inside"), b"more").unwrap();
         assert!(containers(root).is_empty());
-        let update = Update { dir: dir.clone(), name: "SARC0001".into(), display: None,
+        let update = Update { dir: dir.clone(), name: "SARC0001".into(), photos_dir: None, display: None,
             changes: vec![("note".into(), Some(b"new".to_vec()))] };
         assert_eq!(update.submit(), NO_ACCESS);
         assert!(!dir.exists());
@@ -786,7 +861,7 @@ mod legacy_tests {
         for _ in 0..2 {
             assert_eq!(containers(root), [("SARC0001".to_string(), dir.clone())]);
         }
-        let c = Container { name: "SARC0001".into(), dir };
+        let c = Container { name: "SARC0001".into(), dir, photos_dir: None };
         assert_eq!(read(&c, None).unwrap(), [
             ("checkpoint".to_string(), b"more".to_vec()),
             ("save".to_string(), b"story".to_vec()),
@@ -851,10 +926,10 @@ mod legacy_tests {
         assert_eq!(fs::read(retained.join("save.bak")).unwrap(), b"personal backup");
 
         // A subsequent update also probes the old name without enumeration.
-        let update = Update { dir: dir.clone(), name: "slot".into(), display: None,
+        let update = Update { dir: dir.clone(), name: "slot".into(), photos_dir: None, display: None,
             changes: vec![("save".into(), Some(b"new".to_vec()))] };
         assert_eq!(update.submit(), S_OK);
-        assert_eq!(read(&Container { name: "slot".into(), dir }, None).unwrap(),
+        assert_eq!(read(&Container { name: "slot".into(), dir, photos_dir: None }, None).unwrap(),
             [("save".to_string(), b"new".to_vec())]);
         assert_eq!(delete(root, "slot"), S_OK);
         assert!(containers(root).is_empty());
@@ -898,10 +973,10 @@ mod legacy_tests {
         for name in ["slot", long.as_str()] {
             assert!(legacy_dir(root, name).unwrap().is_none());
             let dir = container_dir(root, name);
-            let update = Update { dir: dir.clone(), name: name.into(), display: None,
+            let update = Update { dir: dir.clone(), name: name.into(), photos_dir: None, display: None,
                 changes: vec![("new".into(), Some(b"fresh".to_vec()))] };
             assert_eq!(update.submit(), S_OK);
-            assert_eq!(read(&Container { name: name.into(), dir }, None).unwrap(),
+            assert_eq!(read(&Container { name: name.into(), dir, photos_dir: None }, None).unwrap(),
                 [("new".to_string(), b"fresh".to_vec())]);
             assert_eq!(delete(root, name), S_OK);
             assert_eq!(fs::read(old.join("save")).unwrap(), b"other case");
@@ -915,7 +990,7 @@ mod legacy_tests {
         let old = fixture.0.join("slot");
         fs::write(&old, b"personal file").unwrap();
         let dir = container_dir(&fixture.0, "slot");
-        let update = Update { dir: dir.clone(), name: "slot".into(), display: None,
+        let update = Update { dir: dir.clone(), name: "slot".into(), photos_dir: None, display: None,
             changes: vec![("save".into(), Some(b"new".to_vec()))] };
         assert_eq!(update.submit(), NO_ACCESS);
         assert!(!dir.exists());
@@ -960,10 +1035,10 @@ mod legacy_tests {
         drop(lock);
         assert_eq!(fs::read(&save).unwrap(), b"locked");
         let dir = container_dir(&fixture.0, "slot");
-        let update = Update { dir: dir.clone(), name: "slot".into(), display: None,
+        let update = Update { dir: dir.clone(), name: "slot".into(), photos_dir: None, display: None,
             changes: vec![("note".into(), Some(b"new".to_vec()))] };
         assert_eq!(update.submit(), S_OK);
-        assert_eq!(read(&Container { name: "slot".into(), dir }, None).unwrap(), [
+        assert_eq!(read(&Container { name: "slot".into(), dir, photos_dir: None }, None).unwrap(), [
             ("note".to_string(), b"new".to_vec()), ("save".to_string(), b"locked".to_vec())
         ]);
         assert!(!old.exists());
@@ -1186,12 +1261,14 @@ extern "system" fn initialize_async(
     _sync_on_demand: bool,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let saves = runtime::title().saves();
+    let title = runtime::title();
+    let saves = title.saves();
     let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
         save_warning!("open_provider", "missing_save_root", NO_ACCESS);
         Err(NO_ACCESS)
     } else {
-        Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
+        Provider::open_with_photos(&saves, text(config).as_deref(), Some(title.photos_dir()))
+            .map(|p| xasync::bytes(give(p)))
     };
     xasync::finished_with(block, (&raw const INIT).cast(), result)
 }
@@ -1415,6 +1492,7 @@ extern "system" fn create_update(
         give(Arc::new(Update {
             name: c.name.clone(),
             dir: c.dir.clone(),
+            photos_dir: c.photos_dir.clone(),
             display: text(display),
             changes: Vec::new(),
         })),
@@ -1550,6 +1628,7 @@ fn a_newer_version_with_a_torn_manifest_does_not_displace_the_last_complete_save
         let c = Container {
             dir: dir.clone(),
             name: "slot".into(),
+            photos_dir: None,
         };
         let read = read(&c, None);
         if !dir.join("v1").is_dir()
@@ -1589,6 +1668,7 @@ fn the_blob_count_keeps_old_and_empty_saves_readable() {
         let c = Container {
             dir: dir.to_owned(),
             name: name.into(),
+            photos_dir: None,
         };
         read(&c, None)
             .unwrap()
@@ -1628,4 +1708,199 @@ fn the_blob_count_keeps_old_and_empty_saves_readable() {
         assert!(dir.join("v1").is_dir());
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+mod photo_export_tests {
+    use super::*;
+    use std::fs;
+
+    const JPEG_A: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x11, 0xFF, 0xD9];
+    const JPEG_B: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x22, 0xFF, 0xD9];
+
+    #[test]
+    fn live_xgamesave_commit_exports_full_photo_skips_thumb_and_never_fails_save() {
+        let fixture = legacy_tests::Fixture::new();
+        let saves = fixture.0.join("saves");
+        let photos_dir = fixture.0.join("Photos");
+        let provider = Provider::open_with_photos(&saves, Some("scid"), Some(photos_dir.clone())).unwrap();
+
+        // 1. Full photo container -> exported atomically on commit.
+        let full_c = provider.container("GA401_1001");
+        let full_blob = photos::make_test_photo_blob(
+            JPEG_A,
+            Some(r#"{"uid":1001,"creat":1773584736,"width":960,"height":400}"#),
+        );
+        let full_update = Update {
+            name: full_c.name.clone(),
+            dir: full_c.dir.clone(),
+            photos_dir: full_c.photos_dir.clone(),
+            display: Some("Photo".into()),
+            changes: vec![
+                ("Save Game Header".into(), Some(vec![0u8; 0x128])),
+                (photos::PHOTO_BLOB_NAME.into(), Some(full_blob.clone())),
+            ],
+        };
+        assert_eq!(full_update.submit(), S_OK);
+        let exported = photos_dir.join("GTA6_20260315_142536_1001.jpg");
+        assert_eq!(fs::read(&exported).unwrap(), JPEG_A);
+        // XGameSave container still holds exact original blob untouched.
+        let saved_blobs = read(&full_c, Some(vec![photos::PHOTO_BLOB_NAME.into()])).unwrap();
+        assert_eq!(saved_blobs[0].1, full_blob);
+
+        // 2. Thumbnail container (flags & 0x800 != 0) -> skipped.
+        let thumb_c = provider.container("GA801_1001");
+        let thumb_blob = photos::make_test_photo_blob(
+            JPEG_B,
+            Some(r#"{"uid":9999,"creat":1773584737}"#),
+        );
+        let thumb_update = Update {
+            name: thumb_c.name.clone(),
+            dir: thumb_c.dir.clone(),
+            photos_dir: thumb_c.photos_dir.clone(),
+            display: None,
+            changes: vec![(photos::PHOTO_BLOB_NAME.into(), Some(thumb_blob))],
+        };
+        assert_eq!(thumb_update.submit(), S_OK);
+        assert_eq!(fs::read_dir(&photos_dir).unwrap().count(), 1);
+
+        // 3. Regular save slot -> skipped.
+        let save_c = provider.container("SARC0001");
+        let save_update = Update {
+            name: save_c.name.clone(),
+            dir: save_c.dir.clone(),
+            photos_dir: save_c.photos_dir.clone(),
+            display: None,
+            changes: vec![(photos::PHOTO_BLOB_NAME.into(), Some(b"regular save".to_vec()))],
+        };
+        assert_eq!(save_update.submit(), S_OK);
+        assert_eq!(fs::read_dir(&photos_dir).unwrap().count(), 1);
+
+        // 4. Unwritable/blocked Photos path MUST NOT fail XGameSave commit.
+        let blocked = fixture.0.join("blocked_photos");
+        fs::write(&blocked, b"not a directory").unwrap();
+        let blocked_c = Container {
+            name: "GA401_1002".into(),
+            dir: container_dir(&provider.root, "GA401_1002"),
+            photos_dir: Some(blocked.clone()),
+        };
+        let blocked_blob = photos::make_test_photo_blob(
+            JPEG_B,
+            Some(r#"{"uid":1002,"creat":1773584740}"#),
+        );
+        let blocked_update = Update {
+            name: blocked_c.name.clone(),
+            dir: blocked_c.dir.clone(),
+            photos_dir: blocked_c.photos_dir.clone(),
+            display: None,
+            changes: vec![(photos::PHOTO_BLOB_NAME.into(), Some(blocked_blob.clone()))],
+        };
+        assert_eq!(blocked_update.submit(), S_OK);
+        assert_eq!(read(&blocked_c, Some(vec![photos::PHOTO_BLOB_NAME.into()])).unwrap()[0].1, blocked_blob);
+        assert_eq!(fs::read(&blocked).unwrap(), b"not a directory");
+    }
+
+    #[test]
+    fn provider_open_backfills_existing_photos_idempotently() {
+        let fixture = legacy_tests::Fixture::new();
+        let saves = fixture.0.join("saves");
+        let photos_dir = fixture.0.join("Photos");
+        let root = saves
+            .join(format!("{:016X}", xuser::XUID))
+            .join(file_name("default"));
+
+        // Pre-populate saves with two full photos and one thumbnail before provider opens.
+        let blob_a = photos::make_test_photo_blob(JPEG_A, Some(r#"{"uid":2001,"creat":1773584736}"#));
+        let blob_b = photos::make_test_photo_blob(JPEG_B, None);
+        let blob_thumb = photos::make_test_photo_blob(JPEG_A, Some(r#"{"uid":8888,"creat":1773584738}"#));
+
+        commit(
+            &container_dir(&root, "GA401_2001"),
+            1,
+            "GA401_2001",
+            "",
+            &[(photos::PHOTO_BLOB_NAME, Source::Data(&blob_a))],
+        )
+        .unwrap();
+        commit(
+            &container_dir(&root, "GA402_2002"),
+            1,
+            "GA402_2002",
+            "",
+            &[(photos::PHOTO_BLOB_NAME, Source::Data(&blob_b))],
+        )
+        .unwrap();
+        commit(
+            &container_dir(&root, "GA801_2001"),
+            1,
+            "GA801_2001",
+            "",
+            &[(photos::PHOTO_BLOB_NAME, Source::Data(&blob_thumb))],
+        )
+        .unwrap();
+
+        let _p1 = Provider::open_with_photos(&saves, None, Some(photos_dir.clone())).unwrap();
+        let file_a = photos_dir.join("GTA6_20260315_142536_2001.jpg");
+        let file_b = photos_dir.join("GTA6_GA402_2002.jpg");
+        assert_eq!(fs::read(&file_a).unwrap(), JPEG_A);
+        assert_eq!(fs::read(&file_b).unwrap(), JPEG_B);
+        assert_eq!(fs::read_dir(&photos_dir).unwrap().count(), 2);
+
+        // Reopening must not clobber existing exported files (user edits preserved).
+        fs::write(&file_a, b"user-edited-jpg").unwrap();
+        let _p2 = Provider::open_with_photos(&saves, None, Some(photos_dir.clone())).unwrap();
+        assert_eq!(fs::read(&file_a).unwrap(), b"user-edited-jpg");
+        assert_eq!(fs::read_dir(&photos_dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn larp_photo_export_env_opt_out_suppresses_live_and_backfill() {
+        const CHILD: &str = "LARP_TEST_PHOTO_OPT_OUT";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .env("LARP_PHOTO_EXPORT", "0")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let fixture = legacy_tests::Fixture::new();
+        let saves = fixture.0.join("saves");
+        let photos_dir = fixture.0.join("Photos");
+        let root = saves
+            .join(format!("{:016X}", xuser::XUID))
+            .join(file_name("default"));
+        let blob = photos::make_test_photo_blob(JPEG_A, Some(r#"{"uid":3001,"creat":1773584736}"#));
+        commit(
+            &container_dir(&root, "GA401_3001"),
+            1,
+            "GA401_3001",
+            "",
+            &[(photos::PHOTO_BLOB_NAME, Source::Data(&blob))],
+        )
+        .unwrap();
+
+        let provider = Provider::open_with_photos(&saves, None, Some(photos_dir.clone())).unwrap();
+        assert!(!photos_dir.exists(), "backfill must not run when LARP_PHOTO_EXPORT=0");
+
+        let c = provider.container("GA401_3002");
+        let blob2 = photos::make_test_photo_blob(JPEG_B, Some(r#"{"uid":3002,"creat":1773584739}"#));
+        let update = Update {
+            name: c.name.clone(),
+            dir: c.dir.clone(),
+            photos_dir: c.photos_dir.clone(),
+            display: None,
+            changes: vec![(photos::PHOTO_BLOB_NAME.into(), Some(blob2))],
+        };
+        assert_eq!(update.submit(), S_OK);
+        assert!(!photos_dir.exists(), "live export must not run when LARP_PHOTO_EXPORT=0");
+    }
 }

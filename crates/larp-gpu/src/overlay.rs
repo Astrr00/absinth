@@ -17,6 +17,9 @@
 
 mod font;
 pub mod perf;
+mod temps;
+
+pub use temps::shutdown as shutdown_temps;
 
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -104,6 +107,11 @@ enum Place {
 }
 
 const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Toast];
+/// Z-order for drawing active panels: F9 corner first (already RENDER_TARGET
+/// after UI plane blending when translucent), then banners/toasts, and F10
+/// settings menu (`Place::Middle`) last so the interactive menu is never
+/// obscured by F9 at small outputs or large F9 scales.
+const DRAW_ORDER: [Place; 4] = [Place::Corner, Place::Top, Place::Toast, Place::Middle];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -162,9 +170,85 @@ pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
 
+/// Minimum, maximum, and default background/border opacity for the F9 performance overlay.
+pub const MIN_PANEL_OPACITY: u32 = 25;
+pub const MAX_PANEL_OPACITY: u32 = 100;
+pub const DEFAULT_PANEL_OPACITY: u32 = 85;
+
+/// Screen corner where the F9 performance overlay is placed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CornerPos {
+    #[default]
+    TopLeft = 0,
+    TopRight = 1,
+    BottomLeft = 2,
+    BottomRight = 3,
+}
+
+impl CornerPos {
+    /// All four supported corners in menu order.
+    pub const ALL: [Self; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    /// Parses a `LARP_PERF_OVERLAY_POS` / `settings.ini` position string (case-insensitive, trimmed).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top-left" | "top_left" | "topleft" | "tl" => Some(Self::TopLeft),
+            "top-right" | "top_right" | "topright" | "tr" => Some(Self::TopRight),
+            "bottom-left" | "bottom_left" | "bottomleft" | "bl" => Some(Self::BottomLeft),
+            "bottom-right" | "bottom_right" | "bottomright" | "br" => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::TopRight,
+            2 => Self::BottomLeft,
+            3 => Self::BottomRight,
+            _ => Self::TopLeft,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top-left",
+            Self::TopRight => "top-right",
+            Self::BottomLeft => "bottom-left",
+            Self::BottomRight => "bottom-right",
+        }
+    }
+}
+
+/// Parses a `LARP_PERF_OVERLAY_OPACITY` value: integer percent `25..=100`
+/// (with optional trailing `%`).
+pub fn parse_panel_opacity(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let digits = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+    let v = digits.parse::<u32>().ok()?;
+    (MIN_PANEL_OPACITY..=MAX_PANEL_OPACITY).contains(&v).then_some(v)
+}
+
+/// Converts a panel opacity percentage (`25..=100`) to an 8-bit alpha byte.
+pub(crate) fn opacity_to_alpha(percent: u32) -> u8 {
+    let clamped = percent.clamp(MIN_PANEL_OPACITY, MAX_PANEL_OPACITY);
+    ((clamped * 255 + 50) / 100) as u8
+}
+
+/// Sentinel meaning the corresponding env var has not been lazily loaded yet.
+const UNSET_U32: u32 = u32::MAX;
+
 /// F9 size relative to the monitor's text scale. At 96 DPI, 50% of the
 /// normal 0.75 scale would be below the renderer's 0.5 glyph scale floor.
 static PANEL_PERCENT: AtomicU32 = AtomicU32::new(100);
+/// F9 screen corner (`CornerPos as u32`, or `UNSET_U32` before first env read).
+static PANEL_POS: AtomicU32 = AtomicU32::new(UNSET_U32);
+/// F9 panel background/border opacity in percent `25..=100` (`UNSET_U32` before first env read).
+static PANEL_OPACITY: AtomicU32 = AtomicU32::new(UNSET_U32);
 
 /// Resize the F9 panel on its next drawing, within 75% to 200%.
 pub fn ask_panel_scale(percent: u32) {
@@ -174,6 +258,49 @@ pub fn ask_panel_scale(percent: u32) {
 /// The requested F9 size before fitting the panel to the output.
 pub fn panel_scale() -> u32 {
     PANEL_PERCENT.load(Ordering::Relaxed)
+}
+
+/// Sets the F9 performance overlay corner for the next present.
+pub fn ask_panel_pos(pos: CornerPos) {
+    PANEL_POS.store(pos as u32, Ordering::Relaxed);
+}
+
+/// The active F9 performance overlay corner (defaults to `TopLeft`, reading
+/// `LARP_PERF_OVERLAY_POS` if not explicitly configured).
+pub fn panel_pos() -> CornerPos {
+    let cur = PANEL_POS.load(Ordering::Relaxed);
+    if cur != UNSET_U32 {
+        return CornerPos::from_u32(cur);
+    }
+    let parsed = std::env::var("LARP_PERF_OVERLAY_POS")
+        .ok()
+        .and_then(|v| CornerPos::parse(&v))
+        .unwrap_or(CornerPos::TopLeft);
+    let _ = PANEL_POS.compare_exchange(UNSET_U32, parsed as u32, Ordering::AcqRel, Ordering::Relaxed);
+    CornerPos::from_u32(PANEL_POS.load(Ordering::Relaxed))
+}
+
+/// Sets the F9 performance overlay background/border opacity (`25..=100`).
+pub fn ask_panel_opacity(percent: u32) {
+    PANEL_OPACITY.store(
+        percent.clamp(MIN_PANEL_OPACITY, MAX_PANEL_OPACITY),
+        Ordering::Relaxed,
+    );
+}
+
+/// The active F9 performance overlay background/border opacity (`25..=100`,
+/// defaults to `85`, reading `LARP_PERF_OVERLAY_OPACITY` if not explicitly configured).
+pub fn panel_opacity() -> u32 {
+    let cur = PANEL_OPACITY.load(Ordering::Relaxed);
+    if cur != UNSET_U32 {
+        return cur;
+    }
+    let parsed = std::env::var("LARP_PERF_OVERLAY_OPACITY")
+        .ok()
+        .and_then(|v| parse_panel_opacity(&v))
+        .unwrap_or(DEFAULT_PANEL_OPACITY);
+    let _ = PANEL_OPACITY.compare_exchange(UNSET_U32, parsed, Ordering::AcqRel, Ordering::Relaxed);
+    PANEL_OPACITY.load(Ordering::Relaxed)
 }
 
 /// Shows `panel` in the middle of the top from the next present on, in
@@ -543,26 +670,31 @@ fn slider_column(panel: &Panel, (width, height): (u32, u32), [x, y]: [f32; 2], d
     None
 }
 
-/// A panel drawn: `width` x `height` pixels, RGB, rows top to bottom.
+/// A panel drawn: `width` x `height` pixels, straight RGBA, rows top to bottom.
 pub(crate) struct Picture {
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) pixels: Vec<[u8; 3]>,
+    pub(crate) pixels: Vec<[u8; 4]>,
 }
 
-/// Draws `panel` as `look` has it. An edge is its place before scaling
-/// times the look's scale, rounded to a pixel. A glyph's pixels are laid
-/// over the picture by how much of each of the picture's they cover, so
-/// text keeps its shape at a scale that is not whole; at a whole scale
-/// every pixel is covered wholly or not at all.
+/// Draws `panel` as `look` has it, fully opaque (`bg_alpha = 255`).
 fn raster(panel: &Panel, look: Look) -> Picture {
+    raster_with_alpha(panel, look, 255)
+}
+
+/// Draws `panel` as `look` has it, scaling panel background and border alpha to
+/// `bg_alpha` while compositing text, frametime bars, and VRAM meters at full
+/// opacity (`255`) using associative Porter-Duff source-over so text stays
+/// sharp and halo-free at every opacity level.
+fn raster_with_alpha(panel: &Panel, look: Look, bg_alpha: u8) -> Picture {
     let p = palette();
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
-    let mut pixels = vec![p.bg; (width * height) as usize];
-    let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
+    let rgba = |c: [u8; 3], a: u8| [c[0], c[1], c[2], a];
+    let mut pixels = vec![rgba(p.bg, bg_alpha); (width * height) as usize];
+    let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 4]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
             let row = (y * width) as usize;
@@ -572,10 +704,11 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
     };
     if look.border {
-        fill(0, 0, width, one, p.border_strong);
-        fill(0, height - one, width, height, p.border_strong);
-        fill(0, 0, one, height, p.border_strong);
-        fill(width - one, 0, width, height, p.border_strong);
+        let border = rgba(p.border_strong, bg_alpha);
+        fill(0, 0, width, one, border);
+        fill(0, height - one, width, height, border);
+        fill(0, 0, one, height, border);
+        fill(width - one, 0, width, height, border);
     }
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
@@ -586,30 +719,30 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
             Band::Title => {
-                fill(one, y0, width - one, y1, p.bg_elevated);
-                fill(one, y1.saturating_sub(one), width - one, y1, p.border);
+                fill(one, y0, width - one, y1, rgba(p.bg_elevated, bg_alpha));
+                fill(one, y1.saturating_sub(one), width - one, y1, rgba(p.border, bg_alpha));
             }
             Band::Selected | Band::Slider { selected: true, .. } => {
                 let left = px(look.margin / 2);
                 let right = width.saturating_sub(left);
-                fill(left, y0, right, y1, p.selected_band());
-                fill(left, y0, left + px(3).max(1), y1, p.accent);
+                fill(left, y0, right, y1, rgba(p.selected_band(), bg_alpha));
+                fill(left, y0, left + px(3).max(1), y1, rgba(p.accent, 255));
             }
             Band::Rule => {
                 let line = px(y + rh / 2);
-                fill(px(look.margin), line, width - px(look.margin), line + one, p.border);
+                fill(px(look.margin), line, width - px(look.margin), line + one, rgba(p.border, bg_alpha));
             }
             Band::Bars(bars) => {
                 // A baseline, and the bars standing on it in slots of three
                 // (two of bar, one of gap) before scaling.
                 let (left, right) = (look.margin, w - look.margin);
                 let base = y + rh - 1;
-                fill(px(left), px(base), px(right), y1, p.border);
+                fill(px(left), px(base), px(right), y1, rgba(p.border, bg_alpha));
                 let shown = bars.len().min(((right - left) / 3) as usize);
                 let mut x = right - shown as u32 * 3;
                 for &(tall, tone_of) in &bars[bars.len() - shown..] {
                     let bar = (u32::from(tall) * (rh - 2) / 255).max(u32::from(tall > 0));
-                    fill(px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
+                    fill(px(x), px(base - bar), px(x + 2), px(base), rgba(tone(tone_of), 255));
                     x += 3;
                 }
                 y += rh;
@@ -619,17 +752,17 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (left, right) = (px(look.margin), px(w - look.margin));
                 let (top, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)));
                 let bottom = bottom.max(top + 1);
-                fill(left, top, right, bottom, p.surface);
+                fill(left, top, right, bottom, rgba(p.surface, bg_alpha));
                 let along = |at: u64| left + (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
                 let mut at = 0u64;
                 for &(len, colour) in parts {
                     let next = (at + u64::from(len)).min(u64::from(u16::MAX));
-                    fill(along(at), top, along(next), bottom, colour);
+                    fill(along(at), top, along(next), bottom, rgba(colour, 255));
                     at = next;
                 }
                 if let Some(mark) = mark {
                     let x = along(u64::from(*mark)).min(right - one);
-                    fill(x, y0, x + one, y1, p.fg);
+                    fill(x, y0, x + one, y1, rgba(p.fg, 255));
                 }
                 y += rh;
                 continue;
@@ -640,10 +773,10 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             let edge = |col| px(look.margin + u32::from(col) * CELL_W);
             let (left, right) = (edge(start), edge(end));
             let mid = y + rh / 2;
-            fill(left, px(mid - 2), right, px(mid + 2), p.border_strong);
+            fill(left, px(mid - 2), right, px(mid + 2), rgba(p.border_strong, bg_alpha));
             let x = left + (u64::from(right.saturating_sub(left)) * u64::from(mark) / u64::from(u16::MAX)) as u32;
-            fill(left, px(mid - 2), x, px(mid + 2), p.accent);
-            fill(x.saturating_sub(px(3)), px(mid - 8), x + px(3), px(mid + 8), p.fg);
+            fill(left, px(mid - 2), x, px(mid + 2), rgba(p.accent, 255));
+            fill(x.saturating_sub(px(3)), px(mid - 8), x + px(3), px(mid + 8), rgba(p.fg, 255));
         }
         // Glyphs sit in the middle of their row. In a head row the first
         // span's are twice the size and the others stand on its baseline (a
@@ -662,7 +795,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     }
     if look.border {
         let stripe = px(2).max(1);
-        fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
+        fill(one, one, width.saturating_sub(one), (one + stripe).min(height), rgba(p.accent, bg_alpha));
     }
     for (column, top, big, text, colour) in texts {
         for (i, c) in text.chars().enumerate() {
@@ -699,9 +832,29 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     if cover > 0.0 {
                         let at = (y * width + x) as usize;
                         let under = pixels[at];
-                        pixels[at] = std::array::from_fn(|n| {
-                            (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
-                        });
+                        if under[3] == 255 {
+                            pixels[at] = [
+                                (f32::from(under[0]) + (f32::from(colour[0]) - f32::from(under[0])) * cover).round() as u8,
+                                (f32::from(under[1]) + (f32::from(colour[1]) - f32::from(under[1])) * cover).round() as u8,
+                                (f32::from(under[2]) + (f32::from(colour[2]) - f32::from(under[2])) * cover).round() as u8,
+                                255,
+                            ];
+                        } else {
+                            // Porter-Duff source-over: opaque glyph (alpha = cover) over translucent background.
+                            let dst_a = f32::from(under[3]) / 255.0;
+                            let out_a = (cover + dst_a * (1.0 - cover)).clamp(0.0, 1.0);
+                            let inv_out = if out_a > 1e-6 { 1.0 / out_a } else { 0.0 };
+                            let blend_ch = |fg: u8, bg: u8| {
+                                let premul = f32::from(fg) * cover + f32::from(bg) * dst_a * (1.0 - cover);
+                                (premul * inv_out).round().clamp(0.0, 255.0) as u8
+                            };
+                            pixels[at] = [
+                                blend_ch(colour[0], under[0]),
+                                blend_ch(colour[1], under[1]),
+                                blend_ch(colour[2], under[2]),
+                                (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+                            ];
+                        }
                     }
                 }
             }
@@ -766,7 +919,7 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
         let out = unsafe { to.add(y * pitch) };
-        for (x, &[r, g, b]) in row.iter().enumerate() {
+        for (x, &[r, g, b, _]) in row.iter().enumerate() {
             // SAFETY: as above; `x` is below the width.
             unsafe {
                 match texel {
@@ -809,46 +962,343 @@ fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Panel)> {
 pub(crate) use copy::record;
 use copy::{Output as CornerOutput, Prepared, prepare_corner};
 
-/// The copy of the drawn panel into the back buffer (D3D12).
+/// The copy / alpha-blended composition of drawn panels into the back buffer (D3D12).
 mod copy {
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
 
+    use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, changed_panel, encode, perf, raster, scale, size};
+    use super::{
+        CornerPos, DRAW_ORDER, Look, PLACES, Panel, Picture, Place, SLOTS, Texel, changed_panel,
+        encode, opacity_to_alpha, perf, raster, raster_with_alpha, scale, size,
+    };
+
+    const BLEND_SOURCE: &str = r#"
+ByteAddressBuffer pixels : register(t0);
+cbuffer Params : register(b0) {
+    uint origin_x;
+    uint origin_y;
+    uint panel_w;
+    uint panel_h;
+    float paper_white_nits;
+    uint flags;
+};
+struct VertexOut {
+    float4 pos : SV_Position;
+};
+VertexOut vs_main(uint id : SV_VertexID) {
+    VertexOut o;
+    float2 uv = float2(float(id & 1u), float(id >> 1u)) * 2.0;
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
+}
+float3 srgb_to_linear(float3 c) {
+    float3 lo = c / 12.92;
+    float3 hi = pow(saturate((c + 0.055) / 1.055), 2.4);
+    return lerp(hi, lo, step(c, float3(0.04045, 0.04045, 0.04045)));
+}
+float3 linear_to_pq(float3 nits) {
+    float3 y = saturate(nits / 10000.0);
+    float3 p = pow(y, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
+float4 ps_main(VertexOut v) : SV_Target {
+    int px = clamp(int(v.pos.x) - int(origin_x), 0, int(panel_w) - 1);
+    int py = clamp(int(v.pos.y) - int(origin_y), 0, int(panel_h) - 1);
+    uint packed = pixels.Load((uint(py) * panel_w + uint(px)) * 4u);
+    float3 rgb = float3(
+        float(packed & 0xFFu) / 255.0,
+        float((packed >> 8u) & 0xFFu) / 255.0,
+        float((packed >> 16u) & 0xFFu) / 255.0
+    );
+    float a = float((packed >> 24u) & 0xFFu) / 255.0;
+    if ((flags & 2u) != 0u) {
+        float3 lin709 = srgb_to_linear(rgb);
+        float3 lin2020 = float3(
+            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
+            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
+            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
+        );
+        rgb = linear_to_pq(lin2020 * paper_white_nits);
+    } else if ((flags & 1u) != 0u) {
+        rgb = srgb_to_linear(rgb);
+    }
+    return float4(rgb * a, a);
+}
+"#;
+
+    /// Alpha-blended overlay pass reading straight RGBA pixels directly from
+    /// an upload buffer via a Root SRV (`ByteAddressBuffer`). No descriptor
+    /// heap is required and one PSO is cached per back-buffer format.
+    struct BlendPass {
+        root: ID3D12RootSignature,
+        made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+    }
+
+    // SAFETY: D3D12 root signatures and pipeline states are free-threaded.
+    unsafe impl Send for BlendPass {}
+    // SAFETY: as above.
+    unsafe impl Sync for BlendPass {}
+
+    fn blend_pass(device: &ID3D12Device) -> Option<&'static BlendPass> {
+        static PASS: OnceLock<Option<BlendPass>> = OnceLock::new();
+        PASS.get_or_init(|| match BlendPass::new(device) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::warn!(error = %e, "overlay blend pass unavailable; falling back to opaque overlay");
+                None
+            }
+        })
+        .as_ref()
+    }
+
+    impl BlendPass {
+        fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+            let params = [
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR {
+                            ShaderRegister: 0,
+                            RegisterSpace: 0,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                },
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: 0,
+                            RegisterSpace: 0,
+                            Num32BitValues: 6,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                },
+            ];
+            let desc = D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            };
+            // SAFETY: valid root signature description and live device.
+            unsafe {
+                let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+                D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+                let blob = blob.ok_or_else(windows::core::Error::empty)?;
+                let bytes = std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                );
+                let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+                Ok(Self {
+                    root,
+                    made: Mutex::default(),
+                })
+            }
+        }
+
+        fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, pso)) = made.iter().find(|m| m.0 == format.0) {
+                return pso.clone();
+            }
+            let pso = match self.make(device, format) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!(error = %e, format = format.0, "overlay blend pipeline failed");
+                    None
+                }
+            };
+            made.push((format.0, pso.clone()));
+            pso
+        }
+
+        fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<ID3D12PipelineState> {
+            use windows::core::s;
+            let vs = crate::host::compile(BLEND_SOURCE, s!("vs_main"), s!("vs_5_1"))?;
+            let ps = crate::host::compile(BLEND_SOURCE, s!("ps_main"), s!("ps_5_1"))?;
+            let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            };
+            let mut blending = D3D12_BLEND_DESC::default();
+            blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D12_BLEND_ONE,
+                DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D12_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D12_BLEND_ONE,
+                DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                LogicOp: D3D12_LOGIC_OP_NOOP,
+                RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                ..Default::default()
+            };
+            let mut targets = [DXGI_FORMAT_UNKNOWN; 8];
+            targets[0] = format;
+            // SAFETY: valid pipeline state description pointing to live bytecode.
+            unsafe {
+                let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&self.root),
+                    VS: code(&vs),
+                    PS: code(&ps),
+                    BlendState: blending,
+                    SampleMask: u32::MAX,
+                    RasterizerState: D3D12_RASTERIZER_DESC {
+                        FillMode: D3D12_FILL_MODE_SOLID,
+                        CullMode: D3D12_CULL_MODE_NONE,
+                        DepthClipEnable: true.into(),
+                        ..Default::default()
+                    },
+                    PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                    NumRenderTargets: 1,
+                    RTVFormats: targets,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                device.CreateGraphicsPipelineState(&desc)
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn draw(
+            &self,
+            host: &crate::host::Host,
+            list: &ID3D12GraphicsCommandList,
+            back: &ID3D12Resource,
+            format: DXGI_FORMAT,
+            texel: Texel,
+            buffer: &ID3D12Resource,
+            x: u32,
+            y: u32,
+            panel_w: u32,
+            panel_h: u32,
+        ) -> bool {
+            let Some(pipeline) = self.pipeline(&host.device, format) else {
+                return false;
+            };
+            let target = host.rtv(0, Some(back), None);
+            let flags: u32 = if texel == Texel::Rgb10a2 && crate::hdr::hdr_active() {
+                2
+            } else if texel == Texel::Rgba16f {
+                1
+            } else {
+                0
+            };
+            let constants = [
+                x,
+                y,
+                panel_w,
+                panel_h,
+                crate::hdr::paper_white().to_bits(),
+                flags,
+            ];
+            // SAFETY: open command list, `back` is in RENDER_TARGET, upload `buffer` is in GENERIC_READ.
+            unsafe {
+                list.SetGraphicsRootSignature(&self.root);
+                list.SetPipelineState(&pipeline);
+                list.SetGraphicsRootShaderResourceView(0, buffer.GetGPUVirtualAddress());
+                list.SetGraphicsRoot32BitConstants(
+                    1,
+                    constants.len() as u32,
+                    constants.as_ptr().cast(),
+                    0,
+                );
+                list.OMSetRenderTargets(1, Some(&target), false, None);
+                list.RSSetViewports(&[D3D12_VIEWPORT {
+                    TopLeftX: x as f32,
+                    TopLeftY: y as f32,
+                    Width: panel_w as f32,
+                    Height: panel_h as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                }]);
+                list.RSSetScissorRects(&[RECT {
+                    left: x as i32,
+                    top: y as i32,
+                    right: (x + panel_w) as i32,
+                    bottom: (y + panel_h) as i32,
+                }]);
+                list.IASetPrimitiveTopology(
+                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+                );
+                list.DrawInstanced(3, 1, 0, 0);
+            }
+            true
+        }
+    }
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
-    /// back buffer's format, for one output, and the number of the panel in
-    /// it. A changed panel is drawn into a new buffer; the one before lives
-    /// on with the lists that copy from it.
+    /// back buffer's format (or tightly packed RGBA for alpha blending), for
+    /// one output, and the number of the panel in it.
     struct Drawn {
         output: Output,
         panel: Option<Prepared>,
         number: u64,
     }
 
-    /// Both drawing paths key their uploads by the same snapshot. A size
-    /// change also prevents the worker from publishing an old F9 upload.
+    /// Both drawing paths key their uploads by the same snapshot. A size or
+    /// opacity change invalidates only F9 uploads.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct Output {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
         panel_percent: Option<u32>,
+        panel_opacity: Option<u32>,
     }
 
     impl Output {
         fn new(place: Place, width: u32, height: u32, format: DXGI_FORMAT) -> Self {
-            Self { width, height, format, panel_percent: (place == Place::Corner).then(super::panel_scale) }
+            Self {
+                width,
+                height,
+                format,
+                panel_percent: (place == Place::Corner).then(super::panel_scale),
+                panel_opacity: (place == Place::Corner).then(super::panel_opacity),
+            }
         }
     }
 
     #[derive(Clone)]
+    enum PreparedKind {
+        Copy {
+            buffer: ID3D12Resource,
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        },
+        Blend {
+            buffer: ID3D12Resource,
+            width: u32,
+            height: u32,
+        },
+    }
+
+    #[derive(Clone)]
     pub(super) struct Prepared {
-        buffer: ID3D12Resource,
-        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        kind: PreparedKind,
         inset: u32,
+    }
+
+    impl Prepared {
+        fn width(&self) -> u32 {
+            match &self.kind {
+                PreparedKind::Copy { footprint, .. } => footprint.Footprint.Width,
+                PreparedKind::Blend { width, .. } => *width,
+            }
+        }
+
+        fn height(&self) -> u32 {
+            match &self.kind {
+                PreparedKind::Copy { footprint, .. } => footprint.Footprint.Height,
+                PreparedKind::Blend { height, .. } => *height,
+            }
+        }
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -914,7 +1364,7 @@ mod copy {
         None
     }
 
-    fn prepare(
+    fn prepare_opaque(
         host: &crate::host::Host,
         picture: &Picture,
         format: DXGI_FORMAT,
@@ -936,55 +1386,143 @@ mod copy {
         };
         // SAFETY: the new mapped buffer holds pitch bytes for each row.
         unsafe { encode(picture, texel, data, pitch as usize) };
-        Some(Prepared { buffer, footprint, inset })
+        Some(Prepared {
+            kind: PreparedKind::Copy { buffer, footprint },
+            inset,
+        })
+    }
+
+    fn prepare_blended(
+        host: &crate::host::Host,
+        picture: &Picture,
+        inset: u32,
+    ) -> Option<Prepared> {
+        let byte_len = u64::from(picture.width) * u64::from(picture.height) * 4;
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, byte_len)?;
+        // SAFETY: `data` is writable for `byte_len` bytes (`picture.pixels.len() * 4`).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                picture.pixels.as_ptr().cast::<u8>(),
+                data,
+                byte_len as usize,
+            );
+        }
+        Some(Prepared {
+            kind: PreparedKind::Blend {
+                buffer,
+                width: picture.width,
+                height: picture.height,
+            },
+            inset,
+        })
+    }
+
+    fn prepare_for_opacity(
+        host: &crate::host::Host,
+        panel: &Panel,
+        look: Look,
+        format: DXGI_FORMAT,
+        texel: Texel,
+        inset: u32,
+        opacity: Option<u32>,
+    ) -> Option<Prepared> {
+        let bg_alpha = opacity.map_or(255, opacity_to_alpha);
+        if bg_alpha < 255 && blend_pass(&host.device).is_some() {
+            let picture = raster_with_alpha(panel, look, bg_alpha);
+            prepare_blended(host, &picture, inset)
+        } else {
+            let picture = raster(panel, look);
+            prepare_opaque(host, &picture, format, texel, inset)
+        }
     }
 
     pub(super) fn prepare_corner(panel: &Panel, output: Output) -> Option<Prepared> {
         let host = crate::host::host()?;
         let format = output.format;
         let look = corner_look(panel, output)?;
-        let picture = raster(panel, look);
-        prepare(host, &picture, format, texel(format)?, look.px(CORNER_INSET))
+        prepare_for_opacity(
+            host,
+            panel,
+            look,
+            format,
+            texel(format)?,
+            look.px(CORNER_INSET),
+            output.panel_opacity,
+        )
     }
 
-    /// Records into `list` the copies of the panels shown into `back` (in
-    /// the copy-destination state, `width` x `height` of `format`), drawing
-    /// a panel first if it changed. Returns the buffers copied from, which
-    /// the caller keeps until the list has run; `None` if nothing was
-    /// recorded.
-    pub(crate) fn record(
-        host: &crate::host::Host,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
-        format: DXGI_FORMAT,
-        width: u32,
-        height: u32,
-    ) -> Option<Vec<ID3D12Resource>> {
-        let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
-        (!buffers.is_empty()).then_some(buffers)
+    fn rects_overlap(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> bool {
+        a.0 < b.0.saturating_add(b.2)
+            && a.0.saturating_add(a.2) > b.0
+            && a.1 < b.1.saturating_add(b.3)
+            && a.1.saturating_add(a.3) > b.1
     }
 
-    /// [`record`] for the panel at `place`.
-    #[allow(clippy::too_many_arguments)]
-    fn record_one(
+    /// Computes the `(x, y)` origin for `place`, supporting all 4 corners for
+    /// `Place::Corner` and nudging cleanly out of the way if `Place::Corner`
+    /// would collide with an active `Place::Top` banner or `Place::Toast`.
+    fn place_origin(
+        place: Place,
+        corner_pos: CornerPos,
+        output: (u32, u32),
+        panel: (u32, u32),
+        inset: u32,
+        top_rect: Option<(u32, u32, u32, u32)>,
+        toast_rect: Option<(u32, u32, u32, u32)>,
+    ) -> Option<(u32, u32)> {
+        let (width, height) = output;
+        let (pw, ph) = panel;
+        if pw == 0 || ph == 0 || pw + inset > width || ph + inset > height {
+            return None;
+        }
+        let (x, mut y) = match place {
+            Place::Middle => ((width - pw) / 2, (height - ph) / 2),
+            Place::Top => ((width - pw) / 2, inset),
+            Place::Toast => ((width - pw) / 2, height - ph - inset),
+            Place::Corner => match corner_pos {
+                CornerPos::TopLeft => (inset, inset),
+                CornerPos::TopRight => (width - pw - inset, inset),
+                CornerPos::BottomLeft => (inset, height - ph - inset),
+                CornerPos::BottomRight => (width - pw - inset, height - ph - inset),
+            },
+        };
+        if place == Place::Corner {
+            match corner_pos {
+                CornerPos::TopLeft | CornerPos::TopRight => {
+                    if let Some(top) = top_rect
+                        && rects_overlap((x, y, pw, ph), top)
+                    {
+                        let shifted = top.1.saturating_add(top.3).saturating_add(inset);
+                        if shifted.saturating_add(ph).saturating_add(inset) <= height {
+                            y = shifted;
+                        }
+                    }
+                }
+                CornerPos::BottomLeft | CornerPos::BottomRight => {
+                    if let Some(toast) = toast_rect
+                        && rects_overlap((x, y, pw, ph), toast)
+                        && let Some(shifted) = toast.1.checked_sub(ph.saturating_add(inset))
+                        && shifted >= inset
+                    {
+                        y = shifted;
+                    }
+                }
+            }
+        }
+        (x.saturating_add(pw) <= width && y.saturating_add(ph) <= height).then_some((x, y))
+    }
+
+    fn resolve_place(
         host: &crate::host::Host,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
         format: DXGI_FORMAT,
         texel: Texel,
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<Prepared> {
         let output = Output::new(place, width, height, format);
         if place == Place::Corner && perf::off_present() {
-            let ready = perf::drawn(output)?;
-            return record_prepared(list, back, width, height, place, &ready);
+            return perf::drawn(output);
         }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         if drawn.as_ref().is_some_and(|d| d.output != output) {
@@ -1003,56 +1541,135 @@ mod copy {
             // Keep retrying transient upload failures on the next present.
             d.panel = None;
             let look = look_of(&panel)?;
-            let picture = raster(&panel, look);
             let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
-            d.panel = Some(prepare(host, &picture, format, texel, inset)?);
+            d.panel = Some(prepare_for_opacity(
+                host,
+                &panel,
+                look,
+                format,
+                texel,
+                inset,
+                output.panel_opacity,
+            )?);
             d.number = number;
         }
-        record_prepared(list, back, width, height, place, d.panel.as_ref()?)
+        d.panel.clone()
     }
 
-    fn record_prepared(
+    /// Records into `list` all currently shown overlay panels onto `back`
+    /// (`width` x `height` of `format`), transitioning `state` cleanly between
+    /// `COPY_DEST` (opaque panels) and `RENDER_TARGET` (translucent F9 panel).
+    /// Returns the upload buffers referenced so the caller keeps them alive
+    /// until the command list completes; `None` if nothing was recorded.
+    pub(crate) fn record(
+        host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
+        state: &mut D3D12_RESOURCE_STATES,
+        format: DXGI_FORMAT,
         width: u32,
         height: u32,
-        place: Place,
+    ) -> Option<Vec<ID3D12Resource>> {
+        let texel = texel(format)?;
+        let mut ready: [Option<Prepared>; 4] = [None, None, None, None];
+        for place in PLACES {
+            if SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
+                ready[place as usize] = resolve_place(host, format, texel, width, height, place);
+            }
+        }
+        let corner_pos = super::panel_pos();
+        let top_rect = ready[Place::Top as usize].as_ref().and_then(|p| {
+            let (pw, ph) = (p.width(), p.height());
+            place_origin(Place::Top, corner_pos, (width, height), (pw, ph), p.inset, None, None)
+                .map(|(x, y)| (x, y, pw, ph))
+        });
+        let toast_rect = ready[Place::Toast as usize].as_ref().and_then(|p| {
+            let (pw, ph) = (p.width(), p.height());
+            place_origin(Place::Toast, corner_pos, (width, height), (pw, ph), p.inset, None, None)
+                .map(|(x, y)| (x, y, pw, ph))
+        });
+        let mut buffers: Vec<ID3D12Resource> = Vec::new();
+        for place in DRAW_ORDER {
+            let Some(prepared) = ready[place as usize].as_ref() else {
+                continue;
+            };
+            let (pw, ph) = (prepared.width(), prepared.height());
+            let Some((x, y)) = place_origin(
+                place,
+                corner_pos,
+                (width, height),
+                (pw, ph),
+                prepared.inset,
+                top_rect,
+                toast_rect,
+            ) else {
+                continue;
+            };
+            if let Some(buf) = record_prepared(host, list, back, state, format, texel, x, y, prepared) {
+                buffers.push(buf);
+            }
+        }
+        (!buffers.is_empty()).then_some(buffers)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_prepared(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        state: &mut D3D12_RESOURCE_STATES,
+        format: DXGI_FORMAT,
+        texel: Texel,
+        x: u32,
+        y: u32,
         panel: &Prepared,
     ) -> Option<ID3D12Resource> {
-        let Prepared { buffer, footprint, inset } = panel;
-        let inset = *inset;
-        let f = footprint.Footprint;
-        if f.Width + inset > width || f.Height + inset > height {
-            return None;
+        let transition_to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
+            if *state != next {
+                // SAFETY: open command list and live `back` resource in `*state`.
+                unsafe {
+                    list.ResourceBarrier(&[crate::host::transition(back, *state, next)]);
+                }
+                *state = next;
+            }
+        };
+        match &panel.kind {
+            PreparedKind::Copy { buffer, footprint } => {
+                transition_to(state, D3D12_RESOURCE_STATE_COPY_DEST);
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: a borrowed pointer the location never releases.
+                    pResource: unsafe { std::mem::transmute_copy(buffer) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: as above.
+                    pResource: unsafe { std::mem::transmute_copy(back) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                // SAFETY: an open list; the back buffer is a copy destination and
+                // holds the footprint at (x, y); the caller keeps the buffer until
+                // the list has run.
+                unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
+                Some(buffer.clone())
+            }
+            PreparedKind::Blend { buffer, width, height } => {
+                let pass = blend_pass(&host.device)?;
+                transition_to(state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                pass.draw(host, list, back, format, texel, buffer, x, y, *width, *height)
+                    .then(|| buffer.clone())
+            }
         }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
-            Place::Toast => ((width - f.Width) / 2, height - f.Height - inset),
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(buffer) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
-        };
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(back) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        // SAFETY: an open list; the back buffer is a copy destination and
-        // holds the footprint at (x, y); the caller keeps the buffer until
-        // the list has run.
-        unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
     }
 
     #[cfg(test)]
     mod panel_scale_tests {
-        use super::super::{Band, Row, Span, Tone, ask_panel_scale, panel_scale};
+        use super::super::{
+            Band, CornerPos, DEFAULT_PANEL_OPACITY, Row, Span, Tone, ask_panel_opacity,
+            ask_panel_pos, ask_panel_scale, opacity_to_alpha, panel_opacity, panel_pos,
+            panel_scale, parse_panel_opacity,
+        };
         use super::*;
 
         #[test]
@@ -1068,10 +1685,13 @@ mod copy {
         }
 
         #[test]
-        fn only_f9_uploads_are_invalidated_by_a_panel_scale_change() {
+        fn only_f9_uploads_are_invalidated_by_a_panel_scale_or_opacity_change() {
+            ask_panel_scale(100);
+            ask_panel_opacity(DEFAULT_PANEL_OPACITY);
             let output = |place| Output::new(place, 1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM);
             let original = PLACES.map(output);
             assert_eq!(panel_scale(), 100);
+            assert_eq!(panel_opacity(), DEFAULT_PANEL_OPACITY);
             for (asked, kept) in [(50, 75), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
                 ask_panel_scale(asked);
                 let [menu, corner, banner, toast] = PLACES.map(output);
@@ -1081,6 +1701,147 @@ mod copy {
                 assert_eq!(banner, original[2]);
                 assert_eq!(toast, original[3]);
             }
+            for (asked, kept) in [(10, 25), (25, 25), (60, 60), (100, 100), (250, 100), (85, 85)] {
+                ask_panel_opacity(asked);
+                let [menu, corner, banner, toast] = PLACES.map(output);
+                assert_eq!(corner.panel_opacity, Some(kept));
+                assert_eq!(corner == original[1], kept == DEFAULT_PANEL_OPACITY);
+                assert_eq!(menu, original[0]);
+                assert_eq!(banner, original[2]);
+                assert_eq!(toast, original[3]);
+            }
+        }
+
+        #[test]
+        fn corner_positions_clamp_and_avoid_toast_and_pipeline_banner() {
+            let out = (1920, 1080);
+            let panel = (300, 200);
+            let inset = 12;
+            assert_eq!(
+                place_origin(Place::Corner, CornerPos::TopLeft, out, panel, inset, None, None),
+                Some((12, 12))
+            );
+            assert_eq!(
+                place_origin(Place::Corner, CornerPos::TopRight, out, panel, inset, None, None),
+                Some((1920 - 300 - 12, 12))
+            );
+            assert_eq!(
+                place_origin(Place::Corner, CornerPos::BottomLeft, out, panel, inset, None, None),
+                Some((12, 1080 - 200 - 12))
+            );
+            assert_eq!(
+                place_origin(Place::Corner, CornerPos::BottomRight, out, panel, inset, None, None),
+                Some((1920 - 300 - 12, 1080 - 200 - 12))
+            );
+
+            // Wide toast on 1080p does NOT collide horizontally with a 300px corner panel -> stays pinned to bottom.
+            let toast_1080 = Some((660, 990, 600, 78));
+            assert_eq!(
+                place_origin(Place::Corner, CornerPos::BottomLeft, out, panel, inset, None, toast_1080),
+                Some((12, 1080 - 200 - 12))
+            );
+            assert_eq!(
+                place_origin(Place::Corner, CornerPos::BottomRight, out, panel, inset, None, toast_1080),
+                Some((1920 - 300 - 12, 1080 - 200 - 12))
+            );
+
+            // Narrow 720p with large F9 panel + wide toast -> lifts F9 cleanly above toast without overlapping!
+            let narrow = (1280, 720);
+            let wide_f9 = (460, 260);
+            let toast_720 = (320, 620, 640, 88);
+            for pos in [CornerPos::BottomLeft, CornerPos::BottomRight] {
+                let (x, y) =
+                    place_origin(Place::Corner, pos, narrow, wide_f9, inset, None, Some(toast_720)).unwrap();
+                assert!(!rects_overlap((x, y, wide_f9.0, wide_f9.1), toast_720));
+                assert_eq!(y, 620 - 260 - inset);
+            }
+
+            // Narrow 720p with large F9 panel + top pipeline banner -> shifts F9 cleanly below banner!
+            let top_720 = (400, 12, 480, 56);
+            for pos in [CornerPos::TopLeft, CornerPos::TopRight] {
+                let (x, y) =
+                    place_origin(Place::Corner, pos, narrow, wide_f9, inset, Some(top_720), None).unwrap();
+                assert!(!rects_overlap((x, y, wide_f9.0, wide_f9.1), top_720));
+                assert_eq!(y, 12 + 56 + inset);
+            }
+
+            // Oversized panel that exceeds output returns None cleanly.
+            assert_eq!(place_origin(Place::Corner, CornerPos::BottomRight, (200, 200), (200, 100), 12, None, None), None);
+        }
+
+        #[test]
+        fn opacity_parsing_and_alpha_scaling_keep_text_opaque() {
+            for (raw, expected) in [
+                ("25", Some(25)),
+                (" 25% ", Some(25)),
+                ("85", Some(85)),
+                ("85%", Some(85)),
+                ("100", Some(100)),
+                ("100%", Some(100)),
+                ("24", None),
+                ("0", None),
+                ("101", None),
+                ("-10", None),
+                ("abc", None),
+                ("", None),
+            ] {
+                assert_eq!(parse_panel_opacity(raw), expected, "{raw}");
+            }
+            assert_eq!(opacity_to_alpha(25), 64);
+            assert_eq!(opacity_to_alpha(85), 217);
+            assert_eq!(opacity_to_alpha(100), 255);
+
+            // Rasterize a panel at 40% opacity: background & border get scaled alpha,
+            // while solid glyph interiors remain fully opaque (255).
+            let bg_alpha = opacity_to_alpha(40);
+            assert_eq!(bg_alpha, 102);
+            let panel = Panel {
+                columns: 8,
+                rows: vec![Row {
+                    band: Band::Plain,
+                    spans: vec![Span { column: 0, text: "888".into(), tone: Tone::Heading }],
+                }],
+            };
+            let image = raster_with_alpha(&panel, Look::corner(1.0), bg_alpha);
+            // Corner pixel (border) and inner blank pixel use bg_alpha.
+            assert_eq!(image.pixels[0][3], bg_alpha);
+            let blank_px = image.pixels[((image.height - 2) * image.width + image.width - 2) as usize];
+            assert_eq!(blank_px[3], bg_alpha);
+            // Glyph pixels reach full opacity (255) for sharp readability.
+            assert!(image.pixels.iter().any(|px| px[3] == 255));
+        }
+
+        #[test]
+        fn corner_pos_parses_all_canonical_and_alias_names() {
+            assert_eq!(CornerPos::parse("top-left"), Some(CornerPos::TopLeft));
+            assert_eq!(CornerPos::parse(" TOP-RIGHT "), Some(CornerPos::TopRight));
+            assert_eq!(CornerPos::parse("bottom-left"), Some(CornerPos::BottomLeft));
+            assert_eq!(CornerPos::parse("Bottom-Right"), Some(CornerPos::BottomRight));
+            assert_eq!(CornerPos::parse("bottom_right"), Some(CornerPos::BottomRight));
+            assert_eq!(CornerPos::parse("center"), None);
+            assert_eq!(CornerPos::parse(""), None);
+
+            for pos in CornerPos::ALL {
+                assert_eq!(CornerPos::parse(pos.as_str()), Some(pos));
+                ask_panel_pos(pos);
+                assert_eq!(panel_pos(), pos);
+            }
+            ask_panel_pos(CornerPos::TopLeft);
+        }
+
+        #[test]
+        fn draw_order_paints_f9_before_f10_menu() {
+            assert_eq!(DRAW_ORDER[0], Place::Corner);
+            assert_eq!(*DRAW_ORDER.last().unwrap(), Place::Middle);
+            assert_eq!(DRAW_ORDER.len(), PLACES.len());
+        }
+
+        #[test]
+        fn blend_hlsl_shaders_compile_cleanly() {
+            use windows::core::s;
+            let vs = crate::host::compile(BLEND_SOURCE, s!("vs_main"), s!("vs_5_1")).unwrap();
+            let ps = crate::host::compile(BLEND_SOURCE, s!("ps_main"), s!("ps_5_1")).unwrap();
+            assert!(!vs.is_empty() && !ps.is_empty());
         }
 
         #[test]
@@ -1088,7 +1849,13 @@ mod copy {
             let row = Row { spans: vec![Span { column: 0, text: "x".repeat(30), tone: Tone::Text }], band: Band::Plain };
             let panel = Panel { columns: 30, rows: vec![row; 40] };
             let fit = |width, height, dpi, panel_percent| {
-                let output = Output { width, height, format: DXGI_FORMAT_R8G8B8A8_UNORM, panel_percent };
+                let output = Output {
+                    width,
+                    height,
+                    format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    panel_percent,
+                    panel_opacity: Some(DEFAULT_PANEL_OPACITY),
+                };
                 fit_corner(&panel, output, dpi, height)
             };
             for scale in [0.5, 0.5625, 0.75, 0.9375, 1.125, 1.5] {
@@ -1150,7 +1917,8 @@ mod theme_tests {
             let image = raster(&panel, Look::menu(s));
             let x = (MARGIN + 57 * CELL_W) * s;
             let y = (1 + TITLE_H + RULE_H + ROW_H / 2) * s;
-            assert_eq!(image.pixels[(y * image.width + x) as usize], palette().fg);
+            let fg = palette().fg;
+            assert_eq!(image.pixels[(y * image.width + x) as usize], [fg[0], fg[1], fg[2], 255]);
             let u = ((width - image.width) / 2 + x) as f32 / width as f32;
             let v = ((height - image.height) / 2 + y) as f32 / height as f32;
             let column = slider_column(&panel, output, [u, v], false).unwrap();

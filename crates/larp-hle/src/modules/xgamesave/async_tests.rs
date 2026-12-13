@@ -64,6 +64,7 @@ fn pending_snapshots_commit_in_order_before_read_and_manual_completion() {
     let fixture = legacy_tests::Fixture::new();
     let provider = Provider {
         root: fixture.0.clone(),
+        photos_dir: None,
     };
     let slot = provider.container("slot");
     let mut first = block();
@@ -116,6 +117,7 @@ fn cancellation_does_not_undo_accepted_work_or_complete_a_reused_block() {
     let fixture = legacy_tests::Fixture::new();
     let slot = Provider {
         root: fixture.0.clone(),
+        photos_dir: None,
     }
     .container("slot");
     let mut block = block();
@@ -158,11 +160,13 @@ fn cancellation_during_registration_cannot_read_or_delete_ahead_of_the_save() {
     let fixture = legacy_tests::Fixture::new();
     let slot = Provider {
         root: fixture.0.clone(),
+        photos_dir: None,
     }
     .container("slot");
     let snapshot = Update {
         name: slot.name.clone(),
         dir: slot.dir.clone(),
+        photos_dir: None,
         display: None,
         changes: vec![("value".into(), Some(b"new".to_vec()))],
     };
@@ -215,6 +219,7 @@ fn failed_commit_reports_its_hresult_and_keeps_the_previous_version() {
     let fixture = legacy_tests::Fixture::new();
     let slot = Provider {
         root: fixture.0.clone(),
+        photos_dir: None,
     }
     .container("slot");
     commit(&slot.dir, 1, "slot", "", &[("value", Source::Data(b"old"))]).unwrap();
@@ -247,6 +252,7 @@ fn immediate_completion_can_wait_for_another_submit_and_delete() {
         let next = Arc::new(Update {
             name: slot.name.clone(),
             dir: slot.dir.clone(),
+            photos_dir: None,
             display: None,
             changes: Vec::new(),
         });
@@ -267,6 +273,7 @@ fn immediate_completion_can_wait_for_another_submit_and_delete() {
     let fixture = legacy_tests::Fixture::new();
     let slot = Provider {
         root: fixture.0.clone(),
+        photos_dir: None,
     }
     .container("slot");
     let a = update(&slot, b"start");

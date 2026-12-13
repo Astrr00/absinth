@@ -429,11 +429,13 @@ mod tests {
         let fixture = Fixture::new();
         let slot = Provider {
             root: fixture.0.clone(),
+            photos_dir: None,
         }
         .container("drain");
         let update = Update {
             name: slot.name.clone(),
             dir: slot.dir.clone(),
+            photos_dir: None,
             display: None,
             changes: vec![("value".into(), Some(b"saved".to_vec()))],
         };

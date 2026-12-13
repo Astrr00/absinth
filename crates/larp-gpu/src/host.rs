@@ -15647,14 +15647,11 @@ impl Host {
                     }
                 })
                 .flatten();
-            // The layer's panel over the frame, if one shows (expects and leaves `back` in COPY_DEST).
-            // When the overlay is hidden, skip the redundant `state -> COPY_DEST` barrier and
-            // transition directly `state -> PRESENT` below.
+            // The layer's panel over the frame, if one shows (`overlay::record`
+            // transitions `back` cleanly between COPY_DEST and RENDER_TARGET as
+            // needed for opaque vs translucent panels).
             let overlay = if crate::overlay::shown() {
-                if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                }
-                crate::overlay::record(self, list, &back, format, width, height)
+                crate::overlay::record(self, list, &back, &mut state, format, width, height)
             } else {
                 None
             };
@@ -15754,19 +15751,29 @@ impl Host {
             let no_tearing = std::env::var("LARP_NO_TEARING")
                 .ok()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+            let requested_monitor = crate::monitor::requested();
             let oversized = {
                 use windows::Win32::Graphics::Gdi::{
                     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
                 };
                 let _dpi = PerMonitorDpiAwareness::enter();
-                let mut monitor =
-                    MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor)
-                    .as_bool()
-                {
-                    let m = monitor.rcMonitor;
-                    let mw = u32::try_from(m.right - m.left).unwrap_or(0);
-                    let mh = u32::try_from(m.bottom - m.top).unwrap_or(0);
+                let bounds = requested_monitor.as_ref().map(|m| m.monitor).or_else(|| {
+                    let mut monitor = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor)
+                        .as_bool()
+                        .then_some([
+                            monitor.rcMonitor.left,
+                            monitor.rcMonitor.top,
+                            monitor.rcMonitor.right,
+                            monitor.rcMonitor.bottom,
+                        ])
+                });
+                if let Some([left, top, right, bottom]) = bounds {
+                    let mw = u32::try_from(right - left).unwrap_or(0);
+                    let mh = u32::try_from(bottom - top).unwrap_or(0);
                     mw > 0 && mh > 0 && (width > mw || height > mh)
                 } else {
                     false
@@ -15830,9 +15837,23 @@ impl Host {
                     WPARAM(usize::from(ASKED_BORDERLESS)),
                     LPARAM(0),
                 );
-                tracing::info!("display mode: borderless fullscreen queued");
+                tracing::info!(
+                    monitor = requested_monitor.as_ref().map(|m| m.device_name.as_str()).unwrap_or("auto"),
+                    "display mode: borderless fullscreen queued"
+                );
             } else {
-                tracing::info!("display mode: windowed");
+                if requested_monitor.is_some() {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_APP_BORDERLESS,
+                        WPARAM(PLACE_MONITOR),
+                        LPARAM(0),
+                    );
+                }
+                tracing::info!(
+                    monitor = requested_monitor.as_ref().map(|m| m.device_name.as_str()).unwrap_or("auto"),
+                    "display mode: windowed"
+                );
             }
             let copy = self.new_list()?;
             copy.close();
@@ -16134,6 +16155,24 @@ impl Host {
     /// (larpcity/larp#5693).
     pub(crate) fn is_amd(&self) -> bool {
         larp_shader::emit::host_is_amd()
+    }
+
+    /// Active host DXGI adapter identity (LUID, vendor/device ID, description)
+    /// for matching GPU thermal sensors (`overlay::temps`).
+    pub(crate) fn adapter_identity(&self) -> Option<AdapterIdentity> {
+        // SAFETY: plain DXGI adapter descriptor query.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1().ok()? };
+        let end = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        Some(AdapterIdentity {
+            luid_low: desc.AdapterLuid.LowPart,
+            luid_high: desc.AdapterLuid.HighPart,
+            vendor_id: desc.VendorId,
+            description: String::from_utf16_lossy(&desc.Description[..end]),
+        })
     }
 
     /// The host adapter's dedicated video memory in bytes (its physical
@@ -16892,6 +16931,10 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
             refit_borderless(HWND(hwnd));
             return true;
         }
+        if wparam == PLACE_MONITOR {
+            place_window_on_requested_monitor(HWND(hwnd));
+            return true;
+        }
         let is_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let want_windowed = wparam == usize::from(ASKED_WINDOWED);
         if is_borderless == want_windowed {
@@ -17045,6 +17088,58 @@ static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// `WM_APP_BORDERLESS` parameter: fit an already borderless window again
 /// ([`refit_borderless`]).
 const REFIT: usize = 3;
+/// `WM_APP_BORDERLESS` parameter: move a windowed startup window onto the
+/// `LARP_MONITOR` display's work area.
+const PLACE_MONITOR: usize = 4;
+/// Whether initial startup `LARP_MONITOR` placement has already been applied.
+static INITIAL_MONITOR_APPLIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Identity fields of the active host DXGI adapter.
+pub(crate) struct AdapterIdentity {
+    pub(crate) luid_low: u32,
+    pub(crate) luid_high: i32,
+    pub(crate) vendor_id: u32,
+    pub(crate) description: String,
+}
+
+/// Moves a framed window onto the work area of the monitor requested by
+/// `LARP_MONITOR` (shrinking proportionally if larger than its work area and
+/// centering it). Runs on the window's own thread.
+fn place_window_on_requested_monitor(hwnd: HWND) -> Option<windows::Win32::Graphics::Gdi::HMONITOR> {
+    let target = crate::monitor::requested()?;
+    let _dpi = PerMonitorDpiAwareness::enter();
+    // SAFETY: plain window bounds query and move on the window's own thread.
+    unsafe {
+        let mut rect = RECT::default();
+        let (cur_w, cur_h) = if GetWindowRect(hwnd, &mut rect).is_ok() {
+            (rect.right - rect.left, rect.bottom - rect.top)
+        } else {
+            let packed = SWAPCHAIN_SIZE.load(Ordering::Acquire);
+            ((packed >> 32) as i32, packed as i32)
+        };
+        let (x, y, w, h) = crate::monitor::center_in_work(target.work, cur_w, cur_h);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        INITIAL_MONITOR_APPLIED.store(true, Ordering::Release);
+        tracing::info!(
+            monitor = %target.device_name,
+            x,
+            y,
+            width = w,
+            height = h,
+            "display mode: placed window on LARP_MONITOR"
+        );
+    }
+    Some(windows::Win32::Graphics::Gdi::HMONITOR(target.handle as *mut _))
+}
 
 /// Fits `(sw, sh)` inside `(mw, mh)` preserving aspect ratio; returns `(ox, oy, w, h)`.
 /// Bars of at most 1% of the monitor's side are not kept: stretching that
@@ -17229,10 +17324,16 @@ fn switch_borderless(hwnd: HWND) {
             tracing::debug!("display mode: window restored to windowed");
             return;
         }
+        let initial_target = if !INITIAL_MONITOR_APPLIED.swap(true, Ordering::AcqRel) {
+            place_window_on_requested_monitor(hwnd)
+        } else {
+            None
+        };
+        let target_hmon = initial_target.unwrap_or_else(|| MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
+            || !GetMonitorInfoW(target_hmon, &mut monitor).as_bool()
         {
             tracing::warn!("display mode: the window's place or its monitor is not known; staying windowed");
             return;
@@ -17243,7 +17344,7 @@ fn switch_borderless(hwnd: HWND) {
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
-        let Some(fit) = fit_borderless(hwnd) else {
+        let Some(fit) = fit_borderless_on(hwnd, initial_target) else {
             SetWindowLongPtrW(hwnd, GWL_STYLE, style);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
             tracing::warn!("display mode: the window's monitor is not known; staying windowed");
@@ -17295,13 +17396,21 @@ struct Fit {
 /// it is on, with the black backdrop over the rest of the monitor when that
 /// leaves bars; `None` if the monitor is not known. On the window's thread.
 fn fit_borderless(hwnd: HWND) -> Option<Fit> {
+    fit_borderless_on(hwnd, None)
+}
+
+fn fit_borderless_on(
+    hwnd: HWND,
+    explicit_monitor: Option<windows::Win32::Graphics::Gdi::HMONITOR>,
+) -> Option<Fit> {
     let _dpi = PerMonitorDpiAwareness::enter();
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
     // SAFETY: our caller's window and our backdrop, on the window's thread.
     unsafe {
-        let handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let handle =
+            explicit_monitor.unwrap_or_else(|| MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
         let mut monitor = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -17422,15 +17531,28 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        let (x, y, win_w, win_h) = match crate::monitor::requested_in_current_dpi() {
+            Some(mon) => crate::monitor::center_in_work(
+                mon.work,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            ),
+            None => (
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            ),
+        };
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("larp"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            x,
+            y,
+            win_w,
+            win_h,
             None,
             None,
             Some(instance.into()),

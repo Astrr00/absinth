@@ -16,7 +16,9 @@ pub(crate) mod save_layout;
 
 pub(crate) const TITLE: &str = "7952987A";
 
-use save_layout::linked;
+pub(crate) fn linked(meta: &fs::Metadata) -> bool {
+    save_layout::linked(meta)
+}
 
 fn plain_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !linked(&m))

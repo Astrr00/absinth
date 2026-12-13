@@ -30,6 +30,13 @@ const BASE_ASPECT_GETTER: usize = 0x73C0D0;
 const CAMERA_ASPECT_CALLS: [usize; 5] = [0x417AB11, 0x4193A69, 0x418AAC9, 0x41798AA, 0x4163225];
 const STUB: usize = 0x5F409EE;
 const FOV_ASPECT_DISP: usize = 0x4163244;
+/// Unfiltered Phone Camera / Photo Studio blit (`0x028C0520`): legacy 16:9 UV
+/// crop conditional jump (`jae 0x028C0835` = `73 5A` -> `jmp 0x028C0835` = `EB 5A`).
+/// Skipping it uses full-frame `[0,1]x[0,1]` capture UVs matching the already
+/// aspect-matched photo render target, eliminating horizontal stretch on
+/// ultrawide outputs and vertical stretch on 16:10 (#120). Disjoint from
+/// `HUD_SITES` (`0x028C0794` len 8, `0x028C07B1` len 8).
+const PHOTO_CROP_BRANCH: usize = 0x028C07D9;
 
 fn f32b(v: f64) -> [u8; 4] {
     (v as f32).to_le_bytes()
@@ -328,6 +335,8 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
     p.push((0x1F77FC8, rel(0xA9438CC, 0x1F77FCC).to_vec(), rel(0xA9438EC, 0x1F77FCC).to_vec()));
     // Past 16:9 this writes a narrowed centered window (0x7659A3C/44) for the UI; always skip it (jbe -> jmp).
     p.push((0x32BE289, hex("762c"), hex("eb2c")));
+    // Unfiltered Phone Camera blit: skip legacy 16:9 UV center-crop so ultrawide/16:10 photos are unstretched (#120).
+    p.push((PHOTO_CROP_BRANCH, hex("735a"), hex("eb5a")));
     p.push((0x1F77FD7, rel(0xA9438D0, 0x1F77FDB).to_vec(), rel(0xA9438F0, 0x1F77FDB).to_vec()));
     // Series S only (flag +0xa9438f4): the UI plane's target, sized from the 4K slot. The UI draws into it 1:1 at the
     // UI size (output * K), so it gets that size; the output size here drew the HUD K times larger, minimap cut off.
@@ -1459,6 +1468,41 @@ mod pool_tests {
         assert!(!hosted.iter().any(|p| capacity(p.0)), "{:x?}", hosted.iter().map(|p| p.0).collect::<Vec<_>>());
         // The resolution and aspect patches are still made.
         assert!(hosted.iter().any(|p| p.0 == 0x224352b) && hosted.iter().any(|p| p.0 == super::FALLBACK));
+    }
+
+    #[test]
+    fn photo_capture_crop_patch_is_emitted_and_disjoint_from_hud_sites() {
+        let read = |at: usize, n: usize| {
+            Some(match at {
+                0x247ad45 => super::hex("b800002005b900000004"),
+                0x1d488ac => super::hex("b890120000"),
+                _ => vec![0; n],
+            })
+        };
+        let patch_start = super::PHOTO_CROP_BRANCH;
+        let patch_end = patch_start + 2;
+        for (site, bytes) in super::HUD_SITES {
+            let site_end = site + bytes.len() / 2;
+            assert!(
+                patch_end <= site || patch_start >= site_end,
+                "PHOTO_CROP_BRANCH ({patch_start:#x}..{patch_end:#x}) overlaps HUD_SITES entry {site:#x}..{site_end:#x}"
+            );
+        }
+        for hosted in [false, true] {
+            let patches = super::resolution((3440, 1440), (5160, 2160), None, hosted, &read).unwrap();
+            let crop = patches
+                .iter()
+                .find(|p| p.0 == super::PHOTO_CROP_BRANCH)
+                .expect("expected PHOTO_CROP_BRANCH patch");
+            assert_eq!(crop.1, [0x73, 0x5A]);
+            assert_eq!(crop.2, [0xEB, 0x5A]);
+            // Ensure no other resolution patch overlaps PHOTO_CROP_BRANCH.
+            let overlapping = patches
+                .iter()
+                .filter(|p| p.0 != super::PHOTO_CROP_BRANCH && p.0 < patch_end && p.0 + p.1.len() > patch_start)
+                .count();
+            assert_eq!(overlapping, 0);
+        }
     }
 }
 

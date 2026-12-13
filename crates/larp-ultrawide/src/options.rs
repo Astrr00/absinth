@@ -215,6 +215,12 @@ pub fn options() -> Options {
 /// divided by the display scale (5120x2160 at 150% came back as 3413x1440) and the game was patched to that, then
 /// stretched to the monitor: HUD and text drawn at two thirds of the monitor's resolution.
 fn screen_size() -> Option<(u32, u32)> {
+    if let Some(r) = crate::sys::requested_monitor_rect() {
+        let (w, h) = (r.r - r.l, r.b - r.t);
+        if (640..=7680).contains(&w) && (360..=4320).contains(&h) {
+            return Some((w as u32, h as u32));
+        }
+    }
     use crate::sys::{GetSystemMetrics, SetThreadDpiAwarenessContext};
     const PER_MONITOR_AWARE_V2: isize = -4;
     let (w, h) = unsafe {
@@ -282,6 +288,32 @@ mod tests {
         let before = unsafe { GetThreadDpiAwarenessContext() };
         let _ = screen_size();
         assert_ne!(unsafe { AreDpiAwarenessContextsEqual(before, GetThreadDpiAwarenessContext()) }, 0);
+    }
+
+    #[test]
+    fn requested_monitor_rect_leaves_dpi_awareness_intact_and_matches_live_display() {
+        use crate::sys::{AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext, requested_monitor_rect};
+        const CHILD: &str = "LARP_TEST_UW_MONITOR";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .env("LARP_MONITOR", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let before = unsafe { GetThreadDpiAwarenessContext() };
+        let rect = requested_monitor_rect().expect("expected monitor 1 rect");
+        assert!(rect.r > rect.l && rect.b > rect.t);
+        assert_ne!(unsafe { AreDpiAwarenessContextsEqual(before, GetThreadDpiAwarenessContext()) }, 0);
+        assert_eq!(screen_size(), Some(((rect.r - rect.l) as u32, (rect.b - rect.t) as u32)));
     }
 
     #[test]

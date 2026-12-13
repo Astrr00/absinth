@@ -28,6 +28,18 @@ pub struct DisplayInfo {
     pub max_refresh_hz: u32,
 }
 
+/// An active monitor returned by `list_monitors` for monitor selection (`LARP_MONITOR`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorInfo {
+    pub device_name: String,
+    pub friendly_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub is_primary: bool,
+}
+
 /// A DXGI adapter as far as telling GPUs apart goes. The LUID is left out on
 /// purpose: it is all that differs when a virtual display lists a card again.
 #[cfg(any(windows, test))]
@@ -292,10 +304,105 @@ pub fn primary_display() -> Option<Monitor> {
     None
 }
 
-/// The monitor's own name (the one Windows Settings shows) for the GDI
-/// display `gdi` (`\\.\DISPLAY1`). Internal panels often have none.
+/// Sorts active monitors with the primary display first, then by device name,
+/// deduplicating case-insensitive device names while keeping the first entry.
+fn normalize_monitors(monitors: &mut Vec<MonitorInfo>) {
+    let mut seen: Vec<String> = Vec::new();
+    monitors.retain(|m| {
+        let key = m.device_name.to_ascii_lowercase();
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
+    monitors.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.device_name.cmp(&b.device_name))
+    });
+}
+
+/// All currently active non-mirroring displays on this PC, primary first.
 #[cfg(windows)]
-fn monitor_name(gdi: &str) -> Option<String> {
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    use windows::{
+        Win32::Graphics::Gdi::{
+            DEVMODEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_MIRRORING_DRIVER,
+            DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
+            EnumDisplayDevicesW, EnumDisplaySettingsW,
+        },
+        core::PCWSTR,
+    };
+
+    let friendly_map = display_config_friendly_names();
+    let mut monitors = Vec::new();
+    for index in 0u32.. {
+        let mut device = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `device` is a sized DISPLAY_DEVICEW for Windows to fill.
+        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0) }.as_bool() {
+            break;
+        }
+        if !device.StateFlags.contains(DISPLAY_DEVICE_ACTIVE)
+            || device.StateFlags.contains(DISPLAY_DEVICE_MIRRORING_DRIVER)
+        {
+            continue;
+        }
+        let gdi = PCWSTR(device.DeviceName.as_ptr());
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        // SAFETY: `gdi` is NUL-terminated and `dm` is a sized DEVMODEW.
+        if !unsafe { EnumDisplaySettingsW(gdi, ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() {
+            continue;
+        }
+        if dm.dmPelsWidth == 0 || dm.dmPelsHeight == 0 {
+            continue;
+        }
+        let device_name = utf16_until_nul(&device.DeviceName);
+        if device_name.is_empty() {
+            continue;
+        }
+        let friendly_name = friendly_map
+            .iter()
+            .find(|(gdi_name, _)| gdi_name.eq_ignore_ascii_case(&device_name))
+            .map(|(_, friendly)| friendly.clone())
+            .unwrap_or_else(|| {
+                let device_str = utf16_until_nul(&device.DeviceString);
+                let short = device_name.trim_start_matches(r"\\.\");
+                if !short.is_empty() {
+                    short.to_owned()
+                } else {
+                    device_str
+                }
+            });
+        monitors.push(MonitorInfo {
+            device_name,
+            friendly_name,
+            width: dm.dmPelsWidth,
+            height: dm.dmPelsHeight,
+            refresh_hz: dm.dmDisplayFrequency,
+            is_primary: device.StateFlags.contains(DISPLAY_DEVICE_PRIMARY_DEVICE),
+        });
+    }
+    normalize_monitors(&mut monitors);
+    monitors
+}
+
+#[cfg(not(windows))]
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    Vec::new()
+}
+
+/// Maps GDI device names (`\\.\DISPLAY1`) to Windows Settings friendly names
+/// across all active DisplayConfig paths in one query.
+#[cfg(windows)]
+fn display_config_friendly_names() -> Vec<(String, String)> {
     use windows::Win32::Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
         DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
@@ -306,7 +413,7 @@ fn monitor_name(gdi: &str) -> Option<String> {
     let (mut path_count, mut mode_count) = (0u32, 0u32);
     // SAFETY: Windows writes the two counts.
     if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) }.is_err() {
-        return None;
+        return Vec::new();
     }
     let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
     let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
@@ -322,39 +429,55 @@ fn monitor_name(gdi: &str) -> Option<String> {
         )
     };
     if status.is_err() {
-        return None;
+        return Vec::new();
     }
     paths.truncate(path_count as usize);
-    paths.iter().find_map(|path| {
-        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                adapterId: path.sourceInfo.adapterId,
-                id: path.sourceInfo.id,
-            },
-            ..Default::default()
-        };
-        // SAFETY: the header gives the type and size of the packet it starts.
-        if unsafe { DisplayConfigGetDeviceInfo((&raw mut source).cast()) } != 0
-            || !utf16_until_nul(&source.viewGdiDeviceName).eq_ignore_ascii_case(gdi)
-        {
-            return None;
-        }
-        let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-                size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
-                adapterId: path.targetInfo.adapterId,
-                id: path.targetInfo.id,
-            },
-            ..Default::default()
-        };
-        // SAFETY: as above.
-        (unsafe { DisplayConfigGetDeviceInfo((&raw mut target).cast()) } == 0)
-            .then(|| utf16_until_nul(&target.monitorFriendlyDeviceName).trim().to_owned())
-            .filter(|name| !name.is_empty())
-    })
+    paths
+        .iter()
+        .filter_map(|path| {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            // SAFETY: the header gives the type and size of the packet it starts.
+            if unsafe { DisplayConfigGetDeviceInfo((&raw mut source).cast()) } != 0 {
+                return None;
+            }
+            let gdi = utf16_until_nul(&source.viewGdiDeviceName);
+            if gdi.is_empty() {
+                return None;
+            }
+            let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                    adapterId: path.targetInfo.adapterId,
+                    id: path.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            // SAFETY: as above.
+            (unsafe { DisplayConfigGetDeviceInfo((&raw mut target).cast()) } == 0)
+                .then(|| utf16_until_nul(&target.monitorFriendlyDeviceName).trim().to_owned())
+                .filter(|name| !name.is_empty())
+                .map(|friendly| (gdi, friendly))
+        })
+        .collect()
+}
+
+/// The monitor's own name (the one Windows Settings shows) for the GDI
+/// display `gdi` (`\\.\DISPLAY1`). Internal panels often have none.
+#[cfg(windows)]
+fn monitor_name(gdi: &str) -> Option<String> {
+    display_config_friendly_names()
+        .into_iter()
+        .find(|(device, _)| device.eq_ignore_ascii_case(gdi))
+        .map(|(_, friendly)| friendly)
 }
 
 /// The text of a fixed-size UTF-16 buffer up to its first NUL.
@@ -438,5 +561,65 @@ mod tests {
         let hardware = Hardware { gpu: None, vendor_id: None, vram_bytes: None, logical_cores: 1, os: String::new(), display: None };
         let json = serde_json::to_value(hardware).unwrap();
         assert_eq!(json.get("display"), Some(&serde_json::Value::Null));
+    }
+
+    #[test]
+    fn monitor_list_sorts_primary_first_deduplicates_and_serializes_camel_case() {
+        let mut monitors = vec![
+            MonitorInfo {
+                device_name: r"\\.\DISPLAY2".into(),
+                friendly_name: "LG UltraGear".into(),
+                width: 2560,
+                height: 1440,
+                refresh_hz: 165,
+                is_primary: false,
+            },
+            MonitorInfo {
+                device_name: r"\\.\DISPLAY1".into(),
+                friendly_name: "ASUS ROG OLED".into(),
+                width: 3440,
+                height: 1440,
+                refresh_hz: 240,
+                is_primary: true,
+            },
+            MonitorInfo {
+                device_name: r"\\.\display2".into(),
+                friendly_name: "Duplicate".into(),
+                width: 2560,
+                height: 1440,
+                refresh_hz: 165,
+                is_primary: false,
+            },
+        ];
+        normalize_monitors(&mut monitors);
+        assert_eq!(monitors.len(), 2);
+        assert!(monitors[0].is_primary);
+        assert_eq!(monitors[0].device_name, r"\\.\DISPLAY1");
+        assert_eq!(monitors[1].device_name, r"\\.\DISPLAY2");
+        assert_eq!(
+            serde_json::to_value(&monitors[0]).unwrap(),
+            serde_json::json!({
+                "deviceName": r"\\.\DISPLAY1",
+                "friendlyName": "ASUS ROG OLED",
+                "width": 3440,
+                "height": 1440,
+                "refreshHz": 240,
+                "isPrimary": true,
+            })
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_monitor_enumeration_returns_valid_displays_without_panicking() {
+        let monitors = list_monitors();
+        for m in &monitors {
+            assert!(!m.device_name.is_empty());
+            assert!(!m.friendly_name.is_empty());
+            assert!(m.width > 0 && m.height > 0);
+        }
+        if monitors.len() > 1 {
+            assert!(monitors[0].is_primary || monitors.iter().all(|m| !m.is_primary));
+        }
     }
 }

@@ -42,6 +42,13 @@ const formattedMessages: readonly [RegExp, string][] = [
   [/^Cannot replace (.+)\. The active saves must be a regular directory\.$/, 'Cannot replace {0}. The active saves must be a regular directory.'],
   [/^Imported (\d+) save files\./, 'Imported {0} save files.'],
   [/ Your previous VODKA saves were kept in (.+)\.$/, ' Your previous VODKA saves were kept in {0}.'],
+  [/^Closed (.+)\.$/, 'Closed {0}.'],
+  [/^(.+) has already exited\.$/, '{0} has already exited.'],
+  [/^Sent close request to (.+), but it is still running\.$/, 'Sent close request to {0}, but it is still running.'],
+  [/^(.+) has no closable window\. Close it manually\.$/, '{0} has no closable window. Close it manually.'],
+  [/^Could not send a close request to (.+)\.$/, 'Could not send a close request to {0}.'],
+  [/^Refusing to close protected system process (.+)\.$/, 'Refusing to close protected system process {0}.'],
+  [/^A save profile named '(.+)' already exists\.$/, "A save profile named '{0}' already exists."],
 ]
 
 export function backendText(source: string): string {

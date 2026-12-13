@@ -69,9 +69,11 @@ pub fn toggle() {
         Size::Off => {
             *held = None;
             sampler::clear();
+            super::temps::set_visible(false);
             super::hide_corner();
         }
         Size::Simple | Size::Full => {
+            super::temps::set_visible(true);
             // Preserve collected frame history when switching Simple -> Full
             // and force an immediate redraw on the next frame.
             if let Some(s) = held.as_mut() {
@@ -546,6 +548,7 @@ mod sampler {
         }
         let now = Instant::now();
         if held.as_ref().is_none_or(|s| s.toggles != t) {
+            super::super::temps::set_visible(true);
             *held = Some(Sampler::new(t, now));
         }
         let s = held.as_mut().expect("made above");
@@ -702,8 +705,18 @@ mod sampler {
         }
     }
 
+    fn temp_row(readings: super::super::temps::Readings) -> Option<Row> {
+        let (text, hot) = super::super::temps::format_row(readings)?;
+        let tone = if hot { Tone::Fixed } else { Tone::Value };
+        Some(line("Temp", text, tone))
+    }
+
     impl Sampler {
         fn panel(&self) -> Panel {
+            self.panel_with_temps(super::super::temps::latest())
+        }
+
+        fn panel_with_temps(&self, temps: super::super::temps::Readings) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
@@ -755,6 +768,9 @@ mod sampler {
                 } else {
                     rows.push(line("1% low", "-", Tone::Dim));
                 }
+                if let Some(row) = temp_row(temps) {
+                    rows.push(row);
+                }
                 return Panel { columns: COLUMNS, rows };
             }
             // The frames' times, a bar each, the top of the graph the
@@ -804,6 +820,9 @@ mod sampler {
                 } else {
                     rows.push(line("busiest thread", "-", Tone::Dim));
                 }
+            }
+            if let Some(row) = temp_row(temps) {
+                rows.push(row);
             }
             // Memory: the process's private memory in the PC's physical
             // memory (`crate::host::private_resident`); the card's own memory in
@@ -947,6 +966,35 @@ mod sampler {
                     );
                 }
             }
+        }
+
+        #[test]
+        fn temp_row_renders_in_simple_and_full_and_omits_when_absent() {
+            use super::super::super::temps::Readings;
+
+            let s_simple = Sampler::new(Size::Simple as u32, Instant::now());
+            let none_panel = s_simple.panel_with_temps(Readings::default());
+            assert!(none_panel.rows.iter().all(|r| r.spans.first().map(|s| s.text.as_str()) != Some("Temp")));
+
+            let both = s_simple.panel_with_temps(Readings { gpu_c: Some(64), cpu_c: Some(58) });
+            let row = both.rows.last().unwrap();
+            assert_eq!(row.spans[0].text, "Temp");
+            assert_eq!(row.spans[1].text, "GPU 64C  CPU 58C");
+            assert_eq!(row.spans[1].tone, Tone::Value);
+
+            let gpu_only = s_simple.panel_with_temps(Readings { gpu_c: Some(89), cpu_c: None });
+            let row = gpu_only.rows.last().unwrap();
+            assert_eq!(row.spans[1].text, "GPU 89C");
+            assert_eq!(row.spans[1].tone, Tone::Fixed);
+
+            let s_full = Sampler::new(Size::Full as u32, Instant::now());
+            let full_panel = s_full.panel_with_temps(Readings { gpu_c: Some(71), cpu_c: None });
+            let row = full_panel
+                .rows
+                .iter()
+                .find(|r| r.spans.first().is_some_and(|s| s.text == "Temp"))
+                .expect("Temp row present in Full mode");
+            assert_eq!(row.spans[1].text, "GPU 71C");
         }
     }
 }

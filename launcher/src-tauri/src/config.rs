@@ -94,10 +94,14 @@ pub struct LaunchOptions {
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
     pub perf_overlay: bool,
+    pub perf_overlay_pos: String,
+    pub perf_overlay_opacity: u8,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
     pub game_language: String,
+    pub monitor: String,
     pub ultrawide: bool,
+    pub photo_export: bool,
     pub disable_native_mods: bool,
     pub allow_tearing: bool,
     pub vsync: bool,
@@ -140,10 +144,14 @@ impl Default for LaunchOptions {
             lazy_pipelines: false,
             prepare_mode: "full".into(),
             perf_overlay: false,
+            perf_overlay_pos: "top-left".into(),
+            perf_overlay_opacity: 85,
             hide_pipeline_banner: false,
             auto_minimize: true,
             game_language: "auto".into(),
+            monitor: "auto".into(),
             ultrawide: false,
+            photo_export: true,
             disable_native_mods: false,
             allow_tearing: true,
             vsync: false,
@@ -208,6 +216,15 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
     "auto", "en-US", "fr-FR", "de-DE", "it-IT", "es-ES", "es-MX", "pt-BR", "pt-PT", "ru-RU",
     "pl-PL", "ko-KR", "zh-CN", "zh-TW",
 ];
+
+pub const SUPPORTED_OVERLAY_POSITIONS: &[&str] = &[
+    "top-left",
+    "top-right",
+    "bottom-left",
+    "bottom-right",
+];
+pub const MIN_OVERLAY_OPACITY: u8 = 25;
+pub const MAX_OVERLAY_OPACITY: u8 = 100;
 
 /// The launcher window as it was last left (#1150). The frontend saves it.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -482,6 +499,36 @@ impl Config {
                     config.launch.game_language = "auto".into();
                     dirty = true;
                 }
+                let trimmed_monitor = config.launch.monitor.trim();
+                if trimmed_monitor.is_empty()
+                    || trimmed_monitor.contains(['\0', '\r', '\n'])
+                    || trimmed_monitor.len() > 128
+                {
+                    if config.launch.monitor != "auto" {
+                        config.launch.monitor = "auto".into();
+                        dirty = true;
+                    }
+                } else if trimmed_monitor != config.launch.monitor {
+                    config.launch.monitor = trimmed_monitor.to_owned();
+                    dirty = true;
+                }
+                if !SUPPORTED_OVERLAY_POSITIONS.contains(&config.launch.perf_overlay_pos.as_str()) {
+                    let normalized = config.launch.perf_overlay_pos.trim().to_ascii_lowercase();
+                    config.launch.perf_overlay_pos = if SUPPORTED_OVERLAY_POSITIONS.contains(&normalized.as_str()) {
+                        normalized
+                    } else {
+                        "top-left".into()
+                    };
+                    dirty = true;
+                }
+                let clamped_opacity = config
+                    .launch
+                    .perf_overlay_opacity
+                    .clamp(MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY);
+                if clamped_opacity != config.launch.perf_overlay_opacity {
+                    config.launch.perf_overlay_opacity = clamped_opacity;
+                    dirty = true;
+                }
                 if split_env_lines(&mut config.launch.custom_env) {
                     dirty = true;
                 }
@@ -553,6 +600,18 @@ impl Config {
         ensure!(
             SUPPORTED_GAME_LANGUAGES.contains(&options.game_language.as_str()),
             "Choose a supported game language"
+        );
+        ensure!(
+            !options.monitor.contains(['\0', '\r', '\n']) && options.monitor.len() <= 128,
+            "Invalid monitor selection"
+        );
+        ensure!(
+            SUPPORTED_OVERLAY_POSITIONS.contains(&options.perf_overlay_pos.as_str()),
+            "Choose a supported overlay position"
+        );
+        ensure!(
+            (MIN_OVERLAY_OPACITY..=MAX_OVERLAY_OPACITY).contains(&options.perf_overlay_opacity),
+            "Overlay opacity must be between 25 and 100"
         );
         ensure!(
             options.mip_bias.is_none_or(f32::is_finite),
@@ -1185,5 +1244,68 @@ mod tests {
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["launch"]["discordRpc"], false);
         assert_eq!(Config::load(dir.path()).unwrap(), config);
+    }
+
+    #[test]
+    fn monitor_overlay_and_photo_export_default_for_legacy_configs_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        fs::write(&path, r#"{"launch":{"console":"series-x"}}"#).unwrap();
+        let mut config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.launch.monitor, "auto");
+        assert_eq!(config.launch.perf_overlay_pos, "top-left");
+        assert_eq!(config.launch.perf_overlay_opacity, 85);
+        assert!(config.launch.photo_export);
+
+        for pos in SUPPORTED_OVERLAY_POSITIONS {
+            config.launch.perf_overlay_pos = (*pos).into();
+            config.validate().unwrap();
+        }
+        config.launch.monitor = r"\\.\DISPLAY2".into();
+        config.launch.perf_overlay_pos = "bottom-right".into();
+        config.launch.perf_overlay_opacity = 60;
+        config.launch.photo_export = false;
+        config.save(dir.path()).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["launch"]["monitor"], r"\\.\DISPLAY2");
+        assert_eq!(saved["launch"]["perfOverlayPos"], "bottom-right");
+        assert_eq!(saved["launch"]["perfOverlayOpacity"], 60);
+        assert_eq!(saved["launch"]["photoExport"], false);
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+
+        // Validation rejects out-of-range / invalid values.
+        for bad_opacity in [0u8, 24, 101, 255] {
+            let mut bad = config.clone();
+            bad.launch.perf_overlay_opacity = bad_opacity;
+            assert!(bad.validate().is_err(), "{bad_opacity}");
+        }
+        let mut bad_pos = config.clone();
+        bad_pos.launch.perf_overlay_pos = "center".into();
+        assert!(bad_pos.validate().is_err());
+
+        let mut bad_mon = config.clone();
+        bad_mon.launch.monitor = "bad\nmonitor".into();
+        assert!(bad_mon.validate().is_err());
+
+        // Hand-edited out-of-range values are normalized cleanly on load.
+        fs::write(
+            &path,
+            r#"{"launch":{"monitor":"  ","perfOverlayPos":"TOP-RIGHT","perfOverlayOpacity":10}}"#,
+        )
+        .unwrap();
+        let repaired = Config::load(dir.path()).unwrap();
+        assert_eq!(repaired.launch.monitor, "auto");
+        assert_eq!(repaired.launch.perf_overlay_pos, "top-right");
+        assert_eq!(repaired.launch.perf_overlay_opacity, 25);
+        repaired.validate().unwrap();
+
+        fs::write(
+            &path,
+            r#"{"launch":{"perfOverlayPos":"invalid","perfOverlayOpacity":200}}"#,
+        )
+        .unwrap();
+        let repaired2 = Config::load(dir.path()).unwrap();
+        assert_eq!(repaired2.launch.perf_overlay_pos, "top-left");
+        assert_eq!(repaired2.launch.perf_overlay_opacity, 100);
     }
 }

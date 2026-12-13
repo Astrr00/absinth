@@ -101,6 +101,7 @@ test('PlayStation input uses one localized select and preserves effects while SD
   let notice
   const state = {
     config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields,
+    optionRangeSaveTimer: undefined, window: { clearTimeout() {} },
     getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, renderSwitch,
     HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
     packages: [sdl], runtimesChecked: true, refreshSettingsViewPreservingFocus() {},
@@ -490,6 +491,7 @@ test('save import results and option changes render localized, escaped labels', 
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText, {
     config, launchFields, getLanguage, t, esc, backendText, tx: (...args) => esc(t(...args)),
+    optionRangeSaveTimer: undefined, window: { clearTimeout() {} },
     icons: {}, saveSources: [{ label: 'Backup', dataDir: path, slots: 1 }], setupResults, setupBusy: false,
     saveConfig: async text => { notice = text }, refreshSettingsViewPreservingFocus() {},
   })
@@ -716,7 +718,7 @@ test('Apply all leaves links, Windows pages and file removal to their own button
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText)
   for (const id of ['gpu', 'driver', 'shaders', 'refresh']) assert.equal(isBulkSetupFix({ id, fix: 'Fix' }), false, id)
-  for (const id of ['pagefile', 'hags', 'gpupref', 'nvprofile', 'preset']) assert.equal(isBulkSetupFix({ id, fix: 'Fix' }), true, id)
+  for (const id of ['pagefile', 'hags', 'mmcss', 'gpupref', 'nvprofile', 'preset']) assert.equal(isBulkSetupFix({ id, fix: 'Fix' }), true, id)
   assert.equal(isBulkSetupFix({ id: 'pagefile', fix: null }), false)
 })
 

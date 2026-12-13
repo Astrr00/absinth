@@ -132,6 +132,12 @@ impl Title {
     pub fn achievements_file(&self) -> PathBuf {
         self.storage.with_file_name("achievements.json")
     }
+
+    /// Automatic local `.jpg` export folder for in-game Phone Camera and Photo
+    /// Studio shots: beside `saves` (`<data_dir>\7952987A\Photos`).
+    pub fn photos_dir(&self) -> PathBuf {
+        self.storage.with_file_name("Photos")
+    }
 }
 
 /// Each element of an XML text as its path from the root (`Game/TitleId`)
@@ -238,5 +244,21 @@ pub fn use_console_timers() {
     // SAFETY: process-wide timer resolution request.
     unsafe {
         timeBeginPeriod(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_photos_dir_sits_beside_saves_and_storage() {
+        let title = Title {
+            id: 0x7952_987A,
+            storage: PathBuf::from(r"C:\data\7952987A\storage"),
+            ..Default::default()
+        };
+        assert_eq!(title.saves(), PathBuf::from(r"C:\data\7952987A\saves"));
+        assert_eq!(title.photos_dir(), PathBuf::from(r"C:\data\7952987A\Photos"));
     }
 }

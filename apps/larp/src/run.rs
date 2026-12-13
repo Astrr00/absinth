@@ -327,6 +327,7 @@ pub fn run(
     larp_hle::modules::lifecycle::drain_saves();
     crate::achievements::flush();
     crate::discord_rpc::shutdown();
+    larp_gpu::overlay::shutdown_temps();
     println!("title exited with {code}");
     Ok(())
 }
