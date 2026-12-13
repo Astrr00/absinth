@@ -341,7 +341,7 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
     // Series S only (flag +0xa9438f4): the UI plane's target, sized from the 4K slot. The UI draws into it 1:1 at the
     // UI size (output * K), so it gets that size; the output size here drew the HUD K times larger, minimap cut off.
     let mov = |op: &str, v: u32| [hex(op), v.to_le_bytes().to_vec(), vec![0x90]].concat();
-    p.push((0x5EB2614, [hex("448b0d"), rel(0xA9438F0, 0x5EB261B).to_vec()].concat(), mov("41b9", uh)));
+    p.push((UI_PLANE_PATCH, [hex("448b0d"), rel(0xA9438F0, 0x5EB261B).to_vec()].concat(), mov("41b9", uh)));
     p.push((0x5EB261B, [hex("448b05"), rel(0xA9438EC, 0x5EB2622).to_vec()].concat(), mov("41b8", uw)));
     let tbl: Vec<f32> = read(ASPECT_TABLE, 32)?.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     let aspect = (w / h) as f32;
@@ -447,7 +447,9 @@ fn memory_only(o: &Options, hud_at: Option<usize>, pages_at: Option<usize>) -> V
     let Some((rx, ry)) = o.res else { return vec![] };
     // The submenus are laid out at the HUD's factor (hud_k: 4K proportions, then hud_scale), not at 4K's: with hud_scale 1.2
     // the pause map's cursor ring and blips took the 4K layout while the rest of its UI took the scaled one.
-    let menu_k = hud_k(o).filter(|k| *k > 1.001);
+    // A larger HUD can use a smaller render target. Without the HUD allocation
+    // both the menu and the rest of the UI must keep their original scale.
+    let menu_k = hud_at.and_then(|_| hud_k(o));
     let mut p = vec![];
     if let Some(at) = pages_at {
         // Page pool, 64 KB pages (+0x1d488b1 `mov esi, 0x2c60`: 710 MB Series X), checked at +0x2473e83 (int3 when the
@@ -483,7 +485,7 @@ fn memory_only(o: &Options, hud_at: Option<usize>, pages_at: Option<usize>) -> V
         p.push((MENU_CAVE, vec![0; cave.len()], cave));
         entry = Some(MENU_CAVE);
     }
-    if let (Some(k), Some(at)) = (hud_k(o), hud_at) {
+    if let (Some(k), Some(at)) = (menu_k, hud_at) {
         let (code, mut sites) = hud_stubs(rx, ry, k, at);
         p.push((at, vec![0; code.len()], code));
         p.append(&mut sites);
@@ -583,13 +585,14 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
     // HUD_UPDATE entry: hud/minimap wrappers run the original with this thread's id in a free slot.
     let upd = "5657534883ec30";
     // Pause map overlays (see pause_map) were given the target map size ((w, h) on Series X, (3840, 2160) on CNF
-    // Series S) before their movie existed: while the movie viewport (movie +0xa8, ints) is still the scaled size,
-    // flag the viewport for re-apply (+0xcc |= 0x40).
+    // Series S with an unpatched UI plane) before their movie existed: while the movie viewport (movie +0xa8, ints)
+    // is still the scaled size, flag the viewport for re-apply (+0xcc |= 0x40).
     let (sw, sh) = (r(w as f64 * k), r(h as f64 * k));
     let pair = |x: u32, y: u32| (x as f32).to_bits() as u64 | ((y as f32).to_bits() as u64) << 32;
     a.l("upd").b("4c8b91a0000000").b("49bb").c.extend(pair(w, h).to_le_bytes());
     a.cmp0(SERIES_S_UI).j("0f84", "upd_chk")
         .cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "upd_hash")
+        .cmp_b(UI_PLANE_PATCH, 0x44).j("0f85", "upd_hash")
         .b("49bb").c.extend(pair(3840, 2160).to_le_bytes());
     a.l("upd_chk").b("4d39da").j("0f85", "upd_hash") // mov r10, [rcx+0xa0]; cmp r10, r11; jne
         .b("4c8b91c0000000").b("4d85d2").j("0f84", "upd_hash").b("49bb").c.extend((sw as u64 | (sh as u64) << 32).to_le_bytes());
@@ -659,8 +662,12 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
 /// Set on Series S, where the UI (pause map included) is drawn into its own plane: UI-sized, scaled to the screen.
 const SERIES_S_UI: usize = 0xA9438F4;
 /// `frame_settings_mgr_apply` (stock prologue `41 57`: push r15). Forks like CNF detour it to force `uiResolution` to
-/// 3840x2160 on Series S, in which case the pause map overlays project in 3840x2160 instead of the scaled UI size.
+/// 3840x2160 on Series S without patching `UI_PLANE_PATCH`, in which case the pause map overlays project in 3840x2160
+/// instead of the scaled UI size. In Absinth, `larp-hle` detours `SETTINGS_APPLY` while `resolution()` patches
+/// `UI_PLANE_PATCH` (`0x44` -> `0x41`) to `(uw, uh)`, so the `3840x2160` fallback must only fire when `[0x5EB2614] == 0x44`.
 const SETTINGS_APPLY: usize = 0x1D70C40;
+/// `FN_UI_PLANE` Series S / UI-overlay height load (`44 8b 0d ...` -> `41 b9 <uh> 90`).
+const UI_PLANE_PATCH: usize = 0x5EB2614;
 const MAP_CAM: (usize, &str) = (0xACA563, "c4e36921c310"); // vinsertps xmm0, xmm2, xmm3, 0x10: SetWindow (w, h)
 const MAP_OVERLAYS: (usize, &str) = (0x2A60E7D, "c4e34121f610"); // vinsertps xmm6, xmm7, xmm6, 0x10: overlay size
 const MAP_WINDOW: (usize, &str) = (0x1833EA0, "5657534883ec50"); // map window from the UI size (pause map) or constants
@@ -704,7 +711,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
         p.push((site, hex(bytes), j));
     };
     // The original vinsertps, then xmm0 / xmm6 low pair (sw, sh) -> (w, h) on Series X; on Series S keep (sw, sh)
-    // unless the fork detoured SETTINGS_APPLY to force 3840x2160 (CNF), in which case map to (3840, 2160).
+    // unless a fork detoured SETTINGS_APPLY AND left UI_PLANE_PATCH unpatched (`0x44`) to force 3840x2160 (CNF).
     for (site, x, sx, set, done) in [
         (MAP_CAM, 0, "cam_s", "cam_set", "cam_done"),
         (MAP_OVERLAYS, 6, "ovl_s", "ovl_set", "ovl_done"),
@@ -716,6 +723,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
             .cmp0(SERIES_S_UI).j("0f85", sx)
             .b("48b8").c.extend(pair(w, h).to_le_bytes());
         a.j("e9", set).l(sx).cmp_b(SETTINGS_APPLY, 0x41).j("0f84", done)
+            .cmp_b(UI_PLANE_PATCH, 0x44).j("0f85", done)
             .b("48b8").c.extend(pair(3840, 2160).to_le_bytes());
         a.l(set).b(if x == 0 { "c4e3f922c000" } else { "c4e3c922f000" }).l(done).b("59589d").b("e9").to(site.0 + site.1.len() / 2);
     }
@@ -728,7 +736,9 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     // Camera px = stage px + offset, times (w/sw, h/sh) on Series X; on Series S keep UI px unless CNF forced 3840x2160.
     a.b("c5fb1006").j("c5f85905", "map_s").j("c5f85805", "map_o").b("9c").cmp0(SERIES_S_UI).j("0f85", "draw_s")
         .j("c5f85905", "map_f").j("e9", "draw_done")
-        .l("draw_s").cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "draw_done").j("c5f85905", "map_fs")
+        .l("draw_s").cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "draw_done")
+        .cmp_b(UI_PLANE_PATCH, 0x44).j("0f85", "draw_done")
+        .j("c5f85905", "map_fs")
         .l("draw_done").b("9d").b("488d542440c5f82902").b("e9").to(CURSOR_DRAW.0 + 13);
     const READ_S: [(&str, &str); 5] = [
         ("rd_s0", "rd_d0"), ("rd_s1", "rd_d1"), ("rd_s2", "rd_d2"), ("rd_s3", "rd_d3"), ("rd_s4", "rd_d4"),
@@ -740,7 +750,8 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
             let mul = if x == 0 { "c5f85905" } else { "c5c85935" };
             a.b("9c").cmp0(SERIES_S_UI).j("0f85", READ_S[i].0)
                 .j(mul, "map_f").j("e9", READ_S[i].1)
-                .l(READ_S[i].0).cmp_b(SETTINGS_APPLY, 0x41).j("0f84", READ_S[i].1).j(mul, "map_fs")
+                .l(READ_S[i].0).cmp_b(SETTINGS_APPLY, 0x41).j("0f84", READ_S[i].1)
+                .cmp_b(UI_PLANE_PATCH, 0x44).j("0f85", READ_S[i].1).j(mul, "map_fs")
                 .l(READ_S[i].1).b("9d");
         }
         a.b("e9").to(site + 8);
@@ -755,6 +766,7 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
         .b("48ba").c.extend(pair(w, h).to_le_bytes());
     a.cmp0(SERIES_S_UI).j("0f84", "mw_set")
         .cmp_b(SETTINGS_APPLY, 0x41).j("0f84", "mw_done")
+        .cmp_b(UI_PLANE_PATCH, 0x44).j("0f85", "mw_done")
         .b("48ba").c.extend(pair(3840, 2160).to_le_bytes());
     a.l("mw_set");
     for (off, next) in [("28990100", "mw_n1"), ("80990100", "mw_done")] {
@@ -1283,6 +1295,30 @@ mod tests {
     }
 
     #[test]
+    fn submenus_follow_both_directions_of_hud_scaling_and_its_availability() {
+        for (res, scale, expected) in [
+            ((3440, 1440), Some(2.0), Some(0.75)),
+            ((5120, 2160), Some(1.25), Some(0.8)),
+            ((3440, 1440), None, Some(1.5)),
+            ((5120, 2160), None, Some(1.01)),
+            ((3840, 2160), None, None),
+        ] {
+            let o = crate::options::Options { res: Some(res), hud_scale: scale, ..Default::default() };
+            for at in [Some(0x1000_0000), None] {
+                let plan = super::memory_only(&o, at, None);
+                let menu = plan.iter().find(|p| p.0 == super::MENU_CAVE);
+                let wanted = at.and(expected);
+                assert_eq!(menu.is_some(), wanted.is_some(), "{res:?} {scale:?} {at:?}");
+                assert_eq!(plan.iter().any(|p| p.0 == super::SETVP), wanted.is_some());
+                if let Some(k) = wanted {
+                    let bytes = super::menu_cave(res.0, res.1, k, super::MENU_STATE.as_ptr() as usize);
+                    assert_eq!(menu.unwrap().2, bytes);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn menu_cave_dump() {
         let c = super::menu_cave(3440, 1440, 1.5, 0x1122334455667788);
         assert_eq!(&c[c.len() - 11..c.len() - 5], &super::hex("56574883ec68")[..]);
@@ -1333,6 +1369,168 @@ mod tests {
         assert_eq!(&c[0x20..0x28], &[0x28, 0x14, 0, 0, 0x70, 0x08, 0, 0]); // 5160 x 2160
         let cam = |a: &usize| super::MAP_CAM_SIZE.iter().any(|m| m.0 == *a) || super::HUD_DEPTH.iter().any(|d| d.0 == *a); // in-place edits, not hooks
         assert!(p.iter().all(|(a, old, new)| old.len() == new.len() && *a < at && (cam(a) || new[0] == 0xe9)));
+    }
+
+    #[test]
+    fn ultrawide_3440x1440_map_caves_gate_fallback_on_ui_plane_patch_0x5eb2614() {
+        let o = crate::options::Options { res: Some((3440, 1440)), hosted: true, ..Default::default() };
+        let ui = super::ui_size(&o).unwrap();
+        assert_eq!(ui, (5160, 2160));
+        assert!((ui.0 as f64 / ui.1 as f64 - 3440.0 / 1440.0).abs() < 1e-6);
+
+        let read = |at: usize, n: usize| {
+            Some(match at {
+                0x247ad45 => super::hex("b800002005b900000004"),
+                0x1d488ac => super::hex("b890120000"),
+                _ => vec![0; n],
+            })
+        };
+        let res_patches = super::resolution((3440, 1440), ui, None, true, &read).unwrap();
+        let ui_h_patch = res_patches.iter().find(|p| p.0 == super::UI_PLANE_PATCH).unwrap();
+        let ui_w_patch = res_patches.iter().find(|p| p.0 == 0x5EB261B).unwrap();
+        assert_eq!(ui_h_patch.1[0], 0x44, "stock byte at 0x5EB2614 must be 0x44");
+        assert_eq!(ui_h_patch.2, [0x41, 0xb9, 0x70, 0x08, 0x00, 0x00, 0x90]); // mov r9d, 2160; nop
+        assert_eq!(ui_w_patch.2, [0x41, 0xb8, 0x28, 0x14, 0x00, 0x00, 0x90]); // mov r8d, 5160; nop
+
+        let at = 0xB100000usize;
+        let k = super::hud_k(&o).unwrap();
+        assert_eq!(k, 1.5);
+        let (c, p) = super::hud_stubs(3440, 1440, k, at);
+        assert!(c.len() <= super::HUD_MEM);
+        assert_eq!(&c[0x20..0x28], &[5160u32.to_le_bytes(), 2160u32.to_le_bytes()].concat());
+
+        let rva_from_rel32 = |off: usize| -> usize {
+            let disp = i32::from_le_bytes(c[off..off + 4].try_into().unwrap()) as isize;
+            (at + off + 4).wrapping_add_signed(disp)
+        };
+        let hook_entry = |site: usize| -> usize {
+            let patch = p.iter().find(|x| x.0 == site).expect("hook patch present");
+            assert_eq!(patch.2[0], 0xe9);
+            let disp = i32::from_le_bytes(patch.2[1..5].try_into().unwrap()) as isize;
+            (site + 5).wrapping_add_signed(disp) - at
+        };
+
+        // Every cmp byte [SETTINGS_APPLY], 0x41 check in hud_stubs + pause_map must be gated by
+        // cmp byte [0x5EB2614], 0x44; jne <same skip target>.
+        // Sites: 1 (HUD_UPDATE) + 1 (MAP_CAM) + 1 (MAP_OVERLAYS) + 1 (CURSOR_DRAW) + 4 (CURSOR_READS cam) + 1 (MAP_WINDOW) = 9.
+        let mut gated_sites = Vec::new();
+        for i in 0..c.len().saturating_sub(26) {
+            if c[i] == 0x80 && c[i + 1] == 0x3d && rva_from_rel32(i + 2) + 1 == super::SETTINGS_APPLY {
+                // cmp_b emits: 80 3d <rel32(next = i+7)> <imm8>
+                // so rva_from_rel32(i+2) used next = i+6; actual instruction ends at i+7 -> target = rva_from_rel32(i+2) + 1.
+                assert_eq!(c[i + 6], 0x41, "SETTINGS_APPLY must compare against 0x41 at +{i:#x}");
+                assert_eq!(&c[i + 7..i + 9], &[0x0f, 0x84], "expected je after SETTINGS_APPLY cmp at +{i:#x}");
+                let skip_a = rva_from_rel32(i + 9);
+
+                let j = i + 13;
+                assert_eq!(&c[j..j + 2], &[0x80, 0x3d], "expected UI_PLANE_PATCH cmp right after je at +{j:#x}");
+                assert_eq!(rva_from_rel32(j + 2) + 1, super::UI_PLANE_PATCH, "must check 0x5EB2614 at +{j:#x}");
+                assert_eq!(c[j + 6], 0x44, "0x5EB2614 must compare against stock 0x44 at +{j:#x}");
+                assert_eq!(&c[j + 7..j + 9], &[0x0f, 0x85], "expected jne after 0x5EB2614 cmp at +{j:#x}");
+                let skip_b = rva_from_rel32(j + 9);
+                assert_eq!(skip_a, skip_b, "SETTINGS_APPLY==0x41 and [0x5EB2614]!=0x44 must branch to the same target");
+
+                gated_sites.push((i, j + 13, skip_a - at));
+            }
+        }
+        assert_eq!(gated_sites.len(), 9, "expected all 9 SETTINGS_APPLY sites to be gated by 0x5EB2614");
+
+        // Check what each branch does when [SETTINGS_APPLY] == 0xE9, [0x5EB2614] == 0x41, SERIES_S_UI == 1 (Absinth)
+        // vs [SETTINGS_APPLY] == 0xE9, [0x5EB2614] == 0x44, SERIES_S_UI == 1 (unpatched CNF fallback):
+        let pair = |w: u32, h: u32| -> [u8; 8] {
+            let v = (w as f32).to_bits() as u64 | ((h as f32).to_bits() as u64) << 32;
+            v.to_le_bytes()
+        };
+        let mut found_3840_pair_falls = 0usize;
+        let mut found_map_fs_falls = 0usize;
+        for (i, fallthrough, skip) in &gated_sites {
+            // In Absinth ([0x5EB2614] == 0x41), execution branches to `skip`, bypassing `fallthrough`.
+            assert!(*skip > *fallthrough, "skip target must bypass fallback block at +{i:#x}");
+            let fall = &c[*fallthrough..*skip];
+            if fall.windows(8).any(|w| w == pair(3840, 2160)) {
+                found_3840_pair_falls += 1;
+            } else if fall.len() == 8 && (fall[0..4] == [0xc5, 0xf8, 0x59, 0x05] || fall[0..4] == [0xc5, 0xc8, 0x59, 0x35]) {
+                // vmulps xmm0/xmm6, xmm*, [map_fs]
+                let fs_off = rva_from_rel32(fallthrough + 4) - at;
+                let fs_x = f32::from_le_bytes(c[fs_off..fs_off + 4].try_into().unwrap());
+                let fs_y = f32::from_le_bytes(c[fs_off + 4..fs_off + 8].try_into().unwrap());
+                assert!((fs_x - 3840.0 / 5160.0).abs() < 1e-6);
+                assert!((fs_y - 1.0).abs() < 1e-6);
+                found_map_fs_falls += 1;
+            }
+        }
+        // 4 sites carry (3840, 2160) fallback (HUD_UPDATE, MAP_CAM, MAP_OVERLAYS, MAP_WINDOW);
+        // 5 sites carry map_fs multiply fallback (CURSOR_DRAW + 4 cam=true CURSOR_READS).
+        assert_eq!(found_3840_pair_falls, 4);
+        assert_eq!(found_map_fs_falls, 5);
+
+        // Verify each individual hook entry reaches its corresponding gated site cleanly:
+        for site in [
+            super::HUD_UPDATE,
+            super::MAP_CAM.0,
+            super::MAP_OVERLAYS.0,
+            super::CURSOR_DRAW.0,
+            super::CURSOR_READS[0].0,
+            super::CURSOR_READS[1].0,
+            super::CURSOR_READS[2].0,
+            super::CURSOR_READS[3].0,
+            super::MAP_WINDOW.0,
+        ] {
+            let start = hook_entry(site);
+            let next_gate = gated_sites.iter().find(|(g, _, _)| *g >= start).expect("hook reaches gate");
+            assert!(next_gate.0 - start < 0x80, "hook {site:#x} gate too far ({:#x})", next_gate.0 - start);
+        }
+        // CURSOR_READS[4] is UI px (cam == false), so it never branches on SERIES_S_UI or SETTINGS_APPLY.
+        let rd4 = hook_entry(super::CURSOR_READS[4].0);
+        assert!(!gated_sites.iter().any(|(g, _, _)| *g >= rd4 && *g < rd4 + 0x40));
+    }
+
+    #[test]
+    fn sixteen_by_nine_resolutions_preserve_behavior_without_regression() {
+        let read = |at: usize, n: usize| {
+            Some(match at {
+                0x247ad45 => super::hex("b800002005b900000004"),
+                0x1d488ac => super::hex("b890120000"),
+                _ => vec![0; n],
+            })
+        };
+
+        // 2560x1440 (16:9 with hud_k = 1.5 -> ui = (3840, 2160))
+        let o1440 = crate::options::Options { res: Some((2560, 1440)), hosted: true, ..Default::default() };
+        let ui1440 = super::ui_size(&o1440).unwrap();
+        assert_eq!(ui1440, (3840, 2160));
+        assert!((ui1440.0 as f64 / ui1440.1 as f64 - 16.0 / 9.0).abs() < 1e-6);
+        let res1440 = super::resolution((2560, 1440), ui1440, None, true, &read).unwrap();
+        assert_eq!(
+            res1440.iter().find(|p| p.0 == super::UI_PLANE_PATCH).unwrap().2,
+            [0x41, 0xb9, 0x70, 0x08, 0x00, 0x00, 0x90]
+        );
+        assert_eq!(
+            res1440.iter().find(|p| p.0 == 0x5EB261B).unwrap().2,
+            [0x41, 0xb8, 0x00, 0x0f, 0x00, 0x00, 0x90]
+        );
+        let mem1440 = super::memory_only(&o1440, Some(0xB100000), None);
+        assert!(mem1440.iter().any(|p| p.0 == super::MENU_CAVE));
+        assert!(mem1440.iter().any(|p| p.0 == super::MAP_CAM.0));
+        let (c1440, _) = super::hud_stubs(2560, 1440, 1.5, 0xB100000);
+        assert_eq!(&c1440[0x20..0x28], &[3840u32.to_le_bytes(), 2160u32.to_le_bytes()].concat());
+
+        // 3840x2160 (16:9 native 4K -> hud_k = None -> ui = (3840, 2160), no HUD stubs or menu cave)
+        let o4k = crate::options::Options { res: Some((3840, 2160)), hosted: true, ..Default::default() };
+        let ui4k = super::ui_size(&o4k).unwrap();
+        assert_eq!(ui4k, (3840, 2160));
+        assert!((ui4k.0 as f64 / ui4k.1 as f64 - 16.0 / 9.0).abs() < 1e-6);
+        assert_eq!(super::hud_k(&o4k), None);
+        let res4k = super::resolution((3840, 2160), ui4k, None, true, &read).unwrap();
+        assert_eq!(
+            res4k.iter().find(|p| p.0 == super::UI_PLANE_PATCH).unwrap().2,
+            [0x41, 0xb9, 0x70, 0x08, 0x00, 0x00, 0x90]
+        );
+        let mem4k = super::memory_only(&o4k, Some(0xB100000), None);
+        assert!(!mem4k.iter().any(|p| p.0 == super::MENU_CAVE));
+        assert!(!mem4k.iter().any(|p| p.0 == super::SETVP));
+        assert!(!mem4k.iter().any(|p| p.0 == super::HUD_UPDATE));
+        assert!(!mem4k.iter().any(|p| p.0 == super::MAP_CAM.0));
     }
 
     #[test]

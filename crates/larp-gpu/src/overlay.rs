@@ -896,17 +896,63 @@ fn half(v: f32) -> u16 {
     ((exp as u16) << 10) | ((bits >> 13) & 0x3FF) as u16
 }
 
+/// Exercise a non-PQ upload without a live HDR output or worker snapshot.
+///
+/// # Safety
+/// The destination and row pitch must satisfy `encode_with_white`.
+#[cfg(test)]
+unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
+    // SAFETY: the caller provides the same writable rows.
+    unsafe { encode_with_white(picture, texel, to, pitch, None) };
+}
+
+#[cfg(test)]
+#[test]
+fn sdr_ten_bit_overlay_uses_display_values_without_a_pq_snapshot() {
+    let picture = Picture { width: 1, height: 1, pixels: vec![[255, 128, 0, 255]] };
+    let mut word = 0u32;
+    // SAFETY: one writable R10G10B10A2 texel.
+    unsafe { encode(&picture, Texel::Rgb10a2, std::ptr::from_mut(&mut word).cast(), 4) };
+    assert_eq!(word, 1023 | (513 << 10) | (3 << 30));
+}
+
+#[cfg(test)]
+#[test]
+fn float_overlay_table_matches_each_display_value() {
+    let picture = Picture { width: 256, height: 1, pixels: (0..=u8::MAX).map(|v| [v, v, v, 255]).collect() };
+    let mut output = [[0u16; 4]; 256];
+    // SAFETY: one tightly packed row of 256 RGBA16F texels.
+    unsafe { encode(&picture, Texel::Rgba16f, output.as_mut_ptr().cast(), 256 * 8) };
+    for v in 0..=u8::MAX {
+        let c = f32::from(v) / 255.0;
+        let linear = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        let channel = half(linear);
+        assert_eq!(output[v as usize], [channel, channel, channel, half(1.0)]);
+    }
+}
+
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 /// The colours are display values: stored as they are in the eight- and
 /// ten-bit formats (which the title's frame fills with display values),
-/// made linear for the float one.
+/// made linear for the float one. HDR10 uploads use the paper white bits
+/// captured with the output, including when a worker draws the panel later.
 ///
 /// # Safety
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
-pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
-    let pq = (texel == Texel::Rgb10a2 && crate::hdr::hdr_active()).then(crate::hdr::paper_white);
+pub(crate) unsafe fn encode_with_white(
+    picture: &Picture,
+    texel: Texel,
+    to: *mut u8,
+    pitch: usize,
+    pq_white: Option<u32>,
+) {
+    let pq = (texel == Texel::Rgb10a2)
+        .then_some(pq_white)
+        .flatten()
+        .map(f32::from_bits);
     let mut pq_cache: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
+    let mut palette = [None; 256];
     let linear = |v: u8| {
         let c = f32::from(v) / 255.0;
         if c <= 0.04045 {
@@ -915,10 +961,36 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
+    // Only 256 display values can occur in an overlay channel.
+    static TABLE: OnceLock<[u16; 256]> = OnceLock::new();
+    let linear = (texel == Texel::Rgba16f).then(|| {
+        TABLE.get_or_init(|| std::array::from_fn(|i| half(linear(i as u8))))
+    });
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
         let out = unsafe { to.add(y * pitch) };
+        if let Some(white) = pq {
+            // Track the last colour without scanning ahead. Keep one slot per red
+            // value for alternating colours, and check the full key on collisions.
+            let mut last = None;
+            for (x, &[r, g, b, _]) in row.iter().enumerate() {
+                let rgb = [r, g, b];
+                let word = match last {
+                    Some((prev, word)) if prev == rgb => word,
+                    _ => {
+                        let word = cached_word(&mut palette, rgb, || {
+                            *pq_cache.entry(rgb).or_insert_with(|| crate::hdr::pq_word(rgb, white))
+                        });
+                        last = Some((rgb, word));
+                        word
+                    }
+                };
+                // SAFETY: x is within the row, including for unaligned pitches.
+                unsafe { out.add(4 * x).cast::<u32>().write_unaligned(word) };
+            }
+            continue;
+        }
         for (x, &[r, g, b, _]) in row.iter().enumerate() {
             // SAFETY: as above; `x` is below the width.
             unsafe {
@@ -933,22 +1005,67 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .write_unaligned([b, g, r, 255]),
                     Texel::Rgb10a2 => {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = match pq {
-                            Some(white) => *pq_cache
-                                .entry([r, g, b])
-                                .or_insert_with(|| crate::hdr::pq_word([r, g, b], white)),
-                            None => ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30,
-                        };
+                        let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
+                        let lut = linear.expect("float output has a channel table");
+                        let v = [lut[r as usize], lut[g as usize], lut[b as usize], half(1.0)];
                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
                     }
                 }
             }
         }
     }
+}
+
+fn cached_word(
+    palette: &mut [Option<([u8; 3], u32)>; 256],
+    rgb: [u8; 3],
+    lookup: impl FnOnce() -> u32,
+) -> u32 {
+    let slot = &mut palette[rgb[0] as usize];
+    if let Some((key, word)) = *slot
+        && key == rgb
+    {
+        return word;
+    }
+    let word = lookup();
+    *slot = Some((rgb, word));
+    word
+}
+
+#[cfg(test)]
+#[test]
+fn hdr_palette_checks_all_channels_on_collisions() {
+    let mut palette = [None; 256];
+    let a = [5, 6, 7];
+    let b = [5, 6, 8];
+    assert_eq!(cached_word(&mut palette, a, || 1), 1);
+    assert_eq!(cached_word(&mut palette, a, || panic!()), 1);
+    assert_eq!(cached_word(&mut palette, b, || 2), 2);
+    assert_eq!(cached_word(&mut palette, a, || 1), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn hdr_ten_bit_encode_handles_runs_and_red_channel_collisions() {
+    let pixels = vec![[5, 6, 7, 255], [5, 6, 7, 128], [5, 6, 8, 255], [5, 6, 7, 255]];
+    let picture = Picture { width: 4, height: 1, pixels };
+    let mut words = [0u32; 4];
+    // SAFETY: four writable R10G10B10A2 texels.
+    unsafe {
+        encode_with_white(
+            &picture,
+            Texel::Rgb10a2,
+            words.as_mut_ptr().cast(),
+            16,
+            Some(203.0f32.to_bits()),
+        );
+    }
+    let w_a = crate::hdr::pq_word([5, 6, 7], 203.0);
+    let w_b = crate::hdr::pq_word([5, 6, 8], 203.0);
+    assert_eq!(words, [w_a, w_a, w_b, w_a]);
 }
 
 /// Snapshot the new panel under the same lock as its generation. Fitting,
@@ -972,7 +1089,7 @@ mod copy {
 
     use super::{
         CornerPos, DRAW_ORDER, Look, PLACES, Panel, Picture, Place, SLOTS, Texel, changed_panel,
-        encode, opacity_to_alpha, perf, raster, raster_with_alpha, scale, size,
+        encode_with_white, opacity_to_alpha, perf, raster, raster_with_alpha, scale, size,
     };
 
     const BLEND_SOURCE: &str = r#"
@@ -1243,8 +1360,8 @@ float4 ps_main(VertexOut v) : SV_Target {
         number: u64,
     }
 
-    /// Both drawing paths key their uploads by the same snapshot. A size or
-    /// opacity change invalidates only F9 uploads.
+    /// Both drawing paths key their uploads by the same snapshot. A size,
+    /// opacity, or HDR paper white change invalidates uploads appropriately.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct Output {
         width: u32,
@@ -1252,16 +1369,38 @@ float4 ps_main(VertexOut v) : SV_Target {
         format: DXGI_FORMAT,
         panel_percent: Option<u32>,
         panel_opacity: Option<u32>,
+        pq_white: Option<u32>,
     }
 
     impl Output {
+        #[cfg(test)]
         fn new(place: Place, width: u32, height: u32, format: DXGI_FORMAT) -> Self {
+            let hdr_white = (format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active())
+                .then(crate::hdr::paper_white);
+            Self::with_hdr_white(place, width, height, format, hdr_white)
+        }
+
+        fn with_hdr_white(
+            place: Place,
+            width: u32,
+            height: u32,
+            format: DXGI_FORMAT,
+            hdr_white: Option<f32>,
+        ) -> Self {
+            let panel_percent = (place == Place::Corner).then(super::panel_scale);
+            let panel_opacity = (place == Place::Corner).then(super::panel_opacity);
+            let pq_white = if format == DXGI_FORMAT_R10G10B10A2_UNORM {
+                hdr_white.map(f32::to_bits)
+            } else {
+                None
+            };
             Self {
                 width,
                 height,
                 format,
-                panel_percent: (place == Place::Corner).then(super::panel_scale),
-                panel_opacity: (place == Place::Corner).then(super::panel_opacity),
+                panel_percent,
+                panel_opacity,
+                pq_white,
             }
         }
     }
@@ -1367,7 +1506,7 @@ float4 ps_main(VertexOut v) : SV_Target {
     fn prepare_opaque(
         host: &crate::host::Host,
         picture: &Picture,
-        format: DXGI_FORMAT,
+        output: Output,
         texel: Texel,
         inset: u32,
     ) -> Option<Prepared> {
@@ -1377,7 +1516,7 @@ float4 ps_main(VertexOut v) : SV_Target {
         let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                Format: format,
+                Format: output.format,
                 Width: picture.width,
                 Height: picture.height,
                 Depth: 1,
@@ -1385,7 +1524,7 @@ float4 ps_main(VertexOut v) : SV_Target {
             },
         };
         // SAFETY: the new mapped buffer holds pitch bytes for each row.
-        unsafe { encode(picture, texel, data, pitch as usize) };
+        unsafe { encode_with_white(picture, texel, data, pitch as usize, output.pq_white) };
         Some(Prepared {
             kind: PreparedKind::Copy { buffer, footprint },
             inset,
@@ -1421,33 +1560,30 @@ float4 ps_main(VertexOut v) : SV_Target {
         host: &crate::host::Host,
         panel: &Panel,
         look: Look,
-        format: DXGI_FORMAT,
+        output: Output,
         texel: Texel,
         inset: u32,
-        opacity: Option<u32>,
     ) -> Option<Prepared> {
-        let bg_alpha = opacity.map_or(255, opacity_to_alpha);
+        let bg_alpha = output.panel_opacity.map_or(255, opacity_to_alpha);
         if bg_alpha < 255 && blend_pass(&host.device).is_some() {
             let picture = raster_with_alpha(panel, look, bg_alpha);
             prepare_blended(host, &picture, inset)
         } else {
             let picture = raster(panel, look);
-            prepare_opaque(host, &picture, format, texel, inset)
+            prepare_opaque(host, &picture, output, texel, inset)
         }
     }
 
     pub(super) fn prepare_corner(panel: &Panel, output: Output) -> Option<Prepared> {
         let host = crate::host::host()?;
-        let format = output.format;
         let look = corner_look(panel, output)?;
         prepare_for_opacity(
             host,
             panel,
             look,
-            format,
-            texel(format)?,
+            output,
+            texel(output.format)?,
             look.px(CORNER_INSET),
-            output.panel_opacity,
         )
     }
 
@@ -1514,16 +1650,14 @@ float4 ps_main(VertexOut v) : SV_Target {
 
     fn resolve_place(
         host: &crate::host::Host,
-        format: DXGI_FORMAT,
+        output: Output,
         texel: Texel,
-        width: u32,
-        height: u32,
         place: Place,
     ) -> Option<Prepared> {
-        let output = Output::new(place, width, height, format);
         if place == Place::Corner && perf::off_present() {
             return perf::drawn(output);
         }
+        let Output { width, height, .. } = output;
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
@@ -1546,10 +1680,9 @@ float4 ps_main(VertexOut v) : SV_Target {
                 host,
                 &panel,
                 look,
-                format,
+                output,
                 texel,
                 inset,
-                output.panel_opacity,
             )?);
             d.number = number;
         }
@@ -1571,10 +1704,13 @@ float4 ps_main(VertexOut v) : SV_Target {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
+        // All panels in this present share one snapshot, even during a live adjustment.
+        let hdr_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
         let mut ready: [Option<Prepared>; 4] = [None, None, None, None];
         for place in PLACES {
             if SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
-                ready[place as usize] = resolve_place(host, format, texel, width, height, place);
+                let output = Output::with_hdr_white(place, width, height, format, hdr_white);
+                ready[place as usize] = resolve_place(host, output, texel, place);
             }
         }
         let corner_pos = super::panel_pos();
@@ -1845,6 +1981,40 @@ float4 ps_main(VertexOut v) : SV_Target {
         }
 
         #[test]
+        fn paper_white_rekeys_all_hdr10_panels_only() {
+            for place in PLACES {
+                let output = |format, white| Output::with_hdr_white(place, 1920, 1080, format, white);
+                let hdr = |white| output(DXGI_FORMAT_R10G10B10A2_UNORM, white);
+                let old = hdr(Some(150.0));
+                let new = hdr(Some(203.0));
+                assert_ne!(old, new);
+                assert_eq!(old.pq_white, Some(150.0f32.to_bits()));
+                assert_eq!(new.pq_white, Some(203.0f32.to_bits()));
+                assert_eq!(hdr(None).pq_white, None);
+                for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+                    assert_eq!(output(format, Some(203.0)).pq_white, None);
+                }
+            }
+        }
+
+        #[test]
+        fn delayed_corner_upload_uses_the_captured_white() {
+            let picture = Picture { width: 1, height: 1, pixels: vec![[255, 255, 255, 255]] };
+            let snapshot = |white| Output::with_hdr_white(Place::Corner, 1920, 1080, DXGI_FORMAT_R10G10B10A2_UNORM, white);
+            let old = snapshot(Some(150.0));
+            let new = snapshot(Some(203.0));
+            let pixel = |output: Output| {
+                let mut word = 0u32;
+                // SAFETY: the single pixel occupies the entire four-byte destination.
+                unsafe { encode_with_white(&picture, Texel::Rgb10a2, std::ptr::from_mut(&mut word).cast(), 4, output.pq_white) };
+                word
+            };
+            assert_eq!(pixel(new), crate::hdr::pq_word([255; 3], 203.0));
+            assert_eq!(pixel(old), crate::hdr::pq_word([255; 3], 150.0));
+            assert_eq!(pixel(snapshot(None)), u32::MAX);
+        }
+
+        #[test]
         fn large_panels_fit_both_axes_down_to_the_glyph_floor() {
             let row = Row { spans: vec![Span { column: 0, text: "x".repeat(30), tone: Tone::Text }], band: Band::Plain };
             let panel = Panel { columns: 30, rows: vec![row; 40] };
@@ -1855,6 +2025,7 @@ float4 ps_main(VertexOut v) : SV_Target {
                     format: DXGI_FORMAT_R8G8B8A8_UNORM,
                     panel_percent,
                     panel_opacity: Some(DEFAULT_PANEL_OPACITY),
+                    pq_white: None,
                 };
                 fit_corner(&panel, output, dpi, height)
             };

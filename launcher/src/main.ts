@@ -5069,7 +5069,7 @@ function updateLocksClose(): boolean {
 function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()
-  const version = boot?.appVersion || '0.2.0'
+  const version = boot?.appVersion || '0.3.0'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -5895,7 +5895,7 @@ function mountShell(): void {
           </nav>
           <div class="rail-footer">
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates (GitHub, mirror git.gtahub.st)')}">
-              <span class="rail-update-ver">v0.2.0</span>
+              <span class="rail-update-ver">v0.3.0</span>
               <span class="rail-update-label">${tx('Check updates')}</span>
             </button>
           </div>

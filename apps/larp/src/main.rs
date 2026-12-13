@@ -15,6 +15,7 @@ mod inspect;
 mod mips;
 mod mods;
 mod pieces;
+mod rain;
 mod run;
 mod shader;
 mod subrender;

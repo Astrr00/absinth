@@ -75,6 +75,8 @@ pub enum Target {
     LensFlares,
     /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
     Hdr,
+    /// Paper white for the SDR UI plane and overlays on HDR10 output, in nits.
+    HdrPaperWhite,
     /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
     /// `small_cull_threshold` for `< 100%`) applied dynamically to un-overridden fields.
     DrawScale,
@@ -88,6 +90,36 @@ pub enum Target {
     PanelPos,
     /// F9 performance overlay background and border opacity (`25%` to `100%`).
     PanelOpacity,
+    /// How the Dynamic Weather Fix picks the season (`apps/larp` `weather`):
+    /// 1 vanilla (the story's), 2 florida, 3 random. Default: `LARP_WEATHER_SEASON`.
+    WeatherSeasons,
+    /// The share of wet seasons the florida seasons draw, 0 to 1
+    /// (`apps/larp` `weather`). Default: `LARP_WEATHER_RAIN`.
+    RainChance,
+    /// The rain fix (`apps/larp` `rain`): 0 off, 1 on. Default: `LARP_RAIN_FIX`.
+    RainFix,
+    /// How many times longer rain lasts once it comes (`apps/larp` `weather`).
+    RainLength,
+    /// Rare hurricane days in the wet season (`apps/larp` `weather`): 0 off, 1 on.
+    Hurricanes,
+    /// How long the in-game day (06:00 to 20:00) lasts against the title's clock
+    /// (`apps/larp` `weather`), 1 = as the game.
+    DayLength,
+    /// The same for the night (20:00 to 06:00).
+    NightLength,
+    /// Fog and mist (`apps/larp` `weather`): 0 as the game, 1 less, 2 none.
+    Fog,
+    /// Clouds and overcast: 0 as the game, 1 less, 2 none.
+    Clouds,
+    /// Rain in the wet season: 0 as the game, 1 more, 2 all day.
+    WetSeasonRain,
+    /// In-game days each drawn season lasts. Default: `LARP_WEATHER_SEASON_DAYS`.
+    SeasonDays,
+    /// Any change draws a new season at once (`apps/larp` `weather`).
+    ShuffleSeason,
+    /// A test tool: shows the weather kinds one by one (`apps/larp` `weather`);
+    /// 0 off, any other change the next one.
+    WeatherPreview,
 }
 
 impl Target {
@@ -113,9 +145,20 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::DisplaySync => Some("no tearing"),
             Target::Hdr => Some("off"),
+            Target::HdrPaperWhite => Some("150"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::PanelPos => Some("top-left"),
             Target::PanelOpacity => Some("85%"),
+            Target::WeatherSeasons => Some("setx value, else florida overhaul"),
+            Target::RainChance => Some("setx value, else 35%"),
+            Target::RainFix => Some("launcher/setx value, else vanilla (off)"),
+            Target::RainLength => Some("vanilla, x1"),
+            Target::Hurricanes => Some("vanilla, off"),
+            Target::DayLength | Target::NightLength => Some("vanilla, 100%"),
+            Target::Fog | Target::Clouds | Target::WetSeasonRain => Some("vanilla"),
+            Target::SeasonDays => Some("setx value, else vanilla (2 days)"),
+            Target::ShuffleSeason => Some("vanilla, no shuffle"),
+            Target::WeatherPreview => Some("vanilla, off"),
         }
     }
 
@@ -141,11 +184,25 @@ impl Target {
             | Target::DisplayMode
             | Target::DisplaySync
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::PanelPos
-            | Target::PanelOpacity => false,
+            | Target::PanelOpacity
+            | Target::WeatherSeasons
+            | Target::RainChance
+            | Target::RainFix
+            | Target::RainLength
+            | Target::Hurricanes
+            | Target::DayLength
+            | Target::NightLength
+            | Target::Fog
+            | Target::Clouds
+            | Target::WetSeasonRain
+            | Target::SeasonDays
+            | Target::ShuffleSeason
+            | Target::WeatherPreview => false,
         }
     }
 }
@@ -353,10 +410,10 @@ const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
 
-// Keep the INI text and the slider's numeric steps identical.
-macro_rules! degrees {
-    ($($angle:literal),+ $(,)?) => {
-        &[$(c(stringify!($angle), $angle as f64)),+]
+// Keep INI text and numeric menu choices identical.
+macro_rules! numbers {
+    ($($value:literal),+ $(,)?) => {
+        &[$(c(stringify!($value), $value as f64)),+]
     };
 }
 
@@ -397,6 +454,33 @@ const PANEL_OPACITIES: &[Choice] = &[
     c("70%", 70.0),
     c("85%", 85.0),
     c("100%", 100.0),
+];
+
+const RAIN_CHANCES: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.10),
+    c("20%", 0.20),
+    c("30%", 0.30),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("60%", 0.60),
+    c("70%", 0.70),
+    c("80%", 0.80),
+    c("90%", 0.90),
+    c("100%", 1.0),
+];
+
+const RAIN_LENGTHS: &[Choice] = &[c("x1", 1.0), c("x1.5", 1.5), c("x2", 2.0), c("x3", 3.0)];
+
+const TIME_LENGTHS: &[Choice] = &[
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.5),
+    c("175%", 1.75),
+    c("200%", 2.0),
+    c("250%", 2.5),
+    c("300%", 3.0),
+    c("400%", 4.0),
 ];
 
 const DENSITY_SCALE: &[Choice] = &[
@@ -497,6 +581,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("the title queries HDR capability once at startup"),
         env: Some("LARP_HDR"),
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR UI brightness",
+        about: "Paper white in nits for the separate HUD plane and Absinth overlays in HDR10.",
+        target: Target::HdrPaperWhite,
+        choices: numbers![80, 100, 120, 150, 180, 203, 250, 300, 350, 400, 450, 500],
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
     },
     Setting {
         key: "frame_rate",
@@ -656,7 +750,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "First-person FOV",
         about: "Base horizontal field of view at 16:9. Zoom still works.",
         target: Target::FirstPersonFov,
-        choices: degrees![
+        choices: numbers![
             70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
             80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
             90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
@@ -873,6 +967,136 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_PERF_OVERLAY_OPACITY"),
     },
+    Setting {
+        key: "weather_seasons",
+        page: Page::Picture,
+        label: "Weather: seasons",
+        about: "Vanilla: the story's season (Chapter 1 stays dry). Florida overhaul: drifts month to month. Random jumps: any season.",
+        target: Target::WeatherSeasons,
+        choices: &[c("vanilla", 1.0), c("florida overhaul", 2.0), c("random jumps", 3.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "season_days",
+        page: Page::Picture,
+        label: "Weather: season length",
+        about: "Florida overhaul and random jumps: how many in-game days each season lasts. The season changes at 06:00.",
+        target: Target::SeasonDays,
+        choices: &[c("1 day", 1.0), c("2 days", 2.0), c("3 days", 3.0), c("5 days", 5.0), c("7 days", 7.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "shuffle_season",
+        page: Page::Picture,
+        label: "Weather: shuffle season",
+        about: "Set it to either choice to draw a new season now (florida overhaul, random jumps), without sleeping.",
+        target: Target::ShuffleSeason,
+        choices: &[c("shuffle", 1.0), c("shuffle again", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "rain_chance",
+        page: Page::Picture,
+        label: "Weather: rainy season chance",
+        about: "Florida overhaul and random jumps: the chance that each new season is a rainy one. Rain still comes and goes in it.",
+        target: Target::RainChance,
+        choices: RAIN_CHANCES,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "rain_length",
+        page: Page::Picture,
+        label: "Weather: rain length",
+        about: "Once rain comes, the weather schedule slows so it lasts this many times longer, then catches up while dry.",
+        target: Target::RainLength,
+        choices: RAIN_LENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hurricanes",
+        page: Page::Picture,
+        label: "Weather: hurricanes",
+        about: "Now and then a hurricane for a few hours in the wet season, most likely in September. Missions keep their own weather.",
+        target: Target::Hurricanes,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "fog",
+        page: Page::Picture,
+        label: "Weather: fog",
+        about: "Fog and mist from the weather schedule: as the game, less (about half the days keep it), or none (clear instead).",
+        target: Target::Fog,
+        choices: &[c("vanilla", 0.0), c("less", 1.0), c("none", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "clouds",
+        page: Page::Picture,
+        label: "Weather: clouds",
+        about: "Cloudy and overcast weather from the schedule: as the game, less (about half the days keep it), or none (clear).",
+        target: Target::Clouds,
+        choices: &[c("vanilla", 0.0), c("less", 1.0), c("none", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "wet_season_rain",
+        page: Page::Picture,
+        label: "Weather: wet season rain",
+        about: "In the wet season (summer and September): dry spells turn to showers on about half the days (more) or every day (all day).",
+        target: Target::WetSeasonRain,
+        choices: &[c("vanilla", 0.0), c("more", 1.0), c("all day", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "rain_fix",
+        page: Page::Picture,
+        label: "Weather: rain fix",
+        about: "Game 1.0.2.1: wet weathers that gave only clouds and thunder really rain. Missions and cutscenes keep their own rain.",
+        target: Target::RainFix,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "weather_preview",
+        page: Page::Picture,
+        label: "Weather: preview types",
+        about: "Test tool, free roam: each change shows the next weather kind (unknown ones first); its number is on the F10 line. Off: back.",
+        target: Target::WeatherPreview,
+        choices: &[c("off", 0.0), c("next", 1.0), c("next again", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "day_length",
+        page: Page::Picture,
+        label: "Time: day length",
+        about: "How long the day (06:00 to 20:00) lasts against the game's clock. The weather schedule stretches with it.",
+        target: Target::DayLength,
+        choices: TIME_LENGTHS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "night_length",
+        page: Page::Picture,
+        label: "Time: night length",
+        about: "How long the night (20:00 to 06:00) lasts against the game's clock. Nothing of it goes into your saves.",
+        target: Target::NightLength,
+        choices: TIME_LENGTHS,
+        when: When::Now,
+        env: None,
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -1027,6 +1251,47 @@ mod tests {
         }
         assert!(mode.choices.iter().any(|c| c.text == "native" && c.value == 1.0));
         assert!(mode.choices.iter().any(|c| c.text == "quality" && c.value == 2.0 / 3.0));
+    }
+
+    #[test]
+    fn hdr_ui_brightness_changes_only_the_layer() {
+        let def = SETTINGS.iter().find(|s| s.key == "hdr_paper_white").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::HdrPaperWhite);
+        assert_eq!(def.target.layer_default(), Some("150"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.env, Some("LARP_HDR_PAPER_WHITE"));
+        let steps = [80, 100, 120, 150, 180, 203, 250, 300, 350, 400, 450, 500];
+        assert_eq!(def.choices.len(), steps.len());
+        for (c, nits) in def.choices.iter().zip(steps) {
+            assert_eq!(c.text, nits.to_string());
+            assert_eq!(c.value, f64::from(nits));
+        }
+        assert!(def.about.contains("Absinth overlays"));
+        assert!(!def.about.contains("VODKA"));
+    }
+
+    #[test]
+    fn the_weather_and_time_options_fit_the_menu() {
+        let keys = [
+            "weather_seasons", "season_days", "shuffle_season", "rain_chance", "rain_length", "hurricanes", "fog", "clouds", "wet_season_rain", "weather_preview", "rain_fix",
+            "day_length", "night_length",
+        ];
+        for key in keys {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(s.page, Page::Picture, "{key}");
+            assert!(s.label.len() < 32, "{key}");
+            assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
+            assert!(s.env.is_none() && !s.at_launch() && !s.ini_only() && !s.target.in_block(), "{key}");
+            assert!(matches!(s.when, When::Now), "{key}");
+            assert!(
+                s.target.layer_default().is_some_and(|d| d.contains("vanilla") || d.contains("35%") || d.contains("florida")),
+                "{key}"
+            );
+        }
+        let seasons = SETTINGS.iter().find(|s| s.key == "weather_seasons").unwrap();
+        assert_eq!(seasons.choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["vanilla", "florida overhaul", "random jumps"]);
     }
 
     #[test]

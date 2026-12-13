@@ -369,6 +369,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_FRAME_GENERATION_UI",
     "LARP_ASYNC_COMPUTE",
     "LARP_WEATHER_FIX",
+    "LARP_RAIN_FIX",
     "LARP_DISCORD_RPC",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
@@ -638,6 +639,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
     }
+    if launch.rain_fix {
+        child.env("LARP_RAIN_FIX", "1");
+    }
     if !launch.discord_rpc {
         child.env("LARP_DISCORD_RPC", "0");
     }
@@ -803,6 +807,8 @@ struct Diagnostics {
     packs: [Option<(Instant, u64, u64)>; 2],
     stderr_lines: u64,
     packs_breakpoint: Option<Instant>,
+    nvidia_access: Option<Instant>,
+    nvidia_breakpoint: Option<Instant>,
 }
 
 impl Diagnostics {
@@ -816,6 +822,15 @@ impl Diagnostics {
             || trimmed.starts_with("larp: windows commit limit reached")
             || trimmed.starts_with("llvm error: out of memory")
         {
+            // #1595: a crash report and a first-chance stack can separate
+            // these two unhandled exceptions. Any other fault breaks the pair.
+            self.nvidia_breakpoint = (line.source == "stderr"
+                && trimmed == "larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x22106e0"
+                && self.nvidia_access.is_some_and(|at| at.elapsed() <= Duration::from_secs(5)))
+            .then(Instant::now);
+            self.nvidia_access = (line.source == "stderr"
+                && fault_site(trimmed, 0xc000_0005) == Some(("nvwgf2umx.dll", 0xb0b8ec)))
+            .then(Instant::now);
             // #908: the runtime can continue after device creation failed. Only
             // the matching throw in this child can tie a later fault to the SDK.
             self.sdk = (self.sdk == Some(SdkFailure::Host)
@@ -884,6 +899,19 @@ impl Diagnostics {
                 _ => None,
             }
         };
+    }
+
+    fn nvidia_breakpoint_hint(&self, kind: Kind, code: Option<i32>, tail: &str) -> Option<&'static str> {
+        if kind != Kind::Play
+            || code.map(|c| c as u32) != Some(0x8000_0003)
+            || self.panic.is_some()
+            || self.nvidia_breakpoint?.elapsed() > Duration::from_secs(5)
+        {
+            return None;
+        }
+        let lower = tail.to_ascii_lowercase();
+        (!commit_failure(&lower) && !lower.contains("llvm error: out of memory"))
+            .then_some("An access violation in the NVIDIA driver (nvwgf2umx.dll, 0xC0000005) preceded the game breakpoint (0x80000003). Include launcher.log in your report.")
     }
 
     fn observe_storage(&mut self, trace: &str) {
@@ -1381,6 +1409,9 @@ fn diagnose_exit(
     let tail = crash_tail(report, root, data_dir);
     let code = report.exit.code();
     let diagnostics = &report.diagnostics;
+    if let Some(hint) = diagnostics.nvidia_breakpoint_hint(kind, code, &tail) {
+        return (hint.to_owned(), None);
+    }
     // Keep the original diagnosis in launcher.log even when the UI offers recovery.
     let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
     (message, diagnostics.startup_error(kind, code, &tail))
@@ -1612,6 +1643,69 @@ mod tests {
     const RETRY: &str = "WARN larp_hle::modules::dstorage::inflate_cache: dstorage: retried archive read with zlib-rs archive=\"packs.rpf\" offset=4166680592 requested=426 read=426 trailer_read=0 digest=abcd changed=false written=672 recovered=true";
     const BREAK: &str = "larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x4da6315";
     const BREAK_EXIT: Option<i32> = Some(0x8000_0003_u32 as i32);
+
+    const DRIVER: &str = "larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0xb0b8ec (read 0x1a9: nothing mapped there)";
+    const REPORT: &str = "larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x22106e0";
+
+    #[test]
+    fn nvidia_breakpoint_needs_two_matching_unhandled_stderr_headers() {
+        let first = DRIVER.replace("unhandled", "first-chance");
+        let pending = REPORT.replace("unhandled", "first-chance");
+        let d = diagnostics(&[&first, DRIVER, "INFO title: BacktraceBreakpad", &pending, REPORT]);
+        let tail = d.fault.join("\n");
+        let hint = d.nvidia_breakpoint_hint(Kind::Play, BREAK_EXIT, &tail).unwrap();
+        assert!(hint.contains("nvwgf2umx.dll") && hint.contains("0xC0000005") && hint.contains("0x80000003"));
+        assert_eq!(d.nvidia_breakpoint_hint(Kind::Shaders, BREAK_EXIT, &tail), None);
+        assert_eq!(d.nvidia_breakpoint_hint(Kind::Profile, BREAK_EXIT, &tail), None);
+        assert_eq!(d.nvidia_breakpoint_hint(Kind::Play, Some(0xc0000005_u32 as i32), &tail), None);
+
+        for pair in [
+            [REPORT, DRIVER],
+            [&first, REPORT],
+            [DRIVER, &pending],
+            ["#0 nvwgf2umx.dll+0xb0b8ec", REPORT],
+            [&DRIVER.replace("b0b8ec", "b0b8ec0"), REPORT],
+            [&DRIVER.replace("nvwgf2umx", "other"), REPORT],
+            [&DRIVER.replace("c0000005", "c000001d"), REPORT],
+            [DRIVER, &REPORT.replace("b99f876b", "b99f876c")],
+            [DRIVER, &REPORT.replace("22106e0", "22106e00")],
+        ] {
+            assert!(diagnostics(&pair).nvidia_breakpoint.is_none(), "{pair:?}");
+        }
+        for lines in [
+            [DRIVER, BREAK, REPORT],
+            [DRIVER, REPORT, BREAK],
+            [DRIVER, REPORT, REPORT],
+            [DRIVER, REPORT, "larp: host GPU failure: device removed"],
+            [DRIVER, REPORT, "title said: os error 1455"],
+            [DRIVER, REPORT, "title said: LLVM ERROR: out of memory"],
+            [DRIVER, REPORT, "thread 'worker' panicked at test.rs:1"],
+        ] {
+            let d = diagnostics(&lines);
+            assert_eq!(d.nvidia_breakpoint_hint(Kind::Play, BREAK_EXIT, &d.fault.join("\n")), None, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn nvidia_breakpoint_expires_between_headers_and_before_exit() {
+        let observe = |d: &mut Diagnostics, source, text: &str| {
+            d.observe(&Line { source, text: text.into() }, &text.to_ascii_lowercase());
+        };
+        for stdout in 0..2 {
+            let mut d = Diagnostics::default();
+            for (i, text) in [DRIVER, REPORT].into_iter().enumerate() {
+                observe(&mut d, if i == stdout { "stdout" } else { "stderr" }, text);
+            }
+            assert!(d.nvidia_breakpoint.is_none());
+        }
+        let mut stale = diagnostics(&[DRIVER]);
+        *stale.nvidia_access.as_mut().unwrap() -= Duration::from_secs(6);
+        observe(&mut stale, "stderr", REPORT);
+        assert!(stale.nvidia_breakpoint.is_none());
+        let mut late = diagnostics(&[DRIVER, REPORT]);
+        *late.nvidia_breakpoint.as_mut().unwrap() -= Duration::from_secs(6);
+        assert_eq!(late.nvidia_breakpoint_hint(Kind::Play, BREAK_EXIT, &late.fault.join("\n")), None);
+    }
 
     #[test]
     fn packs_hint_requires_terminal_file_failures_before_the_game_breakpoint() {

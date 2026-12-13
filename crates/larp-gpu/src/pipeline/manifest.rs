@@ -118,6 +118,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PERF_OVERLAY_POS",
     "LARP_PERF_OVERLAY_OPACITY",
     "LARP_PANEL_SCALE",
+    "LARP_HDR_PAPER_WHITE",
     "LARP_OVERLAY_THEME",
     "LARP_MONITOR",
     "LARP_PHOTO_EXPORT",
@@ -418,9 +419,12 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
         return None;
     }
-    let mut entries = Entries::new();
-    // `chunks_exact` leaves a torn last record out.
-    for record in bytes[HEADER..].chunks_exact(RECORD) {
+    // Normal saves contain one record per key. Bound the initial reservation
+    // for duplicate-heavy files and let larger valid indexes grow as usual.
+    const PREALLOCATE: usize = 128 * 1024;
+    let records = bytes[HEADER..].chunks_exact(RECORD);
+    let mut entries = Entries::with_capacity(records.len().min(PREALLOCATE));
+    for record in records {
         let (key, name) = record.split_at(16);
         if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
             entries.insert(key, name);
@@ -467,16 +471,26 @@ fn hex16(text: &str) -> Option<[u8; 16]> {
     if digits.len() != 32 {
         return None;
     }
-    let nibble = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
+    // Pipeline keys are lowercase. Mark every other byte invalid, then
+    // check the combined flag once after decoding both halves of each pair.
+    const NIBBLE: [u8; 256] = {
+        let mut table = [0xff; 256];
+        let mut i = 0;
+        while i < 16 {
+            table[b"0123456789abcdef"[i] as usize] = i as u8;
+            i += 1;
+        }
+        table
     };
     let mut bytes = [0u8; 16];
+    let mut seen = 0;
     for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
-        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+        let hi = NIBBLE[usize::from(pair[0])];
+        let lo = NIBBLE[usize::from(pair[1])];
+        seen |= hi | lo;
+        *byte = (hi << 4) | lo;
     }
-    Some(bytes)
+    (seen < 16).then_some(bytes)
 }
 
 fn to_hex(bytes: &[u8; 16]) -> String {
@@ -767,7 +781,7 @@ mod tests {
         };
         for key in [
             "LARP_NO_TEARING", "LARP_DISPLAY_SYNC", "LARP_PERF_OVERLAY", "LARP_PERF_OVERLAY_POS", "LARP_PERF_OVERLAY_OPACITY",
-            "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_MONITOR", "LARP_PHOTO_EXPORT", "LARP_DLSS_PRESET",
+            "LARP_PANEL_SCALE", "LARP_HDR_PAPER_WHITE", "LARP_OVERLAY_THEME", "LARP_MONITOR", "LARP_PHOTO_EXPORT", "LARP_DLSS_PRESET",
             "LARP_FRAME_GENERATION_UI", "LARP_MIP_BIAS", "LARP_UPSCALER_SCALE", "LARP_LENS_FLARES",
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
@@ -808,6 +822,43 @@ mod tests {
 
     fn name(n: u8) -> [u8; 16] {
         [n; 16]
+    }
+
+    #[test]
+    fn a_large_manifest_keeps_the_tail_and_last_duplicate() {
+        let identity = [7; IDENTITY];
+        let count = 128 * 1024 + 1;
+        let mut bytes = encode(&identity, Vec::new());
+        for i in 0..count {
+            bytes.extend_from_slice(&(i as u128).to_le_bytes());
+            bytes.extend_from_slice(&name(2));
+        }
+        let last = ((count - 1) as u128).to_le_bytes();
+        bytes.extend_from_slice(&last);
+        bytes.extend_from_slice(&name(9));
+        bytes.extend_from_slice(&[0; RECORD - 1]);
+        let entries = decode(&bytes, &identity).unwrap();
+        assert_eq!(entries.len(), count);
+        assert_eq!(entries[&last], name(9));
+        assert_eq!(entries[&name(0)], name(2));
+    }
+
+    #[test]
+    fn every_hex_position_rejects_noncanonical_digits() {
+        for at in 0..32 {
+            for digit in 0..=127u8 {
+                let mut text = [b'0'; 32];
+                text[at] = digit;
+                let parsed = hex16(std::str::from_utf8(&text).unwrap());
+                let expected = b"0123456789abcdef".iter().position(|&b| b == digit).map(|n| {
+                    let mut bytes = [0; 16];
+                    bytes[at / 2] = if at % 2 == 0 { (n as u8) << 4 } else { n as u8 };
+                    bytes
+                });
+                assert_eq!(parsed, expected, "byte {digit} at {at}");
+            }
+        }
+        assert_eq!(hex16(&"é".repeat(16)), None);
     }
 
     #[test]

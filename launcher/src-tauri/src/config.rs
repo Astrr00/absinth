@@ -111,6 +111,8 @@ pub struct LaunchOptions {
     pub legacy_vsync: Option<bool>,
     pub async_compute: bool,
     pub weather_fix: bool,
+    /// Rain fix (`LARP_RAIN_FIX`): wet weathers rain.
+    pub rain_fix: bool,
     pub discord_rpc: bool,
     pub gpu_crash_diagnostics: bool,
     #[serde(flatten, with = "ds_input")]
@@ -163,6 +165,7 @@ impl Default for LaunchOptions {
             legacy_vsync: None,
             async_compute: true,
             weather_fix: false,
+            rain_fix: false,
             discord_rpc: true,
             gpu_crash_diagnostics: false,
             ds_input: PlayStationInput::Auto,

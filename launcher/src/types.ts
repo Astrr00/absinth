@@ -65,6 +65,7 @@ export interface LaunchOptions {
   disableNativeMods: boolean
   asyncCompute: boolean
   weatherFix: boolean
+  rainFix: boolean
   discordRpc: boolean
   gpuCrashDiagnostics: boolean
   dsInput: 'auto' | 'native' | 'sdl'

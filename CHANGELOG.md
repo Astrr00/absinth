@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0 - Ultrawide map fix, weather/time controls, clouds, RT & streaming speedups
+
+### Ultrawide, graphics, weather and HDR
+- Fixed horizontal stretching of the in-game minimap and pause map on ultrawide resolutions (e.g. `3440×1440`) by gating `SETTINGS_APPLY` fallbacks on the patched UI plane (`0x5EB2614`) and synchronizing ultrawide `ui_layout` without affecting `16:9` displays.
+- Kept ultrawide pause submenus on the active HUD scale even when scaled below `1.0`.
+- Fixed blocky volumetric clouds by keeping Thick-3D mip chains separated per depth slab (`larp-formats`).
+- Added Rain Fix, season override, and live weather & time-of-day controls in **F10** and launcher settings (verified against retail build `1.0.2.1`, localized across all 12 launcher languages).
+- Hardened DLSS Frame Generation: gate HUD-less color tagging on successful stretch draws and reject non-finite dispatch planes or field of view before Frame Generation.
+- Fixed a Wave32 groupshared race in local shadow ray-tracing shaders via `WaveActiveBallot` / `WaveReadLaneAt` (rebuilt replacement `.dxil` shaders).
+- Added a live **HDR10 UI Paper White** control (`80–500` nits) in **F10** and launcher settings with SDR output guard and Absinth branding across all 12 locales.
+
+### CPU, streaming, GPU hotpaths and crash hardening
+- Accelerated ray-tracing BVH builds with inline scratch address buffers and faster ordered scratch-range lookup.
+- Skipped duplicate CPU texture detiling copies after mip level zero is complete and shared memory across CPU slice joins.
+- Prepared sparse alias tile ranges inline (`SmallVec`) before queue submission and reused sparse buffer mapping arrays across D3D12 resource groups to reduce streaming hitching during fast driving.
+- Optimized GPU heap management with in-place left-neighbor coalescing, `fullest_fit` range pruning, and upload-heap early exit.
+- Sped up warm pipeline index loading with a 256-byte hex nibble LUT and pre-sized `Entries` map allocation.
+- Added an extra 8 GB VRAM streaming pressure spill tier (`CARD_SPILL_MOST = 3`) when usage exceeds budget to curb WDDM spills on 8 GB GPUs.
+- Cached sRGB linear half-float values and HDR10 PQ colors in the F9 performance overlay.
+- Improved crash diagnostics and compiler hygiene: report NVIDIA `nvwgf2umx.dll` access violations preceding a game breakpoint across all 12 locales, and release DXIL validator module handles safely via RAII.
+
 ## 0.2.0 - Image quality, 8 GB VRAM, G-SYNC pacing and DirectStorage
 
 ### Image quality and Frame Generation

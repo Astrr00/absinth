@@ -27,7 +27,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{
@@ -102,6 +102,10 @@ struct Opt {
 }
 
 impl Opt {
+    fn env_name(&self) -> Option<&'static str> {
+        env_name(self.def)
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -134,6 +138,7 @@ impl Opt {
             }
             .to_owned(),
             Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
+            Some(i) if self.def.target == Target::HdrPaperWhite => format!("{} nits", self.def.choices[i].text),
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
             }
@@ -183,6 +188,111 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 // reads this on its hot path, including during an uncommitted F10 preview.
 static FIRST_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
 
+// The weather options of the F10 menu, read by `apps/larp` on the title's
+// thread every frame. 0 (and, for the rain chance, `u8::MAX`): left at
+// default, so the environment's value counts.
+static WEATHER_SEASONS: AtomicU8 = AtomicU8::new(0);
+static RAIN_CHANCE: AtomicU8 = AtomicU8::new(u8::MAX);
+static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
+// Tenths (10 = x1); 0: default.
+static RAIN_LENGTH: AtomicU8 = AtomicU8::new(0);
+static HURRICANES: AtomicU8 = AtomicU8::new(0);
+// Percent (100 = as the game); 0: default.
+static DAY_LENGTH: AtomicU16 = AtomicU16::new(0);
+static NIGHT_LENGTH: AtomicU16 = AtomicU16::new(0);
+// 0 as the game (or default), 1 less / more, 2 none / all day.
+static FOG: AtomicU8 = AtomicU8::new(0);
+static CLOUDS: AtomicU8 = AtomicU8::new(0);
+static WET_SEASON_RAIN: AtomicU8 = AtomicU8::new(0);
+// In-game days; 0: default.
+static SEASON_DAYS: AtomicU8 = AtomicU8::new(0);
+// Counts every change of the shuffle choice.
+static SHUFFLES: AtomicU8 = AtomicU8::new(0);
+static SHUFFLE_CHOICE: AtomicU8 = AtomicU8::new(0);
+// The preview tool: its choice (0 off) and a count of its changes.
+static PREVIEW_CHOICE: AtomicU8 = AtomicU8::new(0);
+static PREVIEW_STEPS: AtomicU8 = AtomicU8::new(0);
+
+/// The F10 menu's season mode: 1 the story's, 2 florida, 3 random; `None`
+/// when left at default.
+pub fn weather_seasons() -> Option<u8> {
+    let v = WEATHER_SEASONS.load(Ordering::Relaxed);
+    (v != 0).then_some(v)
+}
+
+/// The F10 menu's rain chance, 0 to 1; `None` when left at default.
+pub fn rain_chance() -> Option<f32> {
+    let v = RAIN_CHANCE.load(Ordering::Relaxed);
+    (v <= 100).then(|| f32::from(v) / 100.0)
+}
+
+/// The F10 menu's rain fix switch; `None` when left at default.
+pub fn rain_fix() -> Option<bool> {
+    switch(&RAIN_FIX)
+}
+
+/// How many times longer rain lasts (1 = as the game); 1 when left at default.
+pub fn rain_length() -> f32 {
+    match RAIN_LENGTH.load(Ordering::Relaxed) {
+        0 => 1.0,
+        v => f32::from(v) / 10.0,
+    }
+}
+
+/// The F10 menu's hurricane switch; off when left at default.
+pub fn hurricanes() -> bool {
+    switch(&HURRICANES) == Some(true)
+}
+
+/// How long the day and the night last against the title's clock (1 = as the
+/// game), each 1 when left at default.
+pub fn day_night_length() -> (f32, f32) {
+    let get = |a: &AtomicU16| match a.load(Ordering::Relaxed) {
+        0 => 1.0,
+        v => f32::from(v) / 100.0,
+    };
+    (get(&DAY_LENGTH), get(&NIGHT_LENGTH))
+}
+
+/// The F10 menu's weather type choices: (fog, clouds, wet season rain), each
+/// 0 as the game, 1 less / more, 2 none / all day.
+pub fn weather_types() -> (u8, u8, u8) {
+    let get = |a: &AtomicU8| a.load(Ordering::Relaxed).min(2);
+    (get(&FOG), get(&CLOUDS), get(&WET_SEASON_RAIN))
+}
+
+/// The F10 menu's season length in in-game days; `None` when left at default.
+pub fn season_days() -> Option<i32> {
+    match SEASON_DAYS.load(Ordering::Relaxed) {
+        0 => None,
+        v => Some(i32::from(v)),
+    }
+}
+
+/// Counts the times the F10 shuffle choice was changed (wraps): a new count
+/// asks for a new season now.
+pub fn season_shuffles() -> u8 {
+    SHUFFLES.load(Ordering::Relaxed)
+}
+
+/// The F10 weather preview tool: whether it is on, and a count of its
+/// changes (each new count: the next weather kind).
+pub fn weather_preview() -> (bool, u8) {
+    (PREVIEW_CHOICE.load(Ordering::Relaxed) != 0, PREVIEW_STEPS.load(Ordering::Relaxed))
+}
+
+fn switch(a: &AtomicU8) -> Option<bool> {
+    match a.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+fn store_switch(a: &AtomicU8, value: Option<f64>) {
+    a.store(value.map_or(0, |v| if v >= 0.5 { 2 } else { 1 }), Ordering::Relaxed);
+}
+
 /// Horizontal first-person FOV at 16:9, or None to leave the game in control.
 pub fn first_person_fov() -> Option<f32> {
     let degrees = FIRST_PERSON_FOV.load(Ordering::Relaxed);
@@ -211,6 +321,15 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     {
         let idx = s.choices.len() + usize::from(pct - UPSCALER_SCALE_MIN_PERCENT);
         return Some(Some(idx));
+    }
+    // A choice saved under its first word before it was renamed ("florida" for
+    // "florida overhaul").
+    if let Some(i) = s
+        .choices
+        .iter()
+        .position(|c| c.text.contains(' ') && c.text.split(' ').next().is_some_and(|w| w.eq_ignore_ascii_case(value)))
+    {
+        return Some(Some(i));
     }
     let n = value.parse::<f64>().ok()?;
     s.choices
@@ -241,9 +360,16 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
+fn env_name(s: &Setting) -> Option<&'static str> {
+    if s.target == Target::HdrPaperWhite && let Some((name, _)) = larp_gpu::hdr::paper_white_env() {
+        return Some(name);
+    }
+    s.env
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
-    let var = s.env?;
+    let var = env_name(s)?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
         Target::UpscalerScale => {
@@ -323,6 +449,20 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::PanelScale => parse_panel_scale_env(&text),
         Target::PanelPos => larp_gpu::overlay::CornerPos::parse(&text).map(|p| f64::from(p as u32)),
         Target::PanelOpacity => larp_gpu::overlay::parse_panel_opacity(&text).map(f64::from),
+        Target::HdrPaperWhite => larp_gpu::hdr::paper_white_env().map(|(_, nits)| f64::from(nits)),
+        Target::WeatherSeasons
+        | Target::RainChance
+        | Target::RainFix
+        | Target::RainLength
+        | Target::Hurricanes
+        | Target::DayLength
+        | Target::NightLength
+        | Target::Fog
+        | Target::Clouds
+        | Target::WetSeasonRain
+        | Target::SeasonDays
+        | Target::ShuffleSeason
+        | Target::WeatherPreview => None,
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -383,6 +523,7 @@ fn ours(target: Target, value: Option<f64>) {
             });
         }
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
+        Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
@@ -392,6 +533,41 @@ fn ours(target: Target, value: Option<f64>) {
         Target::PanelOpacity => larp_gpu::overlay::ask_panel_opacity(
             value.map_or(larp_gpu::overlay::DEFAULT_PANEL_OPACITY, |v| v.round() as u32),
         ),
+        Target::WeatherSeasons => WEATHER_SEASONS.store(value.map_or(0, |v| v as u8), Ordering::Relaxed),
+        Target::RainChance => {
+            RAIN_CHANCE.store(value.map_or(u8::MAX, |v| (v * 100.0).round().clamp(0.0, 100.0) as u8), Ordering::Relaxed)
+        }
+        Target::RainFix => store_switch(&RAIN_FIX, value),
+        Target::Hurricanes => store_switch(&HURRICANES, value),
+        Target::RainLength => {
+            RAIN_LENGTH.store(value.map_or(0, |v| (v * 10.0).round().clamp(10.0, 50.0) as u8), Ordering::Relaxed)
+        }
+        Target::DayLength => {
+            DAY_LENGTH.store(value.map_or(0, |v| (v * 100.0).round().clamp(25.0, 1000.0) as u16), Ordering::Relaxed)
+        }
+        Target::NightLength => {
+            NIGHT_LENGTH.store(value.map_or(0, |v| (v * 100.0).round().clamp(25.0, 1000.0) as u16), Ordering::Relaxed)
+        }
+        Target::Fog => FOG.store(value.map_or(0, |v| v.round().clamp(0.0, 2.0) as u8), Ordering::Relaxed),
+        Target::Clouds => CLOUDS.store(value.map_or(0, |v| v.round().clamp(0.0, 2.0) as u8), Ordering::Relaxed),
+        Target::WetSeasonRain => {
+            WET_SEASON_RAIN.store(value.map_or(0, |v| v.round().clamp(0.0, 2.0) as u8), Ordering::Relaxed)
+        }
+        Target::SeasonDays => SEASON_DAYS.store(value.map_or(0, |v| v.round().clamp(1.0, 30.0) as u8), Ordering::Relaxed),
+        Target::WeatherPreview => {
+            let choice = value.map_or(0, |v| v.round().clamp(0.0, 2.0) as u8);
+            if PREVIEW_CHOICE.swap(choice, Ordering::Relaxed) != choice {
+                PREVIEW_STEPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Target::ShuffleSeason => {
+            // Any change counts; one while loading is before the weather's first
+            // look (`apps/larp` `weather`), so it shuffles nothing.
+            let choice = value.map_or(0, |v| v.round().clamp(0.0, 2.0) as u8);
+            if SHUFFLE_CHOICE.swap(choice, Ordering::Relaxed) != choice {
+                SHUFFLES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -410,7 +586,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::DisplaySync => larp_gpu::display_sync::status(),
-        Target::Hdr => larp_gpu::hdr::status(),
+        Target::Hdr | Target::HdrPaperWhite => larp_gpu::hdr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::FirstPerson
@@ -421,6 +597,19 @@ fn ours_status(target: Target) -> String {
         | Target::PanelScale
         | Target::PanelPos
         | Target::PanelOpacity
+        | Target::WeatherSeasons
+        | Target::RainChance
+        | Target::RainFix
+        | Target::RainLength
+        | Target::Hurricanes
+        | Target::DayLength
+        | Target::NightLength
+        | Target::Fog
+        | Target::Clouds
+        | Target::WetSeasonRain
+        | Target::SeasonDays
+        | Target::ShuffleSeason
+        | Target::WeatherPreview
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -484,6 +673,24 @@ fn save_choice(
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
 pub fn load(path: PathBuf) {
+    load_file(path);
+}
+
+/// A line about the world shown under the F10 panel's title (the current
+/// weather and season), set by whoever reads them (`apps/larp` `rain`).
+/// Empty: no line.
+static WORLD_LINE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Sets the F10 panel's world line ([`WORLD_LINE`]).
+pub fn set_world_line(line: String) {
+    *WORLD_LINE.lock().unwrap_or_else(|e| e.into_inner()) = line;
+}
+
+pub(crate) fn world_line() -> String {
+    WORLD_LINE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn load_file(path: PathBuf) {
     let text = match read_settings(&path) {
         Ok(Some(text)) => text,
         Ok(None) => {
@@ -601,7 +808,7 @@ pub fn load(path: PathBuf) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.env_name().unwrap_or_default()))
         })
         .collect();
     println!(
@@ -625,7 +832,7 @@ pub fn load(path: PathBuf) {
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            Some((_, v)) => format!("{} from {}", o.number(*v), o.env_name().unwrap_or_default()),
             None => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
@@ -825,12 +1032,26 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DisplayMode
             | Target::DisplaySync
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::PanelPos
-            | Target::PanelOpacity => None,
+            | Target::PanelOpacity
+            | Target::WeatherSeasons
+            | Target::RainChance
+            | Target::RainFix
+            | Target::RainLength
+            | Target::Hurricanes
+            | Target::DayLength
+            | Target::NightLength
+            | Target::Fog
+            | Target::Clouds
+            | Target::WetSeasonRain
+            | Target::SeasonDays
+            | Target::ShuffleSeason
+            | Target::WeatherPreview => None,
         }
     }
 }
@@ -867,12 +1088,26 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DisplayMode
             | Target::DisplaySync
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::PanelPos
-            | Target::PanelOpacity => {}
+            | Target::PanelOpacity
+            | Target::WeatherSeasons
+            | Target::RainChance
+            | Target::RainFix
+            | Target::RainLength
+            | Target::Hurricanes
+            | Target::DayLength
+            | Target::NightLength
+            | Target::Fog
+            | Target::Clouds
+            | Target::WetSeasonRain
+            | Target::SeasonDays
+            | Target::ShuffleSeason
+            | Target::WeatherPreview => {}
         }
     }
 }
@@ -1102,6 +1337,49 @@ fn any_size() -> bool {
     ANY_SIZE.get().is_some_and(|patched| patched())
 }
 
+static ANY_SIZE_UI: std::sync::OnceLock<Box<dyn Fn() -> Option<(u32, u32)> + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// Supplies the ultrawide UI plane size (`started.ui`) when `larp-ultrawide`
+/// patches are active, so `ui_layout` aligns `uiResolution` (`0xA9438EC/F0`)
+/// even with `LARP_ULTRAWIDE=1` / `uw-options.ini` `hud_scale != 1.0`.
+pub fn any_size_ui(ui: impl Fn() -> Option<(u32, u32)> + Send + Sync + 'static) {
+    let _ = ANY_SIZE_UI.set(Box::new(ui));
+}
+
+fn any_size_ui_size() -> Option<(u32, u32)> {
+    ANY_SIZE_UI.get().and_then(|ui| ui())
+}
+
+/// Writes `uiOverlay` (`+0x638`) and `uiResolution` (`+0x63C/+0x640`) into `block`.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn write_ui_layout(
+    block: *mut u8,
+    run: (u32, u32),
+    any_size: bool,
+    custom_ui: Option<(u32, u32)>,
+) {
+    // SAFETY: inside the block (the table), by the caller.
+    unsafe {
+        match run {
+            (0, _) | (_, 0) => {}
+            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            (w, h) => {
+                let (ui_w, ui_h) = if any_size {
+                    custom_ui.unwrap_or_else(|| larp_game::settings::ui_plane(w, h))
+                } else {
+                    (3840, 2160)
+                };
+                write(block, 0x638, Kind::Bool, 1.0);
+                write(block, 0x63C, Kind::U32, f64::from(ui_w));
+                write(block, 0x640, Kind::U32, f64::from(ui_h));
+            }
+        }
+    }
+}
+
 /// The largest of the title's own sizes inside `w` x `h` (the smallest of
 /// them when none fits).
 fn listed_within(w: u32, h: u32) -> (u32, u32) {
@@ -1153,15 +1431,7 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 f(run.0, run.1);
             }
         }
-        match *run {
-            (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
-            _ => {
-                write(block, 0x638, Kind::Bool, 1.0);
-                write(block, 0x63C, Kind::U32, 3840.0);
-                write(block, 0x640, Kind::U32, 2160.0);
-            }
-        }
+        write_ui_layout(block, *run, any_size(), any_size_ui_size());
     }
 }
 
@@ -1300,6 +1570,172 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_ui_brightness_changes_live_and_respects_both_override_names() {
+        use larp_gpu::hdr::{paper_white, paper_white_env};
+        use std::fs;
+
+        const CHILD: &str = "LARP_TEST_HDR_UI";
+        const KEY: &str = "LARP_HDR_PAPER_WHITE";
+        const LEGACY: &str = "DARNER_HDR_PAPER_WHITE";
+        // The menu and the environment cache are process-wide.
+        let Ok(case) = std::env::var(CHILD) else {
+            for case in ["edit", KEY, LEGACY] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, case)
+                    .env_remove(KEY)
+                    .env_remove(LEGACY);
+                if case != "edit" {
+                    cmd.env(LEGACY, "250.5");
+                }
+                if case == KEY {
+                    cmd.env(KEY, "900");
+                }
+                let out = cmd.output().unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            }
+            return;
+        };
+        let def = SETTINGS.iter().find(|s| s.target == Target::HdrPaperWhite).unwrap();
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "999"), None);
+        assert!(file::default_text().contains("hdr_paper_white = default\n"));
+        let path = std::env::temp_dir().join(format!("larp-hdr-ui-{}.ini", std::process::id()));
+        let text = "[picture]\nhdr = off\nhdr_paper_white = 180\n";
+        fs::write(&path, text).unwrap();
+        load(path.clone());
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        let row = SETTINGS.iter()
+            .filter(|s| s.page == def.page && !s.at_launch() && !s.ini_only())
+            .position(|s| s.target == def.target)
+            .unwrap();
+        press(TOGGLE);
+        for _ in 0..row {
+            press(DOWN);
+        }
+        if case == "edit" {
+            assert_eq!(paper_white(), 180.0);
+            for (label, nits) in [("203", 203.0), ("250", 250.0), ("300", 300.0), ("350", 350.0),
+                                  ("400", 400.0), ("450", 450.0), ("500", 500.0), ("default", 150.0)] {
+                press(CONFIRM);
+                press(RIGHT);
+                press(CONFIRM);
+                assert_eq!(paper_white(), nits);
+                assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("180", label));
+                assert!(!QUEUED.load(Ordering::Acquire));
+            }
+        } else {
+            let expected = if case == KEY { 500.0 } else { 250.5 };
+            assert_eq!(paper_white_env(), Some((case.as_str(), expected)));
+            assert_eq!(env_name(def), Some(case.as_str()));
+            press(CONFIRM);
+            press(RIGHT);
+            press(CONFIRM);
+            assert_eq!(paper_white(), expected);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        press(TOGGLE);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ui_layout_aligns_ultrawide_ui_resolution_and_preserves_16_9() {
+        let mut block = vec![0u8; BLOCK_SIZE];
+        let b = block.as_mut_ptr();
+        let read_ui = |b: *const u8| unsafe {
+            (
+                read(b, 0x638, Kind::Bool) != 0.0,
+                read(b, 0x63C, Kind::U32) as u32,
+                read(b, 0x640, Kind::U32) as u32,
+            )
+        };
+
+        // 3440x1440 with any_size = true -> (5160, 2160)
+        unsafe { write_ui_layout(b, (3440, 1440), true, None) };
+        assert_eq!(read_ui(b), (true, 5160, 2160));
+
+        // Custom started.ui (e.g. uw-options.ini hud_scale != 1.0) overrides fallback
+        unsafe { write_ui_layout(b, (3440, 1440), true, Some((4644, 1944))) };
+        assert_eq!(read_ui(b), (true, 4644, 1944));
+
+        // 2560x1440 keeps (3840, 2160) with uiOverlay = 1
+        unsafe { write_ui_layout(b, (2560, 1440), false, None) };
+        assert_eq!(read_ui(b), (true, 3840, 2160));
+        unsafe { write_ui_layout(b, (2560, 1440), true, None) };
+        assert_eq!(read_ui(b), (true, 3840, 2160));
+
+        // 3840x2160 sets uiOverlay = 0 (false)
+        unsafe { write_ui_layout(b, (3840, 2160), false, None) };
+        assert_eq!(unsafe { read(b, 0x638, Kind::Bool) }, 0.0);
+        unsafe { write_ui_layout(b, (3840, 2160), true, None) };
+        assert_eq!(unsafe { read(b, 0x638, Kind::Bool) }, 0.0);
+
+        // End-to-end ui_layout check with process-wide ANY_SIZE / ANY_SIZE_UI OnceLocks
+        const CHILD: &str = "LARP_TEST_UI_LAYOUT";
+        let Ok(case) = std::env::var(CHILD) else {
+            for case in ["uw_default", "uw_custom", "qhd", "uhd"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, case)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed;"),
+                    "{case}: {stdout}{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
+        };
+
+        let (width_at, height_at) = SETTINGS
+            .iter()
+            .find_map(|d| match d.target {
+                Target::OutputSize { width_at, height_at } => Some((width_at, height_at)),
+                _ => None,
+            })
+            .unwrap();
+        let mut block = vec![0u8; BLOCK_SIZE];
+        let b = block.as_mut_ptr();
+        let set_output = |b: *mut u8, (w, h): (u32, u32)| unsafe {
+            write(b, width_at, Kind::U32, f64::from(w));
+            write(b, height_at, Kind::U32, f64::from(h));
+        };
+        match case.as_str() {
+            "uw_default" => {
+                any_size_patches(|| true);
+                set_output(b, (3440, 1440));
+                unsafe { ui_layout(b, true) };
+                assert_eq!(read_ui(b), (true, 5160, 2160));
+            }
+            "uw_custom" => {
+                any_size_patches(|| true);
+                any_size_ui(|| Some((4644, 1944)));
+                set_output(b, (3440, 1440));
+                unsafe { ui_layout(b, true) };
+                assert_eq!(read_ui(b), (true, 4644, 1944));
+            }
+            "qhd" => {
+                set_output(b, (2560, 1440));
+                unsafe { ui_layout(b, true) };
+                assert_eq!(read_ui(b), (true, 3840, 2160));
+            }
+            "uhd" => {
+                unsafe { write(b, 0x638, Kind::Bool, 1.0) };
+                set_output(b, (3840, 2160));
+                unsafe { ui_layout(b, true) };
+                assert_eq!(unsafe { read(b, 0x638, Kind::Bool) }, 0.0);
+            }
+            other => panic!("unexpected case {other}"),
+        }
+    }
 
     #[test]
     fn panel_scale_env_takes_a_percent_or_a_factor_within_bounds() {

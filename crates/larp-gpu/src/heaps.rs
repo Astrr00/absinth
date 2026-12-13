@@ -226,9 +226,25 @@ const UPLOAD_LIMIT: usize = 8;
 const UPLOAD_IDLE_MS: u64 = 10_000;
 static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Count whole maximum-size uploads in each contiguous run. Once two fit,
+/// the refill decision no longer depends on the rest of the pool.
+#[inline]
+fn upload_room_low(runs: impl Iterator<Item = u64>) -> bool {
+    let mut slots = 0;
+    for n in runs {
+        slots += n / MOST;
+        if slots >= 2 {
+            return false;
+        }
+    }
+    true
+}
+
 fn needs_room(pool: &Pool) -> bool {
     pool.growth == Growth::Ready && !PRESSURE.load(Ordering::Relaxed)
-        && pool.heaps.iter().flatten().flat_map(|h| h.free.values()).map(|n| n / MOST).sum::<u64>() < 2
+        && upload_room_low(
+            pool.heaps.iter().flatten().filter(|h| h.free_bytes >= MOST).flat_map(|h| h.free.values().copied()),
+        )
 }
 
 fn request_growth(device: &ID3D12Device) {
@@ -313,6 +329,29 @@ fn retire_uploads(heaps: Vec<Heap>) {
     }
 }
 
+/// Search free runs only when the heap can fit the request and beat the
+/// current choice. Equal totals keep the earlier heap. A total of `len`
+/// is optimal only after we have found a contiguous run of that size.
+#[inline]
+fn fullest_fit<'a, R>(heaps: impl Iterator<Item = (usize, u64, R)>, len: u64) -> Option<(u64, usize, u64, u64)>
+where
+    R: IntoIterator<Item = (&'a u64, &'a u64)>,
+{
+    let mut best: Option<(u64, usize, u64, u64)> = None;
+    for (i, free_bytes, runs) in heaps {
+        if free_bytes < len || best.is_some_and(|(free, ..)| free <= free_bytes) {
+            continue;
+        }
+        if let Some((&at, &n)) = runs.into_iter().find(|&(_, &n)| n >= len) {
+            best = Some((free_bytes, i, at, n));
+            if free_bytes == len {
+                break;
+            }
+        }
+    }
+    best
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
@@ -332,17 +371,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let available = || {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+        let heaps = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
+            h.as_ref().map(|h| (i, h.free_bytes, &h.free))
+        });
+        if let Some((_, i, at, n)) = fullest_fit(heaps, len)
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.remove(&at);
@@ -460,28 +492,33 @@ fn give(kind: Kind, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Free runs are disjoint and never touch. The right neighbour starts
+/// at the original end, regardless of whether the left run also grows.
+#[inline]
+fn return_range(free: &mut BTreeMap<u64, u64>, at: u64, len: u64) {
+    let len = len + free.remove(&(at + len)).unwrap_or(0);
+    if let Some((&left, size)) = free.range_mut(..at).next_back()
+        && left + *size == at
+    {
+        // The left key stays in place. Avoid removing and reinserting it
+        // while the pool lock is held.
+        *size += len;
+        return;
+    }
+    free.insert(at, len);
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let retain = kind == Kind::Upload && crate::perf_flags::upload_heap_retain();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free_bytes += len;
-        if let Some((&before, &n)) = h.free.range(..at).next_back()
-            && before + n == at
-        {
-            h.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = h.free.get(&(at + len)) {
-            h.free.remove(&(at + len));
-            len += n;
-        }
-        h.free.insert(at, len);
+        return_range(&mut h.free, at, len);
         if !h.empty() {
             return;
         }
@@ -585,6 +622,122 @@ mod tests {
             Some(3)
         });
         assert_eq!(result, Some(3));
+    }
+
+    #[test]
+    fn returning_any_allocated_range_preserves_the_exact_free_runs() {
+        const UNITS: u32 = 8;
+        // Rebuild maximal free runs from a bitmap, independent of how the
+        // allocator joins neighbours. The extra clear bit flushes the tail.
+        fn runs(mask: u16) -> BTreeMap<u64, u64> {
+            let mut out = BTreeMap::new();
+            let mut size = 0;
+            for i in 0..=UNITS {
+                if mask & (1u16 << i) != 0 {
+                    size += STEP;
+                } else if size != 0 {
+                    out.insert(u64::from(i) * STEP - size, size);
+                    size = 0;
+                }
+            }
+            out
+        }
+
+        let mut cases = 0;
+        for mask in 0..(1u16 << UNITS) {
+            for first in 0..UNITS {
+                for count in 1..=UNITS - first {
+                    let returned = ((1u16 << count) - 1) << first;
+                    if mask & returned != 0 {
+                        continue;
+                    }
+                    let mut free = runs(mask);
+                    return_range(&mut free, u64::from(first) * STEP, u64::from(count) * STEP);
+                    assert_eq!(free, runs(mask | returned), "mask {mask:08b}, first {first}, count {count}");
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 1793);
+    }
+
+    #[test]
+    fn upload_room_low_matches_the_full_count_across_fragmented_runs() {
+        let sizes = [0, STEP, MOST - STEP, MOST, MOST + STEP, 2 * MOST - STEP, 2 * MOST, HEAP];
+        for a in sizes {
+            for b in sizes {
+                for c in sizes {
+                    let runs = [a, b, c];
+                    let expected = runs.iter().map(|n| n / MOST).sum::<u64>() < 2;
+                    assert_eq!(upload_room_low(runs.into_iter()), expected, "{runs:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn upload_room_low_stops_after_two_complete_slots() {
+        let mut one = [2 * MOST, STEP, MOST].into_iter();
+        assert!(!upload_room_low(one.by_ref()));
+        assert_eq!(one.len(), 2);
+
+        let mut split = [MOST, MOST - STEP, STEP, MOST, HEAP].into_iter();
+        assert!(!upload_room_low(split.by_ref()));
+        assert_eq!(split.len(), 1);
+    }
+
+    #[test]
+    fn fullest_fit_preserves_first_heap_and_first_run() {
+        // All pairs of six-unit heaps. Leave holes in the pool's slot numbers.
+        let maps: Vec<_> = (0u32..64)
+            .map(|mask| {
+                let mut free = BTreeMap::new();
+                let mut at = 0u64;
+                while at < 6 {
+                    let n = u64::from((mask >> at).trailing_ones());
+                    if n > 0 {
+                        free.insert(at, n);
+                    }
+                    at += n + 1;
+                }
+                (u64::from(mask.count_ones()), free)
+            })
+            .collect();
+        for (a, first) in &maps {
+            for (b, second) in &maps {
+                let heaps = [(2, *a, first), (5, *b, second)];
+                for len in 1..=7 {
+                    let expected = heaps
+                        .into_iter()
+                        .filter_map(|(i, free, runs)| {
+                            let (&at, &n) = runs.iter().find(|&(_, &n)| n >= len)?;
+                            Some((free, i, at, n))
+                        })
+                        .min_by_key(|&(free, ..)| free);
+                    assert_eq!(fullest_fit(heaps.into_iter(), len), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fullest_fit_skips_uncompetitive_runs_and_stops_at_a_contiguous_exact_fit() {
+        let heaps: [BTreeMap<u64, u64>; 7] = [
+            [(0, 1), (3, 1)].into(), // too small
+            [(2, 5)].into(),         // first fit
+            [(0, 5)].into(),         // tie
+            [(0, 6)].into(),         // more free space
+            [(2, 2), (5, 1)].into(), // exact total but split
+            [(3, 3)].into(),         // optimal
+            [(0, 3)].into(),
+        ];
+        let visits = std::cell::Cell::new(0);
+        let candidates = heaps.iter().enumerate().map(|(i, free)| {
+            let runs = free.iter().inspect(|_| visits.set(visits.get() + 1));
+            (i, free.values().sum(), runs)
+        });
+        assert_eq!(fullest_fit(candidates, 3), Some((3, 5, 3, 3)));
+        assert_eq!(visits.get(), 4);
     }
 
     #[test]

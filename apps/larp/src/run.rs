@@ -296,6 +296,7 @@ pub fn run(
     unsafe { larp_hle::screenfx::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    crate::rain::install(&hash, image.base(), crate::weather::installed());
     crate::achievements::install(&hash, image.base(), larp_hle::runtime::title().achievements_file());
     crate::discord_rpc::install(
         image.base(),

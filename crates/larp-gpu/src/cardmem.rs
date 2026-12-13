@@ -35,8 +35,9 @@
 //!   slowly, so nothing here moves it; the player can ask for coarser
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), and the
 //!   streaming pressure ([`Pressure`]) thins far textures first while the
-//!   pool refuses or the card reaches its pressure threshold, which the title then
-//!   streams by its own level choice;
+//!   pool refuses or the card reaches its pressure threshold (one level
+//!   further while past the budget itself), which the title then streams by
+//!   its own level choice;
 //! - the rest is required and is never refused.
 //!
 //! What was given up is counted in every build and said with the account's
@@ -337,6 +338,10 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// Default cap for the card past its target (far and middle bands thinned,
 /// the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
+/// Cap for the card past its budget itself (WDDM spill to PC memory): one
+/// level more than [`CARD_OVER_MOST`], thinning the nearest band one level
+/// coarser until use drops back under the budget or target.
+const CARD_SPILL_MOST: u32 = 3;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
@@ -365,7 +370,13 @@ fn card_pressure_limit(card: Option<Figures>, margin_pct: u32) -> u32 {
             return 3;
         }
     }
-    if f.used > f.target() { CARD_OVER_MOST } else { 0 }
+    if f.budget != 0 && f.used > f.budget {
+        CARD_SPILL_MOST
+    } else if f.used > f.target() {
+        CARD_OVER_MOST
+    } else {
+        0
+    }
 }
 
 impl Default for Pressure {
@@ -480,6 +491,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     *seen = refused_total;
     let card = figures();
     let card_over = card.is_some_and(|f| f.used > f.target());
+    let card_spilling = card.is_some_and(|f| f.budget != 0 && f.used > f.budget);
     let margin_pct = stream_margin_pct();
     let card_limit = card_pressure_limit(card, margin_pct);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
@@ -493,6 +505,7 @@ pub(crate) fn pressure_tick(frame: u64) {
             budget_mb = budget >> 20,
             refused,
             card_over,
+            card_spilling,
             card_limit,
             margin_pct,
             card_mb,
@@ -1022,6 +1035,50 @@ mod tests {
     }
 
     #[test]
+    fn the_card_past_its_budget_thins_one_band_more_and_lets_go_under_it() {
+        const SPILL: Sample = Sample { refused: 0, pool_milli: 500, card_limit: CARD_SPILL_MOST };
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_limit: CARD_OVER_MOST };
+        let mut p = Pressure::default();
+        // Raised one level past the target's most, and held there while it lasts.
+        assert_eq!(run(&mut p, SPILL, 100_000), (1..=CARD_SPILL_MOST).collect::<Vec<_>>());
+        assert!(CARD_SPILL_MOST > CARD_OVER_MOST && CARD_SPILL_MOST < MOST_PRESSURE);
+        // Back under the budget but still past the target: down to the
+        // target's most after a calm, then held there.
+        assert!(run(&mut p, OVER, LOWER_FRAMES - 1).is_empty());
+        assert_eq!(run(&mut p, OVER, 100_000), [CARD_OVER_MOST]);
+        // Under the target: down to 0 as before.
+        assert_eq!(*run(&mut p, CALM, 1_000_000).last().unwrap(), 0);
+        // Refusals still raise to the top past the budget.
+        let mut q = Pressure::default();
+        let hot = Sample { refused: 5, ..SPILL };
+        assert_eq!(run(&mut q, hot, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_card_flapping_around_its_budget_asks_for_a_longer_calm() {
+        const SPILL: Sample = Sample { refused: 0, pool_milli: 500, card_limit: CARD_SPILL_MOST };
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_limit: CARD_OVER_MOST };
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, SPILL, RAISE_FRAMES * CARD_SPILL_MOST), [1, 2, 3]);
+        assert_eq!(p.bounces, 0);
+        assert_eq!(run(&mut p, OVER, LOWER_FRAMES), [CARD_OVER_MOST]);
+        // Past the budget again at once: back to 3, a bounce.
+        assert_eq!(run(&mut p, SPILL, RAISE_FRAMES), [CARD_SPILL_MOST]);
+        assert_eq!(p.bounces, 1);
+        // The next lowering waits twice as long.
+        assert!(run(&mut p, OVER, LOWER_FRAMES * 2 - 1).is_empty());
+        assert_eq!(run(&mut p, OVER, 1), [CARD_OVER_MOST]);
+        // However often it flaps, the bounces stay bounded and the level
+        // never leaves [CARD_OVER_MOST, CARD_SPILL_MOST].
+        for _ in 0..20 {
+            let up = run(&mut p, SPILL, RAISE_FRAMES);
+            let down = run(&mut p, OVER, LOWER_FRAMES << MOST_BOUNCES);
+            assert!(up.iter().chain(&down).all(|&l| (CARD_OVER_MOST..=CARD_SPILL_MOST).contains(&l)));
+        }
+        assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
     fn streaming_margin_is_opt_in_and_respects_the_effective_budget() {
         for value in [None, Some(""), Some("0"), Some("5%"), Some("-5"), Some("100"), Some("512")] {
             assert_eq!(parse_stream_margin(value), 0);
@@ -1035,6 +1092,7 @@ mod tests {
         assert_eq!(limit(card.target(), 0), 0);
         assert_eq!(limit(card.target() + 1, 0), CARD_OVER_MOST);
         assert_eq!(limit(card.budget, 0), CARD_OVER_MOST);
+        assert_eq!(limit(card.budget + 1, 0), CARD_SPILL_MOST);
         assert_eq!(limit((7600 << 20) - 1, 5), 0);
         assert_eq!(limit(7600 << 20, 5), 3);
         assert_eq!(limit(card.target(), 1), 3);
