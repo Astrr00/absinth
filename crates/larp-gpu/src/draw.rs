@@ -23,7 +23,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
-use crate::pipeline::host::HostPipeline;
+use crate::pipeline::host::{HostPipeline, Passed};
 use crate::tablefill::Described;
 
 /// A root argument as the title set it.
@@ -4133,11 +4133,26 @@ impl State {
             }
             // SAFETY: an open list and a live pipeline.
             let set_pipeline = || unsafe { l.SetPipelineState(&p.pso) };
-            if let Some(trace) = &p.bind_trace {
-                let (bind, elapsed_us) = trace.measure(set_pipeline);
-                if elapsed_us >= trace.threshold_us {
+            // The driver finishes a PSO at its first bind: one list binds it
+            // first, any other that comes meanwhile after it (`FirstBind`).
+            let mut traced = None;
+            let passed = p.first_bind.pass(|| match &p.bind_trace {
+                Some(trace) => traced = Some(trace.measure(set_pipeline)),
+                None => set_pipeline(),
+            });
+            if let (Some(trace), Some((bind, elapsed_us))) = (&p.bind_trace, traced) {
+                // Classed by the gate, where the first bind is decided; one that
+                // came during another list's first bind with the time it waited
+                // for that bind (0 with the gate off).
+                let (bind, waited_us) = match passed {
+                    Passed::First => ("first", None),
+                    Passed::During(waited) => ("concurrent_first", Some(waited.as_micros() as u64)),
+                    Passed::After => (bind, None),
+                };
+                if elapsed_us + waited_us.unwrap_or(0) >= trace.threshold_us {
                     tracing::info!(
                         elapsed_us,
+                        waited_us,
                         bind,
                         kind = if compute { "compute" } else { "graphics" },
                         prewarmed = trace.prewarmed,
@@ -4148,8 +4163,6 @@ impl State {
                         "PSO bind: SetPipelineState"
                     );
                 }
-            } else {
-                set_pipeline();
             }
             self.host_pipeline = p.pso.as_raw() as usize;
             if self.noted_pipelines.insert(self.host_pipeline) {

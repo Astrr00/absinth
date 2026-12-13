@@ -1,6 +1,8 @@
 import { runtimePlan, vendor } from './runtimePlan'
 import { updateFrameMetrics } from './frameMetrics'
 import { renderMods, type ModChange, type ModList } from './mods'
+import { refreshHint, vramHint, vramTight, type HintSettings } from './settingsHints'
+import { parseCustomEnv, type CustomEnvProblem } from './customEnv'
 import { ShaderStats } from './shaderStats'
 import './mods.css'
 import { invoke } from '@tauri-apps/api/core'
@@ -64,6 +66,7 @@ import type {
   Bootstrap,
   Config,
   Definition,
+  DisplayInfo,
   Hardware,
   LaunchOptions,
   LiveTelemetry,
@@ -205,6 +208,12 @@ let lookKeysOpen = false
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats = new ShaderStats()
 let shaderResult: { interrupted: boolean } | undefined
+// Prepare Shaders was started here, so Play may follow when it succeeds (#1133).
+let autoPlayPending = false
+// The environment variables text as typed, kept while the settings view re-renders (#1026).
+let customEnvDraft: string | undefined
+let customEnvChecked = false
+let windowStateRequest = 0
 
 /* ============================================================================
  * Utilities
@@ -1217,7 +1226,7 @@ function renderMfgBannerOnPlay(): string {
         </div>
         <div class="mfg-inline-actions">
           ${
-            !usingDlssFg
+            !usingDlssFg && !fgDiscouraged()
               ? `<button type="button" class="btn sm" data-action="apply-best-preset">${tx('Enable DLSS FG 2×')}</button>`
               : ''
           }
@@ -1226,6 +1235,8 @@ function renderMfgBannerOnPlay(): string {
       </div>`
   }
 
+  // The video memory warning above recommends frame generation off. Runtimes still offers the installs.
+  if (fgDiscouraged()) return ''
   return `
     <div class="mfg-inline-bar is-missing">
       <div class="mfg-inline-info">
@@ -1322,6 +1333,7 @@ function renderQuickGraphicsInner(): string {
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
       )}
     </div>
+    ${renderSettingsHints()}
     ${renderXessBannerOnPlay()}
     ${renderMfgBannerOnPlay()}`
 }
@@ -1416,6 +1428,10 @@ function renderPlay(): string {
             <div class="shader-counter"><dt>${tx('Pipelines')}</dt><dd id="shader-c-pipelines">—</dd></div>
             <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
           </dl>
+          <label class="shader-autoplay">
+            ${renderSwitch('option', 'playAfterShaders', 'Play after preparing shaders', config.launch.playAfterShaders)}
+            <span>${tx('Play after preparing shaders')}</span>
+          </label>
         </div>
 
       <section class="quick-card" aria-label="${tx('Quick graphics settings')}">
@@ -1680,6 +1696,8 @@ function renderFieldByKey(key: string): string {
 }
 
 function renderUpscalingCallout(): string {
+  // Both presets turn on frame generation, which this card's video memory cannot take at this output.
+  if (fgDiscouraged()) return ''
   const nvidia = isNvidiaGpu()
   const stack = dlssFgStackState()
 
@@ -1746,6 +1764,84 @@ function renderDlssRuntimeCallouts(): string {
         </div>
       </div>`)
     .join('')
+}
+
+function hintSettings(): HintSettings {
+  const stack = dlssFgStackState()
+  // The game loads a runtime whose files are all there, also when their hash does not match.
+  const present = (id: string) => packages.some(pkg => pkg.id === id && pkg.status !== 'Missing')
+  return {
+    frameRate: settingValue('frame_rate'),
+    generation: settingValue('frame_generation'),
+    generator: settingValue('frame_generator'),
+    upscaler: settingValue('upscaler'),
+    vendor: vendor(hardware),
+    gpu: hardware?.gpu ?? null,
+    unlocker: config.launch.useMfgUnlocker,
+    int8: config.launch.dlssInt8 !== 'off',
+    // What the game finds at launch, once Runtimes has checked. An unlocker file chosen in Advanced replaces the package.
+    runtimes: stack.checked
+      ? {
+          streamline: present('streamline'),
+          mfg: present('mfg') || !!config.launch.mfgUnlocker,
+          int8: present('dlss-int8'),
+          fsr: present('fsr'),
+          xess: present('xess'),
+        }
+      : null,
+    console: config.launch.console,
+    resolution: config.launch.resolution,
+    ultrawide: config.launch.ultrawide,
+  }
+}
+
+// Frame generation overflows a card with little video memory at a large output, so nothing suggests turning it on.
+function fgDiscouraged(): boolean {
+  return !!hardware && vramTight(hintSettings(), hardware.vramBytes, hardware.display)
+}
+
+// Warnings about what frame generation does on this display and card. The main button is a segmented-setting
+// change, made only when clicked. Where the monitor offers a faster refresh rate, a second button opens the
+// Windows page that sets it.
+function renderSettingsHints(): string {
+  if (!hardware) return ''
+  const settings = hintSettings()
+  const hint = refreshHint(settings, hardware.display)
+  let faster = ''
+  if (hint?.maxRefreshHz) {
+    faster = ' ' + tx('Your monitor supports {0} Hz at {1}. Select it in Windows Settings > System > Display > Advanced display.',
+      hint.maxRefreshHz, `${hint.width}×${hint.height}`)
+  }
+  const callout = (text: string, label: string, key: string, value: string | number): string => `
+    <div class="callout is-warn" role="note">
+      <div class="callout-body">
+        <span class="callout-icon">${icons.info}</span>
+        <p class="callout-text">${text}${faster}</p>
+      </div>
+      <div class="callout-actions">
+        <button type="button" class="btn sm primary" data-seg-kind="setting" data-seg-key="${key}" data-seg-value="${value}">${label}</button>
+        ${faster ? `<button type="button" class="btn sm" data-action="open-link" data-link="display-settings">${tx('Open display settings')}</button>` : ''}
+      </div>
+    </div>`
+  // Turning frame generation off also ends a refresh rate overflow, so this warning replaces that one. It still names
+  // a faster refresh rate, which helps whether frame generation stays on or not.
+  const vram = vramHint(settings, hardware.vramBytes, hardware.display)
+  if (vram) {
+    const overflow = tx("Frame generation at {0} can overflow this card's {1} of video memory and drop the frame rate sharply.",
+      `${vram.width}×${vram.height}`, formatBytes(vram.vramBytes))
+    return callout(`${overflow} ${tx('Recommended for this card: frame generation off, Ultra Performance upscaling and a 30 FPS cap.')}`,
+      tx('Turn off frame generation'), 'frame_generation', 'default')
+  }
+  if (!hint) return ''
+  const text = tx('Frame generation outputs {0} FPS ({1} × {2}), more than your {3} Hz display can show.',
+    hint.presented, hint.cap, hint.factor, hint.refreshHz)
+  if (hint.fitFactor) {
+    return callout(text, tx('Use {0}× ({1} FPS)', hint.fitFactor, hint.cap * hint.fitFactor), 'frame_generation', `${hint.fitFactor}x`)
+  }
+  if (hint.fitCap) {
+    return callout(text, tx('Set FPS cap to {0} ({1} FPS)', hint.fitCap, hint.fitCap * hint.factor), 'frame_rate', hint.fitCap)
+  }
+  return callout(text, tx('Turn off frame generation'), 'frame_generation', 'default')
 }
 
 function formatKeyLabel(token: string): string {
@@ -2292,6 +2388,71 @@ function replaceContent(host: HTMLElement, html: string): void {
   next?.focus({ preventScroll: true })
 }
 
+/* Environment variables (Settings -> Advanced, #1026). The section sits outside
+ * #advanced-results, so the settings poll never replaces the text being typed. */
+
+function customEnvMessage(problem: CustomEnvProblem): string {
+  if (problem.code === 'name') {
+    return t('Line {0}: {1} is not a valid name. Use letters A–Z, digits and _, and do not start with a digit.', problem.line, problem.key)
+  }
+  if (problem.code === 'reserved') {
+    return t("Line {0}: {1} cannot be changed. The launcher needs it to read the game's output.", problem.line, problem.key)
+  }
+  if (problem.code === 'path') {
+    return t("Line {0}: {1} comes from the launcher's own settings and cannot be changed here.", problem.line, problem.key)
+  }
+  if (problem.code === 'duplicate') return t('Line {0}: {1} is set more than once.', problem.line, problem.key)
+  return t('Line {0}: use KEY=VALUE.', problem.line)
+}
+
+function renderCustomEnvErrors(problems: CustomEnvProblem[]): string {
+  return problems.map(problem => `<li>${esc(customEnvMessage(problem))}</li>`).join('')
+}
+
+function renderCustomEnvSection(hidden: boolean): string {
+  const text = customEnvDraft ?? config.launch.customEnv.join('\n')
+  const problems = customEnvChecked ? parseCustomEnv(text).problems : []
+  // The newline after <textarea> is dropped by the HTML parser, so text that starts with a blank line keeps it.
+  return `
+    <div class="adv-section" id="custom-env-section"${hidden ? ' hidden' : ''}>
+      <h3 class="adv-section-title" id="custom-env-title">${tx('Environment variables')}</h3>
+      <p class="setting-desc env-help" id="custom-env-help">${tx("One KEY=VALUE per line. Lines starting with # are ignored. Applies to Play and Prepare Shaders. Values here override the launcher's own settings, so a wrong value can stop the game from starting.")}</p>
+      <textarea class="input env-textarea" id="custom-env" data-custom-env rows="5" spellcheck="false" wrap="off"
+        autocomplete="off" autocapitalize="off" dir="ltr" placeholder="KEY=VALUE" aria-labelledby="custom-env-title"
+        aria-describedby="custom-env-help custom-env-errors"${problems.length ? ' aria-invalid="true"' : ''}>
+${esc(text)}</textarea>
+      <ul class="field-errors" id="custom-env-errors" role="alert" data-problems="${esc(JSON.stringify(problems))}">${renderCustomEnvErrors(problems)}</ul>
+    </div>`
+}
+
+function showCustomEnvProblems(problems: CustomEnvProblem[]): void {
+  const box = el<HTMLTextAreaElement>('custom-env')
+  if (box) {
+    if (problems.length) box.setAttribute('aria-invalid', 'true')
+    else box.removeAttribute('aria-invalid')
+  }
+  // Rewrite the alert only when it changes, so each keystroke is not announced again.
+  const list = el('custom-env-errors')
+  const shown = JSON.stringify(problems)
+  if (!list || list.dataset.problems === shown) return
+  list.dataset.problems = shown
+  list.innerHTML = renderCustomEnvErrors(problems)
+}
+
+/** Checks the text like the backend does and saves it only when every line is valid. */
+async function saveCustomEnv(text: string): Promise<void> {
+  const { lines, problems } = parseCustomEnv(text)
+  customEnvDraft = text
+  customEnvChecked = problems.length > 0
+  showCustomEnvProblems(problems)
+  if (problems.length) return
+  if (lines.length !== config.launch.customEnv.length || lines.some((line, i) => line !== config.launch.customEnv[i])) {
+    config.launch.customEnv = lines
+    await saveConfig(t('Environment variables')).catch(() => { /* saveConfig already reports errors. */ })
+  }
+  if (customEnvDraft === text) customEnvDraft = undefined
+}
+
 function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
@@ -2312,6 +2473,7 @@ function drawSettingsTabContent(): void {
 
   if (settingsTab === 'graphics') {
     replaceContent(host, `
+      ${renderSettingsHints()}
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
         <h3 class="adv-section-title">${esc(t('Post-Processing & Screen Effects'))}</h3>
@@ -2328,6 +2490,7 @@ function drawSettingsTabContent(): void {
     replaceContent(host, `
       ${renderUpscalingCallout()}
       ${renderDlssRuntimeCallouts()}
+      ${renderSettingsHints()}
       <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`)
     return
   }
@@ -2464,13 +2627,17 @@ function drawSettingsTabContent(): void {
       </details>`
   }
 
+  const envMatches = matches('Environment variables', 'custom env environment variables override launch options')
+
   // Filtering must not replace the active input (including during IME composition).
-  const results = sections || `<div class="empty-state">${tx('No advanced settings match “{0}”.', search.trim())}</div>`
+  const results = sections || (envMatches ? '' : `<div class="empty-state">${tx('No advanced settings match “{0}”.', search.trim())}</div>`)
   const existing = el('advanced-results')
   if (existing) {
     replaceContent(existing, results)
     const clear = el('search-clear')
     if (clear) clear.hidden = !search
+    const envSection = el('custom-env-section')
+    if (envSection) envSection.hidden = !envMatches
     return
   }
   host.innerHTML = `
@@ -2485,7 +2652,8 @@ function drawSettingsTabContent(): void {
         ${icons.refresh}<span>${tx('Reload INI')}</span>
       </button>
     </div>
-    <div id="advanced-results" class="settings-content">${results}</div>`
+    <div id="advanced-results" class="settings-content">${results}</div>
+    ${renderCustomEnvSection(!envMatches)}`
 }
 
 function renderSettings(): string {
@@ -3111,6 +3279,24 @@ async function refreshSettings(report = false): Promise<void> {
   }
 }
 
+// The refresh rate or the monitor can change while the launcher is open. Redraw the hints and recheck only for a change.
+let displayRequest = 0
+async function refreshDisplay(): Promise<void> {
+  if (!hardware) return
+  const request = ++displayRequest
+  try {
+    const display = await invoke<DisplayInfo | null>('display_info')
+    if (request !== displayRequest || !hardware || JSON.stringify(display) === JSON.stringify(hardware.display)) return
+    hardware = { ...hardware, display }
+    if (tab === 'Play') updateQuickGraphics()
+    else if (tab === 'Settings' && (settingsTab === 'graphics' || settingsTab === 'upscaling')) drawSettingsTabContent()
+    // PC Setup reads the display itself. Its row, the pill and the nav badge follow a fix made in Windows.
+    if (setupChecks.some(check => check.id === 'refresh')) void refreshPcChecks()
+  } catch {
+    // Keep the last reading. The next focus reads it again.
+  }
+}
+
 function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<boolean> {
   if (updateInstalling) return Promise.resolve(false)
   if (key !== 'cacheDir') return savePath(key, value)
@@ -3261,8 +3447,11 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     await flushPendingWrites()
     if (needsCache && edit !== cacheEdit) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
+    // Only a preparation started here may be followed by Play, and starting anything else cancels that.
+    autoPlayPending = kind === 'shaders'
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
+    autoPlayPending = false
     telemetry.startedAt = null
     setNotice(error, true)
   } finally {
@@ -3271,8 +3460,18 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
   }
 }
 
+/** Whether Play follows this finished status: a successful preparation started here, with the switch on (#1133). */
+function takeAutoPlay(status: ProcessStatus): boolean {
+  if (status.active) return false
+  const pending = autoPlayPending
+  autoPlayPending = false
+  return pending && status.kind === 'shaders' && !status.failed && !status.cancelled &&
+    config.launch.playAfterShaders && !setupBusy && !updateInstalling
+}
+
 async function stopProcess(): Promise<void> {
   if (stopping || !process?.active) return
+  autoPlayPending = false
   stopping = true
   updateChrome()
   try {
@@ -3303,7 +3502,7 @@ async function refreshRuntimes(rerender = true): Promise<void> {
       else if (tab === 'Play') {
         updateQuickGraphics()
         updateFactsBar()
-      } else if (tab === 'Settings' && (settingsTab === 'upscaling' ||
+      } else if (tab === 'Settings' && (settingsTab === 'upscaling' || settingsTab === 'graphics' ||
         (settingsTab === 'keybinds' && config.launch.dsInput === 'sdl'))) {
         drawSettingsTabContent()
         updateChrome()
@@ -3434,7 +3633,7 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
  * Settings Mutation & Presets
  * ============================================================================ */
 
-function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
+function setLaunchOptionValue(key: keyof LaunchOptions, value: LaunchOptions[keyof LaunchOptions]): void {
   Object.assign(config.launch, { [key]: value })
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? t('Resolution') : t(field?.label ?? key)
@@ -3466,8 +3665,10 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
+// It changes the user's choices, so it runs only from a click on a preset or install button.
 function applyBestPreset(): void {
   const nvidia = isNvidiaGpu()
+  let label: string
   if (nvidia) {
     config.launch.useMfgUnlocker = true
     void saveConfig(t('MFG-Unlocker: On')).catch(() => undefined)
@@ -3481,7 +3682,7 @@ function applyBestPreset(): void {
     values.frame_generation = '2x'
     values.frame_generator = 'dlss'
     values.reflex = 'on'
-    void flushSettingWrites(t('DLSS Quality + DLSS FG 2× + Reflex'))
+    label = t('DLSS Quality + DLSS FG 2× + Reflex')
   } else {
     pendingSettingWrites.upscaler = 'fsr'
     pendingSettingWrites.upscaler_mode = 'quality'
@@ -3491,8 +3692,17 @@ function applyBestPreset(): void {
     values.upscaler_mode = 'quality'
     values.frame_generation = '2x'
     values.frame_generator = 'fsr'
-    void flushSettingWrites(t('FSR Quality + FSR FG 2×'))
+    label = t('FSR Quality + FSR FG 2×')
   }
+  // Where 2× at the current FPS cap presents more frames than the display shows, lower the cap to one that fits in
+  // the same click, so the preset does not set off the refresh rate warning. Without a known display nothing changes.
+  const fitCap = hardware ? refreshHint(hintSettings(), hardware.display)?.fitCap : null
+  if (fitCap) {
+    pendingSettingWrites.frame_rate = String(fitCap)
+    values.frame_rate = String(fitCap)
+    label += ` + ${t('FPS cap')} ${fitCap}`
+  }
+  void flushSettingWrites(label)
   refreshSettingsViewPreservingFocus()
 }
 
@@ -3552,6 +3762,7 @@ async function resetActiveSettingsTab(): Promise<void> {
 
 let setupChecks: SetupCheck[] = []
 let setupLoading = false
+let setupRerun = false
 let setupBusy: string | null = null
 let setupResults: Record<string, string> = {}
 let saveSources: SaveSource[] | null = null
@@ -3597,8 +3808,13 @@ async function refreshSaveSources(): Promise<void> {
   if (tab === 'Setup') renderPane()
 }
 
+// The run in flight may have read the PC before the change behind a new request
+// (a refresh rate fixed in Windows). Requests during a run add one run after it.
 async function refreshPcChecks(): Promise<void> {
-  if (setupLoading) return
+  if (setupLoading) {
+    setupRerun = true
+    return
+  }
   setupLoading = true
   if (tab === 'Setup') renderPane()
   try {
@@ -3614,6 +3830,11 @@ async function refreshPcChecks(): Promise<void> {
     if (tab === 'Setup') renderPane()
     updateSetupBadge()
   }
+  // Not awaited: every caller waits as long as before.
+  if (setupRerun) {
+    setupRerun = false
+    void refreshPcChecks()
+  }
 }
 
 function updateSetupBadge(): void {
@@ -3625,6 +3846,11 @@ function updateSetupBadge(): void {
 }
 
 async function applySetupFix(id: string): Promise<boolean> {
+  // Any PC Setup action cancels Play after the running preparation (#1133). Say so when Play was set to follow it.
+  if (autoPlayPending && config.launch.playAfterShaders) {
+    setNotice(t('This preparation will not start the game, because PC Setup was used.'))
+  }
+  autoPlayPending = false
   setupBusy = id
   if (tab === 'Setup') renderPane()
   try {
@@ -3645,6 +3871,8 @@ async function applySetupFix(id: string): Promise<boolean> {
       await invoke<void>('open_link', { name: 'larpcity-releases' })
     } else if (id === 'driver') {
       await invoke<void>('open_link', { name: 'nvidia-driver' })
+    } else if (id === 'refresh') {
+      await invoke<void>('open_link', { name: 'display-settings' })
     } else {
       setupResults[id] = await invoke<string>('pc_fix', { config, id })
     }
@@ -3657,24 +3885,28 @@ async function applySetupFix(id: string): Promise<boolean> {
   }
 }
 
-// Opening links and removing files require an explicit click on their own row.
+// Opening links or Windows pages and removing files require an explicit click on their own row.
 function isBulkSetupFix(check: SetupCheck): boolean {
-  return Boolean(check.fix) && !['gpu', 'driver', 'shaders'].includes(check.id)
+  return Boolean(check.fix) && !['gpu', 'driver', 'shaders', 'refresh'].includes(check.id)
 }
 
 async function applyAllSetupFixes(): Promise<void> {
   const fixable = setupChecks.filter(isBulkSetupFix)
+  // The result replaces the first fix's notice that the running preparation will not start the game, so it repeats it.
+  const after = fixable.length && autoPlayPending && config.launch.playAfterShaders
+    ? '\n' + t('This preparation will not start the game, because PC Setup was used.')
+    : ''
   const errors: string[] = []
   for (const check of fixable) {
     if (!await applySetupFix(check.id)) errors.push(backendText(setupResults[check.id]))
   }
   await refreshSetup()
   if (errors.length) {
-    setNotice(errors.join('\n'), true)
+    setNotice(errors.join('\n') + after, true)
     return
   }
   const reboot = fixable.some(c => c.reboot)
-  setNotice(reboot ? t('Recommended fixes applied. Restart Windows so the pagefile / GPU scheduling changes take effect.') : t('Recommended fixes applied.'))
+  setNotice((reboot ? t('Recommended fixes applied. Restart Windows so the pagefile / GPU scheduling changes take effect.') : t('Recommended fixes applied.')) + after)
 }
 
 function renderSetupRow(check: SetupCheck): string {
@@ -3926,7 +4158,8 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       const stack = dlssFgStackState()
       const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
       await installRuntimeIds(toInstall)
-      if (isNvidiaGpu()) {
+      // The preset turns on frame generation. Leave it off where the video memory is tight.
+      if (isNvidiaGpu() && !fgDiscouraged()) {
         applyBestPreset()
       }
       break
@@ -4440,6 +4673,8 @@ function wireEvents(): void {
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
+    } else if (target.dataset.customEnv !== undefined) {
+      void saveCustomEnv(target.value)
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
     } else if (target.dataset.kbBool && bindingsState) {
@@ -4495,6 +4730,10 @@ function wireEvents(): void {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       search = target.value
       drawSettingsTabContent()
+    } else if (target.dataset.customEnv !== undefined) {
+      // Keep the text across redraws. After a rejected save, show each fix as it is typed.
+      customEnvDraft = target.value
+      if (customEnvChecked) showCustomEnvProblems(parseCustomEnv(target.value).problems)
     } else if (target.dataset.slider) {
       const key = target.dataset.slider
       const idx = Number.parseInt(target.value, 10)
@@ -4650,6 +4889,7 @@ function wireEvents(): void {
   window.addEventListener('focus', () => {
     if (tab === 'Mods') void refreshMods()
     void refreshSettings()
+    void refreshDisplay()
   })
 
   window.setInterval(() => {
@@ -4737,8 +4977,10 @@ function renderUiScaleControl(): string {
 }
 
 async function syncWindowMaxState(): Promise<void> {
+  const request = ++windowStateRequest
   try {
-    const maximized = await getCurrentWindow().isMaximized()
+    const win = getCurrentWindow()
+    const maximized = await win.isMaximized()
     const frame = el('app-frame')
     if (frame) frame.classList.toggle('is-maximized', maximized)
     const btn = el<HTMLButtonElement>('win-max-btn')
@@ -4747,6 +4989,18 @@ async function syncWindowMaxState(): Promise<void> {
       btn.setAttribute('aria-label', maximized ? t('Restore window') : t('Maximize window'))
       btn.title = maximized ? t('Restore') : t('Maximize')
     }
+    // Remember the state for the next start (#1150). A minimized window is neither,
+    // and an update that is installing owns the settings file.
+    if (maximized === config.window.maximized || updateInstalling || await win.isMinimized()) return
+    if (request !== windowStateRequest || maximized === config.window.maximized) return
+    config.window = { maximized }
+    // Only the flag is written, onto the file as it is now: this copy of the other settings can be
+    // older (a second launcher) or the defaults (a file that did not load). It follows the config
+    // saves queued before it, so none of them writes the old flag back. The flag only sizes the
+    // next window, so a failure (a read-only file, an update that started) stays silent.
+    configQueue = configQueue
+      .then(() => invoke<void>('save_window_state', { maximized }))
+      .catch(() => undefined)
   } catch {
     // Ignore when running outside Tauri window context
   }
@@ -4880,6 +5134,7 @@ async function main(): Promise<void> {
     listen<ProcessStatus>('process-status', ({ payload }) => {
       const wasActive = !!process?.active
       process = payload
+      const autoPlay = takeAutoPlay(payload)
       if (tab === 'Mods' && wasActive !== process.active) renderPane()
       if (process.active && !wasActive) resetLiveMetrics(process.kind)
       if (!process.active) {
@@ -4895,6 +5150,7 @@ async function main(): Promise<void> {
         if (process.kind === 'play') void refreshSettings()
       }
       updateChrome()
+      if (autoPlay) void launchProcess('play')
     }),
     listen<LogLine[]>('process-log', ({ payload }) => {
       const ts = formatTimestamp()

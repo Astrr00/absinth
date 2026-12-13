@@ -660,9 +660,15 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
-/// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
-/// (`LARP_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL` on
-/// <=12 logical processors, unclamped on larger CPUs; MiniXS #501).
+/// Caps title thread priority requests on 8-core/16-thread and smaller CPUs
+/// (`LARP_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL`;
+/// unclamped on larger CPUs; MiniXS #501): see [`default_title_priority_max`].
+///
+/// 16-thread CPUs joined after an A/B on a Ryzen 7 5800X (8C/16T, open world,
+/// 1080p, 5 interleaved rounds per side, compared at matched draw counts):
+/// the same frame time on average (25.0 against 25.1 ms below 8k draws), but
+/// steadier pacing, the 95th percentile of the change from one present to the
+/// next 12.1 against 15.9 ms, lower in every round.
 fn title_priority_max() -> Option<i32> {
     static MAX: OnceLock<Option<i32>> = OnceLock::new();
     *MAX.get_or_init(|| {
@@ -676,26 +682,35 @@ fn title_priority_max() -> Option<i32> {
                 return Some(v.clamp(-2, 15));
             }
         }
-        let logical = bound_to()
-            .map(|m| m.count_ones() as usize)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
-        if logical <= 12 {
+        let total = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let logical = bound_to().map_or(total, |m| m.count_ones() as usize);
+        let cap = default_title_priority_max(logical, total);
+        if cap.is_some() {
             tracing::info!(
                 max_priority = 1,
                 logical,
-                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T bound/logical pool (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
+                total,
+                "title thread priority capped at ABOVE_NORMAL (+1): <=12T bound/logical pool or <=16T CPU (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
             );
-            Some(1)
-        } else {
-            None
         }
+        cap
     })
 }
 
+/// The cap without `LARP_TITLE_PRIORITY_MAX`, for title threads bound to
+/// `logical` of the CPU's `total` processors: a pool of up to 12 on any CPU,
+/// as before, and up to 16 only on a CPU with no more. The 16-thread case was
+/// measured on a whole 8C/16T CPU, not on the 16-thread pool (P-cores, one
+/// CCD) of a bigger one, which stays unclamped.
+fn default_title_priority_max(logical: usize, total: usize) -> Option<i32> {
+    (logical <= 12 || (logical <= 16 && total <= 16)).then_some(1)
+}
+
 /// Clamps non-realtime title `SetThreadPriority` requests to [`title_priority_max`]
-/// so high-priority Xbox worker threads cannot starve D3D12/submit threads on 6C/12T,
-/// while ALWAYS preserving `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so the title's
-/// real-time audio mixer never drops below audio priority (fixes v0.5.0 audio crackle).
+/// so high-priority Xbox worker threads cannot starve D3D12/submit threads on CPUs
+/// up to 8C/16T, while ALWAYS preserving `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`)
+/// so the title's real-time audio mixer never drops below audio priority (fixes
+/// v0.5.0 audio crackle).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
     let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
@@ -744,7 +759,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+    use super::{CONSOLE_PROCESSORS, default_title_priority_max, largest_cache_mask};
 
     #[test]
     fn background_affinity_respects_classes_and_process_restrictions() {
@@ -830,5 +845,20 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn title_priority_is_capped_up_to_sixteen_threads() {
+        for logical in [4, 8, 12, 16] {
+            assert_eq!(default_title_priority_max(logical, logical), Some(1), "{logical} threads");
+        }
+        for logical in [20, 24, 32] {
+            assert_eq!(default_title_priority_max(logical, logical), None, "{logical} threads");
+        }
+        // A 16-thread pool of a bigger CPU (the P-cores of a hybrid, one CCD of
+        // two) stays unclamped, as before; a pool of up to 12 is capped anywhere.
+        assert_eq!(default_title_priority_max(16, 24), None);
+        assert_eq!(default_title_priority_max(16, 32), None);
+        assert_eq!(default_title_priority_max(12, 24), Some(1));
     }
 }

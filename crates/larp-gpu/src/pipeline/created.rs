@@ -969,6 +969,36 @@ mod stream_tests {
     }
 
     #[test]
+    fn listed_keys_stay_stable_across_builds() {
+        // drawn-pipelines.txt, quad-pipelines.txt and the warm manifest hold
+        // these keys (`make::key_of`: the shaders and `GraphicsState::describe`,
+        // the `windows` crate's Debug text of the state with it). A new value
+        // makes the first run after the update make its drawn pipelines again
+        // in the world: change it on purpose only, with a release note.
+        // The value is the key VODKA v0.7.0 made (same key code, same
+        // `windows` crate).
+        let mut layout = 1u32.to_le_bytes().to_vec();
+        layout.extend_from_slice(&8u32.to_le_bytes());
+        layout.extend_from_slice(b"POSITION");
+        for field in [0u32, 6, 0, 0, 0, 0] {
+            layout.extend_from_slice(&field.to_le_bytes());
+        }
+        let mut targets = Vec::new();
+        for v in [28u32, 10, 0, 0, 0, 0, 0, 0, 2] {
+            targets.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut stream = subobject(INPUT_LAYOUT, &layout);
+        stream.extend(subobject(15, &targets));
+        // A console depth format that `crate::resource::pc_format` remaps (118 to 45).
+        stream.extend(subobject(16, &118u32.to_le_bytes()));
+        stream.extend(subobject(9, &u32::MAX.to_le_bytes()));
+        let mut file = TAG.to_vec();
+        push(&mut file, 1, Some(&stream));
+        let (records, _) = parse(&file);
+        assert_eq!(records[0].key(), "ca51d1e512d2608f5c010b431707313d");
+    }
+
+    #[test]
     fn empty_stream_and_absent_stream_stay_distinct() {
         let mut file = TAG.to_vec();
         push(&mut file, 1, None);

@@ -152,7 +152,7 @@ html[dir="rtl"] :is(
   .runtime-folder-tag, .runtimes-dir-text:has(+ [data-action="copy-runtime-dir"]),
   .setup-step.done .step-copy small, .rail-update-ver, .console-output,
   .live-stat-val, .shader-pct, .shader-counter dd, [id^="progress-pct-"],
-  [data-ui-scale]:not([data-ui-scale="auto"]), [data-seg-key="frame_generation"]:not([data-seg-value="default"])
+  [data-ui-scale]:not([data-ui-scale="auto"]), .seg-btn[data-seg-key="frame_generation"]:not([data-seg-value="default"])
 ) {
   direction: ltr;
   unicode-bidi: isolate;

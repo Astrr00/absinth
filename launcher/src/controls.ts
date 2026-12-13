@@ -231,6 +231,12 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: [['full', 'Full'], ['balanced', 'Balanced'], ['fast', 'Fast']],
   },
   {
+    key: 'playAfterShaders',
+    label: 'Play after preparing shaders',
+    description: 'Starts the game when shader preparation finishes without errors.',
+    control: 'toggle',
+  },
+  {
     key: 'gpuCrashDiagnostics',
     label: 'GPU crash details',
     description: 'Save extra details in launcher.log after a GPU crash. May reduce performance.',
@@ -506,6 +512,7 @@ export const advancedEngineFields: string[] = [
   'upscaler_sharpener',
   'asyncCompute',
   'prepareMode',
+  'playAfterShaders',
   'lazyPipelines',
   'gpuCrashDiagnostics',
   'subrenderWorkers',
@@ -709,7 +716,7 @@ export const icons = {
 // verified memory budgets for the output that the game actually creates.
 const seriesSNative = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440'])
 
-function outputSize(profile: string, resolution: string): string {
+export function outputSize(profile: string, resolution: string): string {
   if (resolution !== 'default') return resolution
   return profile === 'series-s' ? '1920x1080' : '3840x2160'
 }

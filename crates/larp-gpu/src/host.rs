@@ -14865,7 +14865,8 @@ impl Plots {
 
 /// A copy counter pair (microseconds and bytes). The once-a-second line
 /// drains these counters *after* a present. Work between that sample and
-/// the drain belongs to the next interval.
+/// the drain belongs to the next interval. Also a pair of counters nothing
+/// drains (host pipelines compiled and loaded, `Meter::pso`).
 #[derive(Default)]
 struct HitchCopies {
     last: [u64; 2],
@@ -14913,6 +14914,17 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
     assert_eq!(copies.sample([5, 6]), [5, 6]);
 }
 
+#[test]
+fn hitch_samples_count_cumulative_pipeline_counters() {
+    let mut pso = HitchCopies::default();
+    // Compiled and loaded since the start, never drained: the first present
+    // takes them as its baseline.
+    pso.sample([5000, 90000]);
+    assert_eq!(pso.sample([5000, 90301]), [0, 301]);
+    assert_eq!(pso.sample([5002, 90301]), [2, 0]);
+    assert_eq!(pso.sample([5002, 90301]), [0, 0]);
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -14929,6 +14941,10 @@ struct Meter {
     intervals: Vec<u32>,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
+    /// Host pipelines compiled by the driver and loaded from their blobs
+    /// since the start (`crate::pipeline::host_counts`), per frame for the
+    /// hitch line.
+    pso: HitchCopies,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -14948,6 +14964,7 @@ impl Meter {
             intervals: Vec::new(),
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
+            pso: HitchCopies::default(),
             caption: None,
             plots: Plots::new(),
         }
@@ -14995,13 +15012,15 @@ impl Meter {
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         let thresh = hitch_threshold_us();
-        let [copies, back] = if thresh != 0 {
+        let [copies, back, pso] = if thresh != 0 {
+            let [compiled, loaded, ..] = crate::pipeline::host_counts();
             [
                 self.prep_copies.sample(PREPARING.each_ref().map(|v| v.load(Ordering::Relaxed))),
                 self.back_copies.sample(COPY_BACK.each_ref().map(|v| v.load(Ordering::Relaxed))),
+                self.pso.sample([compiled, loaded]),
             ]
         } else {
-            [[0; 2]; 2]
+            [[0; 2]; 3]
         };
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
@@ -15027,6 +15046,8 @@ impl Meter {
                     copyback_mb = format_args!("{:.2}", back[1] as f64 / 1e6),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
+                    pso_compiled = pso[0],
+                    pso_loaded = pso[1],
                     "hitch: frame interval exceeded threshold"
                 );
             }
@@ -15227,6 +15248,7 @@ impl Meter {
             self.intervals_line();
             crate::submitahead::line(frames);
             crate::reflex::line();
+            crate::pipeline::host::first_bind_line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]

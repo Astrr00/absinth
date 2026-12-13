@@ -42,9 +42,10 @@
 //! ours or the title's own translate them is tried and chosen while the
 //! title runs ([`adapt`]).
 //!
-//! Translating threads: the logical processors less two, at most 8 (the
-//! best of 4, 8, 16 and 32 at a heavy spot; more contend inside
-//! translation).
+//! Translating threads ([`threads`]): half the logical processors, at least
+//! 2 and at most 8 (8 was the best of 4, 8, 16 and 32 at a heavy spot, more
+//! contend inside translation; half leaves cores to the title's own
+//! threads). `LARP_THIN_THREADS` sets the number (1 to [`MOST_THREADS`]).
 
 use super::*;
 use std::collections::VecDeque;

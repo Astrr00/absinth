@@ -172,11 +172,50 @@ fn apply_truekeys_compat(
     if kind != Kind::Play || user_value.is_some() || game_dir.as_os_str().is_empty() {
         return false;
     }
+    // A value from Settings -> Advanced -> Environment variables is the user's choice too.
+    if child
+        .get_envs()
+        .any(|(key, value)| value.is_some() && key.eq_ignore_ascii_case(RAW_MOUSE_THREAD))
+    {
+        return false;
+    }
     if !game_dir.join("truekeys.ini").is_file() || !different_loaders(game_dir).unwrap_or(false) {
         return false;
     }
     child.env(RAW_MOUSE_THREAD, "0");
     true
+}
+
+/// Applies the custom environment variables (Settings -> Advanced) last, so they override the
+/// launcher's own values. The NVIDIA profile command never gets them.
+fn apply_custom_env(child: &mut Command, config: &Config) -> Result<()> {
+    for (key, value) in config::custom_env(&config.launch.custom_env)? {
+        child.env(key, value);
+    }
+    Ok(())
+}
+
+/// The log line naming the custom variables of a launch. Values can hold private paths or
+/// tokens, so only the names are logged.
+fn custom_env_note(lines: &[String]) -> Option<String> {
+    let pairs = config::custom_env(lines).ok()?;
+    if pairs.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = pairs
+        .iter()
+        .map(|(key, _)| {
+            if is_managed_larp_env(&key.to_ascii_uppercase()) {
+                format!("{key} (overrides a launcher setting)")
+            } else {
+                (*key).to_owned()
+            }
+        })
+        .collect();
+    Some(format!(
+        "Custom environment variables (Settings -> Advanced): {}",
+        names.join(", ")
+    ))
 }
 
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
@@ -403,6 +442,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     };
     child.env("LARP_SHADER_REPLACE", dir);
     if kind == Kind::Shaders {
+        apply_custom_env(&mut child, config)?;
         return Ok(child);
     }
 
@@ -628,6 +668,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.skip_intro {
         child.arg("-skipToIIS");
     }
+    apply_custom_env(&mut child, config)?;
     Ok(child)
 }
 
@@ -1065,6 +1106,11 @@ impl Runner {
             output.note(
                 "TrueKeys files detected. Selected game-window mouse input for this launch (LARP_MOUSE_RAW_THREAD=0).",
             );
+        }
+        if kind != Kind::Profile
+            && let Some(note) = custom_env_note(&config.launch.custom_env)
+        {
+            output.note(note);
         }
         match kind {
             Kind::Play => {
@@ -1998,6 +2044,99 @@ mod tests {
             assert!(!apply_truekeys_compat(&mut child, kind, game, value.map(AsRef::as_ref)));
             assert!(!child.get_envs().any(|(key, _)| key == RAW_MOUSE_THREAD));
         }
+        // A custom environment variable (Settings -> Advanced) wins in whatever case it was typed.
+        for key in [RAW_MOUSE_THREAD, "larp_mouse_raw_thread"] {
+            let mut child = command("vodka.exe");
+            child.env(key, "1");
+            assert!(!apply_truekeys_compat(&mut child, Kind::Play, game, None));
+            let values: Vec<_> = child
+                .get_envs()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(RAW_MOUSE_THREAD))
+                .map(|(_, value)| value)
+                .collect();
+            assert_eq!(values, [Some(std::ffi::OsStr::new("1"))], "{key}");
+        }
+        // (without one, the same files select game-window input)
+        let mut child = command("vodka.exe");
+        assert!(apply_truekeys_compat(&mut child, Kind::Play, game, None));
+    }
+
+    #[test]
+    fn custom_env_overrides_launcher_values_for_play_and_shaders_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let game = root.join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.custom_env = vec![
+            "# overlay".into(),
+            "DXVK_HUD = fps".into(),
+            "LARP_RT=off".into(),
+            String::new(),
+        ];
+        let env_value = |child: &Command, name: &str| {
+            child
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        for kind in [Kind::Play, Kind::Shaders] {
+            let child = prepare_command(&config, root, kind).unwrap();
+            assert_eq!(env_value(&child, "DXVK_HUD").as_deref(), Some("fps"), "{kind:?}");
+            // (applied after the launcher's own values, which Play sets to hardware)
+            assert_eq!(env_value(&child, "LARP_RT").as_deref(), Some("off"), "{kind:?}");
+            assert_eq!(env_value(&child, "LARP_LOG").as_deref(), Some("info"), "{kind:?}");
+        }
+        let profile = prepare_command(&config, root, Kind::Profile).unwrap();
+        assert_eq!(env_value(&profile, "DXVK_HUD"), None);
+        assert_eq!(env_value(&profile, "LARP_RT"), None);
+
+        // Windows names ignore case, so a lower-case line replaces the launcher's value.
+        if cfg!(windows) {
+            config.launch.custom_env = vec!["larp_subrender_workers=5".into()];
+            let child = prepare_command(&config, root, Kind::Play).unwrap();
+            let workers: Vec<_> = child
+                .get_envs()
+                .filter(|(key, _)| key.eq_ignore_ascii_case("LARP_SUBRENDER_WORKERS"))
+                .map(|(_, value)| value)
+                .collect();
+            assert_eq!(workers, [Some(std::ffi::OsStr::new("5"))]);
+        }
+
+        // A list that was never checked starts nothing rather than part of it.
+        config.launch.custom_env = vec!["DXVK_HUD=fps".into(), "NO_COLOR=0".into()];
+        for kind in [Kind::Play, Kind::Shaders] {
+            let error = prepare_command(&config, root, kind).unwrap_err();
+            assert!(format!("{error:#}").contains("line 2: NO_COLOR"), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn custom_env_note_names_keys_but_never_values() {
+        let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(custom_env_note(&[]), None);
+        assert_eq!(custom_env_note(&lines("# only a comment\n\n")), None);
+        let note = custom_env_note(&lines("DXVK_HUD=fps\nlarp_rt=secret-off\nAPI_TOKEN=hunter2")).unwrap();
+        assert_eq!(
+            note,
+            "Custom environment variables (Settings -> Advanced): DXVK_HUD, larp_rt (overrides a launcher setting), API_TOKEN"
+        );
+        for value in ["fps", "secret-off", "hunter2"] {
+            assert!(!note.contains(value), "{note}");
+        }
+        // A list that fails the check starts nothing, so there is nothing to note.
+        assert_eq!(custom_env_note(&lines("NO_COLOR=0")), None);
     }
 
     #[test]

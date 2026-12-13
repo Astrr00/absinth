@@ -76,6 +76,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_TRACE_MS",
     "LARP_PSO_BIND_TRACE_US",
     "LARP_PSO_PREBIND",
+    "LARP_PSO_FIRST_BIND_GATE",
     "LARP_BG_ECORES",
     "LARP_PIPELINE_BANNER",
     "LARP_IN_WORLD_PIPELINE_WORKERS",
@@ -146,6 +147,16 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MMCSS_RELAY",
     "LARP_ALIAS_TILED",
     "LARP_LATEWARP_PATH",
+    // The output size and VI-Ultrawide, never read here (`apps/larp`'s mods,
+    // `larp_hle::settings`): the title's code and the sizes of its targets,
+    // which no description holds (`GraphicsState::read` takes formats), and
+    // past 4096 px of render width compute programs rewritten, which hash
+    // anew and never use the manifest (`super::blobs`).
+    "LARP_ULTRAWIDE",
+    "LARP_RESOLUTION",
+    // Only what the start queues (`super::make`); a lazy run loads no
+    // manifest at all (`make::listed` does).
+    "LARP_LAZY_PIPELINES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -741,7 +752,8 @@ mod tests {
             "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
             "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
-            "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
+            "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND", "LARP_PSO_FIRST_BIND_GATE",
+            "LARP_ULTRAWIDE", "LARP_RESOLUTION", "LARP_LAZY_PIPELINES",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
@@ -733,6 +733,14 @@ impl Stage {
     }
 }
 
+/// A host PSO's first bind in `crate::draw::State::bind`, for [`BindTrace`]
+/// and [`FirstBind`]: not yet, under way, returned.
+const UNSEEN: u8 = 0;
+const BINDING: u8 = 1;
+const DONE: u8 = 2;
+/// [`FirstBind`] only: under way, with a list parked until it returns.
+const PARKED: u8 = 3;
+
 /// Allocated once per host PSO only when tracing is enabled. First use is
 /// scoped to State::bind, independent of any prebind during creation.
 pub(crate) struct BindTrace {
@@ -766,9 +774,6 @@ impl BindTrace {
     /// must not cause later callers to report a repeat while it is still in
     /// progress. This byte publishes no other data, so relaxed ordering suffices.
     pub(crate) fn measure(&self, set_pipeline: impl FnOnce()) -> (&'static str, u64) {
-        const UNSEEN: u8 = 0;
-        const BINDING: u8 = 1;
-        const DONE: u8 = 2;
         let previous = if self.first.load(Relaxed) == DONE {
             DONE
         } else {
@@ -789,8 +794,166 @@ impl BindTrace {
     }
 }
 
+/// A host PSO's first bind (`crate::draw::State::bind`), made by one list
+/// alone. NVIDIA's driver finishes a PSO at its first SetPipelineState, not
+/// when it is made: two of 29 benchmark runs (RTX 3070 Ti, driver
+/// 32.0.16.1088) crashed in nvwgf2umx.dll, each with two translating threads
+/// in that call for the same PSO at the same instant. Most likely a
+/// use-after-free in the driver's setup of the PSO, which deletes the PSO's
+/// program without the PSO's lock when preparing it fails, while other binds
+/// may be reading it. The first list to come binds the PSO; any other that
+/// comes meanwhile waits until that bind returned, then binds
+/// ([`Passed::During`], said by [`first_bind_line`]). Every later bind costs
+/// one load. A prebind at creation (`super::make`) does not count, as for
+/// [`BindTrace`]. `LARP_PSO_FIRST_BIND_GATE=0` lets the others through at
+/// once, as before ([`first_bind_gate`]). Our own PSOs that translating
+/// threads bind (`crate::indirect`, `crate::rt`) keep one too.
+///
+/// It assumes a first bind that returned left the PSO prepared. If the
+/// driver's setup failed in it, the binds released after it may set the PSO
+/// up again together; serializing those as well would cost every later bind.
+#[derive(Default)]
+pub(crate) struct FirstBind(AtomicU8);
+
+/// How a bind passed its PSO's [`FirstBind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Passed {
+    /// The PSO's first bind.
+    First,
+    /// After the first bind had returned.
+    After,
+    /// While another list's first bind of the PSO was under way: after that
+    /// bind returned, having waited this long, or alongside it (no wait)
+    /// with the gate off.
+    During(std::time::Duration),
+}
+
+/// Binds that came during another list's first bind of their PSO
+/// ([`Passed::During`]) since the start, and the microseconds they waited
+/// for it ([`first_bind_line`]).
+static DURING_FIRST: AtomicU64 = AtomicU64::new(0);
+static WAITED_US: AtomicU64 = AtomicU64::new(0);
+
+/// Spins of a bind waiting for another list's first bind before it parks
+/// its thread: a first bind takes from microseconds to milliseconds.
+const FIRST_BIND_SPINS: u32 = 64;
+
+impl FirstBind {
+    /// Runs `bind` (the list's SetPipelineState): the PSO's first alone,
+    /// one that comes during it after it, any later one at once.
+    #[inline]
+    pub(crate) fn pass(&self, bind: impl FnOnce()) -> Passed {
+        if self.0.load(Acquire) == DONE {
+            bind();
+            return Passed::After;
+        }
+        self.first(first_bind_gate, bind)
+    }
+
+    /// [`FirstBind::pass`] until the first bind has returned. `gate` says
+    /// whether a bind during the first waits for it, asked only then.
+    #[cold]
+    fn first(&self, gate: impl FnOnce() -> bool, bind: impl FnOnce()) -> Passed {
+        match self.0.compare_exchange(UNSEEN, BINDING, Acquire, Acquire) {
+            Ok(_) => {
+                // Marked returned however `bind` ends: a panic in it must
+                // not hold the other lists forever.
+                struct Returned<'a>(&'a AtomicU8);
+                impl Drop for Returned<'_> {
+                    fn drop(&mut self) {
+                        if self.0.swap(DONE, Release) == PARKED {
+                            crate::fence::wake_address(self.0.as_ptr().cast());
+                        }
+                    }
+                }
+                let _returned = Returned(&self.0);
+                bind();
+                Passed::First
+            }
+            Err(DONE) => {
+                bind();
+                Passed::After
+            }
+            Err(_) => {
+                DURING_FIRST.fetch_add(1, Relaxed);
+                if !gate() {
+                    bind();
+                    return Passed::During(std::time::Duration::ZERO);
+                }
+                let _zone = larp_tracy::zone!("draw: bind waits for another list's first bind of the PSO");
+                let began = std::time::Instant::now();
+                let mut spins = 0;
+                // Acquire: what the first bind did, the driver's setup of the
+                // PSO with it, comes before this list's bind.
+                loop {
+                    let state = self.0.load(Acquire);
+                    if state == DONE {
+                        break;
+                    }
+                    if spins < FIRST_BIND_SPINS {
+                        spins += 1;
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    // Parked, not spinning, through a first bind that takes
+                    // milliseconds: the driver's threads need the processors
+                    // then. Marked first so the first bind wakes it when it
+                    // returns; the 1 ms timeout covers a missed wake.
+                    if state == PARKED || self.0.compare_exchange(BINDING, PARKED, Relaxed, Relaxed).is_ok() {
+                        let parked = PARKED;
+                        // SAFETY: a live, aligned byte, compared with a local one.
+                        unsafe {
+                            crate::fence::wait_on_address(
+                                self.0.as_ptr().cast(),
+                                std::ptr::from_ref(&parked).cast(),
+                                1,
+                                1,
+                            );
+                        }
+                    }
+                }
+                let waited = began.elapsed();
+                WAITED_US.fetch_add(waited.as_micros() as u64, Relaxed);
+                bind();
+                Passed::During(waited)
+            }
+        }
+    }
+}
+
+/// `LARP_PSO_FIRST_BIND_GATE` (`crate::perf_flags`, read once): on unless
+/// `0` or `off`. Off, a bind during another list's first bind of the PSO goes
+/// through at once, for comparisons ([`FirstBind`] still counts it).
+fn first_bind_gate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_PSO_FIRST_BIND_GATE", "one first bind per host PSO at a time")
+}
+
+/// Says the binds that came during another list's first bind of their PSO
+/// since the start ([`FirstBind`]) and how long they waited for it, when
+/// there were more since it last said them (with the frame meter's lines in
+/// `crate::host`, every 5 s). The switch is read here, so the log says it
+/// by the first of these calls at the latest.
+pub(crate) fn first_bind_line() {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let gate = first_bind_gate();
+    let binds = DURING_FIRST.load(Relaxed);
+    if SAID.swap(binds, Relaxed) == binds {
+        return;
+    }
+    tracing::info!(
+        binds,
+        waited_ms = format_args!("{:.1}", WAITED_US.load(Relaxed) as f64 / 1e3),
+        gate,
+        "PSO first binds: binds during another list's first bind of the same PSO since the start (the gate holds \
+         each until that bind returned; LARP_PSO_FIRST_BIND_GATE=0 lets them through)"
+    );
+}
+
 pub(crate) struct HostPipeline {
     pub(crate) bind_trace: Option<Box<BindTrace>>,
+    /// Its first bind, by one list alone ([`FirstBind`]).
+    pub(crate) first_bind: FirstBind,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -1229,6 +1392,7 @@ impl HostPipeline {
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
+                first_bind: FirstBind::default(),
                 compute: true,
                 mesh: false,
                 pso,
@@ -1311,6 +1475,7 @@ impl HostPipeline {
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
+                first_bind: FirstBind::default(),
                 compute: false,
                 mesh: true,
                 pso,
@@ -1472,6 +1637,7 @@ impl HostPipeline {
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
+            first_bind: FirstBind::default(),
             compute: false,
             mesh: false,
             pso,
@@ -1966,6 +2132,92 @@ mod tests {
         assert_eq!(trace.measure(|| {}).0, "repeat");
         let recreated = BindTrace::with_threshold("same".into(), 1).unwrap();
         assert_eq!(recreated.measure(|| {}).0, "first");
+    }
+
+    #[test]
+    fn first_bind_gate_lets_one_list_bind_first_and_the_racing_others_after_it() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        const LISTS: usize = 8;
+        for _ in 0..16 {
+            let gate = FirstBind::default();
+            let start = std::sync::Barrier::new(LISTS);
+            let begun = AtomicUsize::new(0);
+            let first_returned = AtomicBool::new(false);
+            let passed: Vec<(bool, Passed)> = std::thread::scope(|scope| {
+                let lists: Vec<_> = (0..LISTS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            let mut first = false;
+                            let passed = gate.first(
+                                || true,
+                                || {
+                                    first = begun.fetch_add(1, SeqCst) == 0;
+                                    if first {
+                                        // Long enough for the others to come during it.
+                                        std::thread::sleep(std::time::Duration::from_millis(5));
+                                        first_returned.store(true, SeqCst);
+                                    } else {
+                                        assert!(first_returned.load(SeqCst), "a bind began during the first");
+                                    }
+                                },
+                            );
+                            assert!(first_returned.load(SeqCst), "a list went on before the first bind returned");
+                            (first, passed)
+                        })
+                    })
+                    .collect();
+                lists.into_iter().map(|list| list.join().unwrap()).collect()
+            });
+            assert_eq!(begun.load(SeqCst), LISTS, "each list binds once");
+            assert_eq!(passed.iter().filter(|&&(first, _)| first).count(), 1);
+            for &(first, how) in &passed {
+                // The bind that began first is the gate's first, the others came during or after it.
+                assert_eq!(first, how == Passed::First, "{how:?}");
+                assert!(first || matches!(how, Passed::During(_) | Passed::After), "{how:?}");
+            }
+            // Later binds go through at once.
+            assert_eq!(gate.pass(|| {}), Passed::After);
+        }
+    }
+
+    #[test]
+    fn first_bind_gate_holds_a_bind_during_the_first_and_off_lets_it_through() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        for gated in [true, false] {
+            let gate = &FirstBind::default();
+            let (entered, inside) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let (bound, other_bound) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let winner = scope.spawn(move || {
+                    gate.first(
+                        move || gated,
+                        || {
+                            entered.send(()).unwrap();
+                            released.recv().unwrap();
+                        },
+                    )
+                });
+                inside.recv().unwrap();
+                // The first list is in its bind.
+                let other = scope.spawn(move || gate.first(move || gated, || bound.send(()).unwrap()));
+                let early = other_bound.recv_timeout(Duration::from_millis(if gated { 50 } else { 5000 }));
+                release.send(()).unwrap();
+                assert_eq!(winner.join().unwrap(), Passed::First);
+                let passed = other.join().unwrap();
+                if gated {
+                    assert!(early.is_err(), "a bind went through during the first");
+                    assert!(matches!(passed, Passed::During(_) | Passed::After), "{passed:?}");
+                    assert!(other_bound.try_recv().is_ok(), "the other list bound after the first");
+                } else {
+                    assert!(early.is_ok(), "the gate held a bind while off");
+                    assert_eq!(passed, Passed::During(Duration::ZERO));
+                }
+            });
+            assert_eq!(gate.pass(|| {}), Passed::After);
+        }
     }
 
     #[test]

@@ -107,6 +107,7 @@ use windows::core::{Interface, PCSTR, s};
 
 use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
+use crate::pipeline::host::FirstBind;
 use crate::sparse::{Class, Span, Sparse};
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
@@ -4603,6 +4604,9 @@ mod pre_copy_uav_targets_tests {
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// Translating threads bind it: its first bind by one list alone, as for
+    /// the title's pipelines.
+    first_bind: FirstBind,
 }
 
 impl Pass {
@@ -4610,7 +4614,7 @@ impl Pass {
         // SAFETY: an open list; the objects live as long as the process.
         unsafe {
             l.list.SetComputeRootSignature(&self.root);
-            l.list.SetPipelineState(&self.pso);
+            self.first_bind.pass(|| l.list.SetPipelineState(&self.pso));
         }
     }
 }
@@ -4673,7 +4677,7 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
         })
     };
     match pso {
-        Ok(pso) => Some(Pass { root, pso }),
+        Ok(pso) => Some(Pass { root, pso, first_bind: FirstBind::default() }),
         Err(e) => {
             tracing::warn!(what, error = %e, "host ray tracing: a pass of ours has no pipeline");
             None

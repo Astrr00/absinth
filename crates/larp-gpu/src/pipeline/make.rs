@@ -2767,6 +2767,18 @@ mod tests {
     }
 
     #[test]
+    fn quad_keys_stay_stable_across_builds() {
+        // drawn-pipelines.txt and the warm manifest hold a quad mask variant's
+        // key (`ready`). A new value makes the first run after the update
+        // make its drawn variants again in the world: change it on purpose
+        // only, with a release note. The value is the key VODKA v0.7.0 made
+        // (same key code).
+        let key = quad_key("0123456789abcdef0123456789abcdef");
+        assert_eq!(key.len(), 32);
+        assert_eq!(key, "04f8b1f317baa8278a5ce510b63d6af2");
+    }
+
+    #[test]
     fn broad_graphics_retention_requires_an_explicit_request() {
         for raw in ["", "auto", "off", "0", "unknown"] {
             assert!(retention(raw) == Retention::Default);

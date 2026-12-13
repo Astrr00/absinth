@@ -1,8 +1,8 @@
 //! PC Setup: checks of the PC that the usual crashes and slowdowns come from
 //! (pagefile, NVIDIA shader heap profile, GPU choice, hardware scheduling,
-//! driver, game files, remappers and overlays, RAM and disk), each with its
-//! fix where one can be applied from here, and the import of saves from a
-//! LarpCity install.
+//! display refresh rate, driver, game files, remappers and overlays, RAM and
+//! disk), each with its fix where one can be applied from here, and the import
+//! of saves from a LarpCity install.
 //!
 //! The graphics preset by VRAM is decided here ([`recommended_preset`]) but
 //! applied by the frontend, which owns the launcher config and settings.ini.
@@ -15,7 +15,11 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::{config::Config, process::command};
+use crate::{
+    config::Config,
+    hardware::{Monitor, faster_refresh, primary_display},
+    process::command,
+};
 
 include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
@@ -139,60 +143,46 @@ struct Facts {
     vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     nvidia_driver: Option<(u32, u32)>,
-    /// Hardware (non-software) adapters.
+    /// Physical GPUs: real ones (not software, not a virtual display adapter
+    /// without video memory), a card listed twice counted once.
     adapters: usize,
     ram_gb: f64,
 }
 
 #[cfg(windows)]
 fn facts() -> Facts {
+    use crate::hardware::{Adapter, dxgi_adapters, physical_gpus};
     use windows::Win32::{
-        Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE},
+        Graphics::Dxgi::IDXGIDevice,
         System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
     };
     use windows::core::Interface;
     let mut facts = Facts::default();
-    // SAFETY: plain DXGI queries; the descriptors are filled by DXGI.
-    unsafe {
-        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
-            let mut adapters: Vec<IDXGIAdapter1> = Vec::new();
-            if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
-                let mut i = 0;
-                while let Ok(a) = f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) {
-                    adapters.push(a);
-                    i += 1;
-                }
-            } else {
-                let mut i = 0;
-                while let Ok(a) = factory.EnumAdapters1(i) {
-                    adapters.push(a);
-                    i += 1;
-                }
-            }
-            let hardware: Vec<_> = adapters
-                .into_iter()
-                .filter_map(|a| a.GetDesc1().ok().map(|d| (a, d)))
-                .filter(|(_, d)| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
-                // Real GPUs only: virtual display adapters (Parsec, remote
-                // desktop) have no video memory and are no choice for a game.
-                .filter(|(_, d)| d.DedicatedVideoMemory > 0 || matches!(d.VendorId, 0x10de | 0x1002 | 0x8086))
-                .collect();
-            facts.adapters = hardware.len();
-            if let Some((adapter, desc)) = hardware.first() {
-                facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
-                facts.vendor = desc.VendorId;
-                facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
-                if desc.VendorId == 0x10de {
-                    if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
-                        facts.nvidia_driver = Some(nvidia_version(umd as u64));
-                    }
-                }
-            }
+    let all = dxgi_adapters();
+    let cards: Vec<Adapter> = all.iter().map(|(_, desc)| Adapter::from(desc)).collect();
+    let gpus = physical_gpus(&cards);
+    facts.adapters = gpus.len();
+    if let Some(&first) = gpus.first() {
+        let desc = &all[first].1;
+        facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
+        facts.vendor = desc.VendorId;
+        facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
+        if desc.VendorId == 0x10de {
+            // A card listed again (a virtual display driver) may answer on
+            // only one of its entries, so ask each of them.
+            facts.nvidia_driver = all
+                .iter()
+                .zip(&cards)
+                .filter(|(_, card)| **card == cards[first])
+                // SAFETY: a plain DXGI query on an adapter DXGI returned.
+                .find_map(|((adapter, _), _)| unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok())
+                .map(|umd| nvidia_version(umd as u64));
         }
-        let mut memory = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-        if GlobalMemoryStatusEx(&mut memory).is_ok() {
-            facts.ram_gb = memory.ullTotalPhys as f64 / (1u64 << 30) as f64;
-        }
+    }
+    let mut memory = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: the structure is sized for Windows to fill.
+    if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_ok() {
+        facts.ram_gb = memory.ullTotalPhys as f64 / (1u64 << 30) as f64;
     }
     facts
 }
@@ -579,6 +569,31 @@ fn hags_check(mode: Option<u32>) -> Check {
     }
 }
 
+/// The primary display against the fastest rate it offers at its resolution.
+/// Only a link to Windows display settings, never a change from here: Windows
+/// Settings keeps a new mode only after the user confirms it, so a listed mode
+/// that does not work (cable, KVM, capture card) reverts instead of leaving a
+/// black screen, and some users choose the lower rate on purpose.
+fn refresh_check(monitor: Option<&Monitor>) -> Check {
+    let title = "Display refresh rate";
+    let Some(monitor) = monitor else {
+        return Check::new("refresh", title, Status::Info, "Could not be checked.");
+    };
+    let (name, hz) = (&monitor.name, monitor.current.hz);
+    match faster_refresh(monitor.current, &monitor.modes) {
+        Some(best) => Check::new(
+            "refresh",
+            title,
+            Status::Warn,
+            format!(
+                "{name} runs at {hz} Hz, but {best} Hz is available at this resolution. Choose it in Windows display settings for smoother motion."
+            ),
+        )
+        .fix("Open display settings", false, false),
+        None => Check::new("refresh", title, Status::Ok, format!("{name} runs at {hz} Hz.")),
+    }
+}
+
 /// Files of the game dump whose absence the title asserts on.
 const GAME_FILES: &[(&str, &str)] = &[
     ("appdata0.rpf", "appdata0.rpf next to game_scarlett_master.exe"),
@@ -855,6 +870,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     }
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
+    checks.push(refresh_check(primary_display().as_ref()));
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
@@ -1116,6 +1132,27 @@ mod tests {
             assert_eq!((unknown.status, unknown.fix), (Status::Info, None));
             assert!(!unknown.admin && !unknown.reboot);
         }
+    }
+
+    #[test]
+    fn refresh_check_links_to_display_settings_only_when_slower() {
+        use crate::hardware::Mode;
+        let at = |hz| Mode { width: 1920, height: 1080, hz, interlaced: false };
+        let monitor = |hz| Monitor { name: "AOC 24G2".into(), current: at(hz), modes: vec![at(60), at(144)] };
+        let slow = refresh_check(Some(&monitor(60)));
+        assert_eq!((slow.id, slow.title), ("refresh", "Display refresh rate"));
+        assert_eq!((slow.status, slow.fix), (Status::Warn, Some("Open display settings")));
+        assert!(!slow.admin && !slow.reboot);
+        assert_eq!(
+            slow.detail,
+            "AOC 24G2 runs at 60 Hz, but 144 Hz is available at this resolution. Choose it in Windows display settings for smoother motion."
+        );
+        let fast = refresh_check(Some(&monitor(144)));
+        assert_eq!((fast.status, fast.fix), (Status::Ok, None));
+        assert_eq!(fast.detail, "AOC 24G2 runs at 144 Hz.");
+        let unknown = refresh_check(None);
+        assert_eq!((unknown.status, unknown.fix), (Status::Info, None));
+        assert_eq!(unknown.detail, "Could not be checked.");
     }
 
     #[test]

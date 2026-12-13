@@ -15,7 +15,7 @@ import { ShaderStats } from '../src/shaderStats.ts'
 // Resolve the extensionless imports that Vite normally handles.
 registerHooks({
   resolve(specifier, context, next) {
-    return next(specifier.startsWith('./locales/') || specifier === './i18n' ? specifier + '.ts' : specifier, context)
+    return next(specifier.startsWith('./locales/') || specifier === './i18n' || specifier === './controls' ? specifier + '.ts' : specifier, context)
   },
 })
 const { backendText } = await import('../src/backend-text.ts')
@@ -165,6 +165,57 @@ test('shader preparation modes are available in Advanced and use translated labe
   }
 })
 
+test('environment variable problems name the line and variable in every language', async () => {
+  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
+  const names = ['customEnvMessage', 'renderCustomEnvErrors', 'renderCustomEnvSection']
+  const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  assert.equal(functions.length, names.length)
+  const { parseCustomEnv } = await import('../src/customEnv.ts')
+  const state = {
+    t, esc, tx: (...args) => esc(t(...args)), parseCustomEnv,
+    customEnvDraft: undefined, customEnvChecked: false, config: { launch: { customEnv: ['# saved', 'DXVK_HUD=fps'] } },
+  }
+  runInNewContext(ts.transpileModule(functions.map(node => node.getText()).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText, state)
+  const problems = [
+    { line: 17, code: 'format', key: '' },
+    { line: 23, code: 'name', key: '1ST' },
+    { line: 31, code: 'reserved', key: 'NO_COLOR' },
+    { line: 37, code: 'path', key: 'LARP_DATA_DIR' },
+    { line: 42, code: 'duplicate', key: 'DXVK_HUD' },
+  ]
+  const help = "One KEY=VALUE per line. Lines starting with # are ignored. Applies to Play and Prepare Shaders. Values here override the launcher's own settings, so a wrong value can stop the game from starting."
+  await setLanguage('en', null)
+  const english = problems.map(problem => state.customEnvMessage(problem))
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    const messages = problems.map(problem => state.customEnvMessage(problem))
+    assert.equal(new Set(messages).size, problems.length, code)
+    messages.forEach((message, i) => {
+      assert.ok(message.includes(String(problems[i].line)) && message.includes(problems[i].key), code + ' ' + message)
+      if (code !== 'en') assert.notEqual(message, english[i], code)
+    })
+    // KEY=VALUE, # and _ are syntax, so they stay as typed in every language.
+    assert.ok(messages[0].includes('KEY=VALUE') && messages[1].includes('_'), code)
+    assert.ok(t(help).includes('KEY=VALUE') && t(help).includes('#'), code)
+    state.customEnvDraft = undefined
+    state.customEnvChecked = false
+    const saved = state.renderCustomEnvSection(false)
+    assert.ok(saved.includes('>\n# saved\nDXVK_HUD=fps</textarea>'), code)
+    assert.ok(saved.includes(esc(t(help))) && !saved.includes('aria-invalid'), code)
+    // A rejected draft survives redraws together with its translated problems.
+    state.customEnvDraft = 'DXVK_HUD=fps\nno_color=0\nlarp_cache_dir=D:\\Cache'
+    state.customEnvChecked = true
+    const draft = state.renderCustomEnvSection(true)
+    assert.ok(draft.includes('id="custom-env-section" hidden'), code)
+    assert.ok(draft.includes('>\nDXVK_HUD=fps\nno_color=0\nlarp_cache_dir=D:\\Cache</textarea>') && draft.includes('aria-invalid="true"'), code)
+    assert.ok(draft.includes('<li>' + esc(state.customEnvMessage({ line: 2, code: 'reserved', key: 'no_color' })) + '</li>'), code)
+    assert.ok(draft.includes('<li>' + esc(state.customEnvMessage({ line: 3, code: 'path', key: 'larp_cache_dir' })) + '</li>'), code)
+  }
+  await setLanguage('en', null)
+})
+
 test('segmented controls translate visible labels without changing stored values', async () => {
   const groups = [
     ...Object.entries(segmentedTitleControls).map(([key, options]) => ['setting', key, options]),
@@ -270,6 +321,8 @@ function requiredMessages() {
     "Backup already exists. Please retry the import.",
     "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.",
     "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.",
+    "Display refresh rate",
+    "Open display settings",
   ]) {
     assert.ok(nativeSources.includes(JSON.stringify(message)), 'Native message changed: ' + message)
     required.add(message)
@@ -454,6 +507,108 @@ test('save import results and option changes render localized, escaped labels', 
   }
 })
 
+test('settings hints render translated warnings with segmented-setting buttons', async () => {
+  const { refreshHint, vramHint } = await import('../src/settingsHints.ts')
+  const { vendor } = await import('../src/runtimePlan.ts')
+  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
+  const names = ['renderSettingsHints', 'hintSettings', 'dlssFgStackState', 'formatBytes', 'runAction']
+  const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  assert.equal(functions.length, names.length)
+  const tx = (...args) => esc(t(...args))
+  const values = {}
+  const config = { launch: { console: 'series-s', resolution: 'default', ultrawide: false, useMfgUnlocker: true, dlssInt8: 'off', mfgUnlocker: '' } }
+  // An 8 GB RTX 3070 Ti as Windows reports it.
+  const vramBytes = 8017 * 2 ** 20
+  const requests = []
+  const state = {
+    t, esc, tx, icons: { info: '' }, vendor, refreshHint, vramHint, config, hardware: undefined,
+    settingValue: key => values[key] ?? 'default', packages: [], runtimesChecked: false,
+    async invoke(command, args) { requests.push([command, { ...args }]) },
+  }
+  runInNewContext(ts.transpileModule(functions.map(node => node.getText()).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText, state)
+  const monitor = (refreshHz, maxRefreshHz, width = 2560, height = 1440) => ({ name: 'Test monitor', width, height, refreshHz, maxRefreshHz })
+  const windowsSettings = /<button type="button" class="btn sm" data-action="open-link" data-link="display-settings">(.*?)<\/button>/s
+  const show = (generation, frameRate, display, ultrawide = false) => {
+    Object.assign(values, { frame_generation: generation, frame_rate: frameRate })
+    config.launch.ultrawide = ultrawide
+    state.hardware = { gpu: 'NVIDIA GeForce RTX 3070 Ti', vendorId: 0x10de, vramBytes, display }
+    const html = state.renderSettingsHints()
+    if (!html) return html
+    assert.ok(html.includes('<div class="callout is-warn" role="note">'))
+    const button = html.match(/<button [^>]*data-seg-kind="setting" data-seg-key="([^"]+)" data-seg-value="([^"]+)">(.*?)<\/button>/s)
+    // A second button opens the Windows page for a faster refresh rate, after the main one.
+    const windows = html.match(windowsSettings)
+    if (windows) assert.ok(html.indexOf(windows[0]) > html.indexOf(button[0]))
+    return { text: html.match(/<p class="callout-text">(.*?)<\/p>/s)[1], button: button.slice(1), ...windows && { display: windows[1] } }
+  }
+  const refresh = (presented, cap, factor, hz) =>
+    tx('Frame generation outputs {0} FPS ({1} × {2}), more than your {3} Hz display can show.', presented, cap, factor, hz)
+  const monitorText = 'Your monitor supports {0} Hz at {1}. Select it in Windows Settings > System > Display > Advanced display.'
+  const faster = (hz, size) => tx(monitorText, hz, size)
+  const turnOff = ['frame_generation', 'default']
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') assert.notEqual(t('Turn off frame generation'), 'Turn off frame generation', code)
+    // The Windows path keeps its four steps, named as Windows 11 names them.
+    assert.equal(t(monitorText).split(' > ').length, 4, code)
+    if (code === 'ru') assert.ok(t(monitorText).includes('«Параметры > Система > Дисплей > Расширенный дисплей»'))
+    // 30 × 3 on a 60 Hz monitor that offers 144 Hz: 2× fits.
+    assert.deepEqual(show('3x', 'default', monitor(60, 144)), {
+      text: refresh(90, 30, 3, 60) + ' ' + faster(144, '2560×1440'),
+      button: ['frame_generation', '2x', tx('Use {0}× ({1} FPS)', 2, 60)],
+      display: tx('Open display settings'),
+    }, code)
+    // 60 × 2 at 60 Hz: a cap of 30 fits.
+    assert.deepEqual(show('2x', '60', monitor(60, 60)), {
+      text: refresh(120, 60, 2, 60),
+      button: ['frame_rate', '30', tx('Set FPS cap to {0} ({1} FPS)', 30, 60)],
+    }, code)
+    // 40 × 3 at 60 Hz: nothing but turning it off fits.
+    assert.deepEqual(show('3x', '40', monitor(60, 60)), {
+      text: refresh(120, 40, 3, 60),
+      button: [...turnOff, tx('Turn off frame generation')],
+    }, code)
+    // Ultrawide at 3440×1440 with 8 GB: the video memory warning replaces the refresh rate one.
+    const size = state.formatBytes(vramBytes)
+    assert.ok(size.includes('7.8'), code)
+    const vram = tx("Frame generation at {0} can overflow this card's {1} of video memory and drop the frame rate sharply.", '3440×1440', size) +
+      ' ' + tx('Recommended for this card: frame generation off, Ultra Performance upscaling and a 30 FPS cap.')
+    assert.deepEqual(show('3x', 'default', monitor(60, 60, 3440, 1440), true), {
+      text: vram,
+      button: [...turnOff, tx('Turn off frame generation')],
+    }, code)
+    // The same at 60 Hz on a monitor that offers 144 Hz: the warning still names the faster refresh rate, and turning
+    // frame generation off stays its main button.
+    assert.deepEqual(show('3x', 'default', monitor(60, 144, 3440, 1440), true), {
+      text: vram + ' ' + faster(144, '3440×1440'),
+      button: [...turnOff, tx('Turn off frame generation')],
+      display: tx('Open display settings'),
+    }, code)
+    // 30 × 2 fits 60 Hz: without a refresh rate overflow the warning does not name the faster rate.
+    assert.deepEqual(show('2x', 'default', monitor(60, 144, 3440, 1440), true), {
+      text: vram,
+      button: [...turnOff, tx('Turn off frame generation')],
+    }, code)
+    assert.equal(show('default', 'default', monitor(60, 144)), '', code)
+    assert.equal(show('3x', 'default', monitor(144, 144)), '', code)
+  }
+  // Open display settings goes through the click handler's named actions to the Windows page for the refresh rate.
+  await setLanguage('en', null)
+  show('3x', 'default', monitor(60, 144))
+  const [, action, link] = state.renderSettingsHints().match(/<button [^>]*data-action="([^"]+)" data-link="([^"]+)">/)
+  await state.runAction(action, { dataset: { link } })
+  assert.deepEqual(requests, [['open_link', { name: 'display-settings' }]])
+  // Once Runtimes checked: without Streamline, Auto generates with FSR at 2×, which a 60 Hz monitor shows.
+  state.runtimesChecked = true
+  state.packages = ['streamline', 'mfg', 'fsr'].map(id => ({ id, status: id === 'streamline' ? 'Missing' : 'Verified' }))
+  assert.equal(show('3x', 'default', monitor(60, 144)), '')
+  assert.ok(show('3x', 'default', monitor(50, 144)))
+  state.hardware = undefined
+  assert.equal(state.renderSettingsHints(), '')
+})
+
 test('trigger hints keep the correct pressure shortcuts in every language', async () => {
   const actions = keybindGroups.flatMap(group => group.actions)
   for (const code of ['en', ...languages]) {
@@ -511,6 +666,11 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
       t('{0}: {1}', 'Headlights', t('Keep only one key for this action.')), code)
     assert.ok(backendText('Custom, up to 42 GB.').includes('42'))
     assert.notEqual(backendText('Custom, up to 42 GB.'), 'Custom, up to 42 GB.')
+    for (const [sample, template] of [
+      ['AOC 24G2 runs at 60 Hz, but 144 Hz is available at this resolution. Choose it in Windows display settings for smoother motion.',
+        '{0} runs at {1} Hz, but {2} Hz is available at this resolution. Choose it in Windows display settings for smoother motion.'],
+      ['AOC 24G2 runs at 60 Hz.', '{0} runs at {1} Hz.'],
+    ]) assert.equal(backendText(sample), t(template, 'AOC 24G2', '60', '144'), code + ' ' + template)
     assert.notEqual(backendText('The cache folder does not exist yet. Prepare shaders first.'), 'The cache folder does not exist yet. Prepare shaders first.')
     assert.notEqual(backendText('The game could not read packs.rpf. Verify your game files and try again.'), 'The game could not read packs.rpf. Verify your game files and try again.')
     assert.equal(backendText('untouched diagnostic 0x1234'), 'untouched diagnostic 0x1234')
@@ -534,6 +694,17 @@ test('key capture distinguishes numpad digits and respects layout letters', () =
     ['Digit8', '8', '8'], ['Digit2', 'é', '2'], ['KeyQ', 'a', 'A'], ['KeyA', 'Q', 'Q'],
     ['KeyW', 'ц', 'W'], ['NumpadEnter', 'Enter', 'Enter'],
   ]) assert.equal(token({ code, key }), expected, code)
+})
+
+test('Apply all leaves links, Windows pages and file removal to their own buttons', () => {
+  const file = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
+  const bulk = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'isBulkSetupFix')
+  const isBulkSetupFix = runInNewContext(ts.transpileModule(bulk.getText(file) + '\nisBulkSetupFix', {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText)
+  for (const id of ['gpu', 'driver', 'shaders', 'refresh']) assert.equal(isBulkSetupFix({ id, fix: 'Fix' }), false, id)
+  for (const id of ['pagefile', 'hags', 'gpupref', 'nvprofile', 'preset']) assert.equal(isBulkSetupFix({ id, fix: 'Fix' }), true, id)
+  assert.equal(isBulkSetupFix({ id: 'pagefile', fix: null }), false)
 })
 
 test('Absinth renames the product, but not paths, VODKA credits or other projects', async () => {

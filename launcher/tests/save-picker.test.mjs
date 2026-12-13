@@ -21,7 +21,7 @@ function fixture() {
   const requests = []
   const state = {
     config: { paths: { dataDir: 'A' }, launch: {} }, tab: 'Setup', requests,
-    setupLoading: false, setupBusy: null, setupResults: {}, saveSources: [automatic],
+    setupLoading: false, setupRerun: false, setupBusy: null, setupResults: {}, saveSources: [automatic],
     savesExtra: null, saveSourcesRequest: 0, saveSourcesNotice: undefined, notice: undefined,
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, pathStates: { cacheDir: { state: 'ok' } },
     settingsRequest: 0, pathFields: [], icons: {},

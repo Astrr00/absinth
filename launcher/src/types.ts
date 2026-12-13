@@ -69,6 +69,9 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  playAfterShaders: boolean
+  /** Settings -> Advanced -> Environment variables, one KEY=VALUE line each, comments kept. */
+  customEnv: string[]
 }
 
 export interface Theme {
@@ -76,11 +79,16 @@ export interface Theme {
   colors: Values
 }
 
+export interface WindowState {
+  maximized: boolean
+}
+
 export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
   language: Language
+  window: WindowState
 }
 
 export interface Definition {
@@ -124,12 +132,24 @@ export interface UpdateProgress {
   total: number | null
 }
 
+/** The primary display, where the game opens (`hardware::DisplayInfo`). */
+export interface DisplayInfo {
+  name: string
+  width: number
+  height: number
+  refreshHz: number
+  /** Highest progressive refresh rate at the current resolution, never below `refreshHz`. */
+  maxRefreshHz: number
+}
+
 export interface Hardware {
   gpu: string | null
   vendorId: number | null
   vramBytes: number | null
   logicalCores: number
   os: string
+  /** Null when Windows does not report it (remote session, no real refresh rate) and off Windows. */
+  display: DisplayInfo | null
 }
 
 export interface ProcessStatus {

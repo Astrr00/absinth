@@ -113,6 +113,11 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    /// Start the game when a shader preparation started in the launcher succeeds (the frontend starts it).
+    pub play_after_shaders: bool,
+    /// Custom environment variables (Settings -> Advanced), one `KEY=VALUE` line each, as typed:
+    /// `#` comments and blank lines are kept. Checked by [`custom_env`].
+    pub custom_env: Vec<String>,
 }
 
 impl Default for LaunchOptions {
@@ -152,6 +157,8 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
+            play_after_shaders: false,
+            custom_env: Vec::new(),
         }
     }
 }
@@ -200,6 +207,13 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
     "pl-PL", "ko-KR", "zh-CN", "zh-TW",
 ];
 
+/// The launcher window as it was last left (#1150). The frontend saves it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct WindowState {
+    pub maximized: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
@@ -208,6 +222,7 @@ pub struct Config {
     pub theme: Theme,
     #[serde(default = "default_language")]
     pub language: String,
+    pub window: WindowState,
 }
 
 impl Default for Config {
@@ -217,8 +232,158 @@ impl Default for Config {
             launch: LaunchOptions::default(),
             theme: Theme::default(),
             language: default_language(),
+            window: WindowState::default(),
         }
     }
+}
+
+/// Reads the saved window state before the window exists. Unlike [`Config::load`] it never
+/// migrates or rewrites the file, and anything unreadable means a normal window.
+pub fn saved_maximized(base: &Path) -> bool {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Saved {
+        window: WindowState,
+    }
+    fs::read(base.join("launcher-config.json"))
+        .ok()
+        .and_then(|bytes| {
+            let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            serde_json::from_slice::<Saved>(json).ok()
+        })
+        .is_some_and(|saved| saved.window.maximized)
+}
+
+/// Saves the window state alone (#1150), onto the file as it is now. The frontend's copy of the
+/// other settings can be older than the file (a second launcher) or the defaults (a file that
+/// did not load), so it is never written for this. A missing file starts from the first-run
+/// defaults, which [`Config::load`] returns for it. A file that does not read, parse or validate
+/// is left as it is: like [`saved_maximized`], this never migrates or repairs it.
+pub fn save_window_state(base: &Path, maximized: bool) -> Result<()> {
+    let mut config = match fs::read(base.join("launcher-config.json")) {
+        Ok(bytes) => {
+            let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            let Ok(config) = serde_json::from_slice::<Config>(json) else {
+                return Ok(());
+            };
+            config
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::initial(base),
+        Err(_) => return Ok(()),
+    };
+    if config.window.maximized == maximized || config.validate().is_err() {
+        return Ok(());
+    }
+    config.window.maximized = maximized;
+    config.save(base)
+}
+
+/// The launcher sets these to read the game's progress output, so the custom list cannot.
+pub const RESERVED_ENV_KEYS: &[&str] = &["LARP_LOG", "NO_COLOR"];
+
+/// The launcher sets these from its own folder and file settings (`process::prepare_command`)
+/// and shows and edits what they point to: settings.ini, saves, the crash log, key bindings,
+/// mods. A custom value would make the game use other files, so the custom list cannot set them.
+pub const PATH_ENV_KEYS: &[&str] = &[
+    "LARP_GAME_DIR",
+    "LARP_DATA_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_SHADER_REPLACE",
+    "LARP_MNK_BINDINGS",
+    "LARP_MODS_DIR",
+];
+
+/// Checks the custom environment lines and returns their `(name, value)` pairs in order.
+/// Blank lines and lines starting with `#` are skipped. Every other line must be `KEY=VALUE`
+/// with a name of ASCII letters, digits and `_` that does not start with a digit. Names are
+/// compared without case, as Windows does, so each may appear once. No line may hold a line
+/// break. The frontend checks the same rules in `customEnv.ts`.
+pub fn custom_env(lines: &[String]) -> Result<Vec<(&str, &str)>> {
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        match env_line(line, &pairs) {
+            Ok(pair) => pairs.extend(pair),
+            Err(problem) => anyhow::bail!("Environment variables, line {}: {problem}", index + 1),
+        }
+    }
+    Ok(pairs)
+}
+
+fn env_line<'a>(
+    line: &'a str,
+    earlier: &[(&str, &str)],
+) -> Result<Option<(&'a str, &'a str)>, String> {
+    let line = line.trim_ascii();
+    // The text box shows a line break as two lines, which would not run as shown.
+    if line.contains(['\r', '\n']) {
+        return Err("use one KEY=VALUE per line".into());
+    }
+    if line.is_empty() || line.starts_with('#') {
+        return Ok(None);
+    }
+    let Some((key, value)) = line.split_once('=') else {
+        return Err("use KEY=VALUE".into());
+    };
+    let (key, value) = (key.trim_ascii(), value.trim_ascii());
+    if key.is_empty() {
+        return Err("use KEY=VALUE".into());
+    }
+    if value.contains('\0') {
+        return Err("values cannot contain NUL characters".into());
+    }
+    let mut bytes = key.bytes();
+    let valid = bytes
+        .next()
+        .is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
+        && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric());
+    if !valid {
+        return Err(format!("{key} is not a valid name"));
+    }
+    if RESERVED_ENV_KEYS
+        .iter()
+        .any(|reserved| key.eq_ignore_ascii_case(reserved))
+    {
+        return Err(format!("{key} cannot be changed because the launcher needs it to read the game's progress"));
+    }
+    if PATH_ENV_KEYS.iter().any(|path| key.eq_ignore_ascii_case(path)) {
+        return Err(format!("{key} comes from the launcher's own settings and cannot be changed here"));
+    }
+    if earlier.iter().any(|(seen, _)| seen.eq_ignore_ascii_case(key)) {
+        return Err(format!("{key} is set more than once"));
+    }
+    Ok(Some((key, value)))
+}
+
+/// Comments out the lines [`custom_env`] rejects, so a hand-edited list cannot block every save.
+fn comment_out_rejected_env(lines: &mut [String]) -> bool {
+    let mut rejected = Vec::new();
+    {
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            match env_line(line, &pairs) {
+                Ok(pair) => pairs.extend(pair),
+                Err(_) => rejected.push(index),
+            }
+        }
+    }
+    for &index in &rejected {
+        lines[index].insert_str(0, "# ");
+    }
+    !rejected.is_empty()
+}
+
+/// Splits the lines of a hand-edited list that hold line breaks, as the text box shows them
+/// (CRLF, CR and LF each end a line), so each part is checked and run as the line it looks like.
+fn split_env_lines(lines: &mut Vec<String>) -> bool {
+    if !lines.iter().any(|line| line.contains(['\r', '\n'])) {
+        return false;
+    }
+    let mut split = Vec::with_capacity(lines.len());
+    for line in lines.iter() {
+        split.extend(line.replace("\r\n", "\n").split(['\r', '\n']).map(str::to_owned));
+    }
+    *lines = split;
+    true
 }
 
 impl Config {
@@ -315,6 +480,12 @@ impl Config {
                     config.launch.game_language = "auto".into();
                     dirty = true;
                 }
+                if split_env_lines(&mut config.launch.custom_env) {
+                    dirty = true;
+                }
+                if comment_out_rejected_env(&mut config.launch.custom_env) {
+                    dirty = true;
+                }
                 if dirty {
                     let _ = config.save(base);
                 }
@@ -408,6 +579,7 @@ impl Config {
                 .is_none_or(|amount| amount <= (u64::MAX >> 30)),
             "DirectStorage cache cap is too large"
         );
+        custom_env(&options.custom_env)?;
         ensure!(
             matches!(
                 self.theme.preset.as_str(),
@@ -762,5 +934,239 @@ mod tests {
             None,
             "an unset directory never resolves against the working directory"
         );
+    }
+
+    #[test]
+    fn saved_maximized_reads_only_the_window_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        assert!(!saved_maximized(dir.path()), "no config opens a normal window");
+        for (json, expected) in [
+            ("{}", false),
+            (r#"{"window":{}}"#, false),
+            (r#"{"window":{"maximized":false}}"#, false),
+            (r#"{"window":{"maximized":true}}"#, true),
+            ("\u{feff}{\"window\":{\"maximized\":true}}", true),
+            // Other fields, even ones Config::load would fix, are left to Config::load.
+            (r#"{"language":"unknown","launch":{"rt":"off"},"window":{"maximized":true}}"#, true),
+            (r#"{"window":{"maximized":"yes"}}"#, false),
+            ("not json", false),
+        ] {
+            fs::write(&path, json).unwrap();
+            assert_eq!(saved_maximized(dir.path()), expected, "{json}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), json, "the file is never rewritten");
+        }
+    }
+
+    #[test]
+    fn save_window_state_changes_only_the_flag_of_the_file_as_it_is_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        // What another launcher saved after this one started: only the file counts.
+        let mut config = Config::default();
+        config.language = "de".into();
+        config.launch.console = "series-x".into();
+        config.launch.play_after_shaders = true;
+        config.launch.custom_env = vec!["# overlay".into(), "DXVK_HUD=fps".into()];
+        config.theme.preset = "paper".into();
+        config.save(dir.path()).unwrap();
+        save_window_state(dir.path(), true).unwrap();
+        config.window.maximized = true;
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+        save_window_state(dir.path(), false).unwrap();
+        config.window.maximized = false;
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+
+        // A byte order mark is read like Config::load reads it. Nothing is migrated: the
+        // legacy ray tracing value stays for Config::load to fix.
+        fs::write(&path, "\u{feff}{\"language\":\"fr\",\"launch\":{\"rt\":\"off\"}}").unwrap();
+        save_window_state(dir.path(), true).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["window"], serde_json::json!({ "maximized": true }));
+        assert_eq!(saved["language"], "fr");
+        assert_eq!(saved["launch"]["rt"], "off");
+
+        // The same flag again leaves the file as it is.
+        let json = r#"{"language":"it","window":{"maximized":true}}"#;
+        fs::write(&path, json).unwrap();
+        save_window_state(dir.path(), true).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), json);
+    }
+
+    #[test]
+    fn save_window_state_creates_a_missing_file_from_the_first_run_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        save_window_state(dir.path(), false).unwrap();
+        assert!(!path.exists(), "a normal window is the default and needs no file");
+        save_window_state(dir.path(), true).unwrap();
+        let mut expected = Config::initial(dir.path());
+        expected.window.maximized = true;
+        assert_eq!(Config::load(dir.path()).unwrap(), expected);
+        assert!(saved_maximized(dir.path()));
+    }
+
+    #[test]
+    fn save_window_state_leaves_an_unreadable_or_invalid_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        for json in [
+            "not json",
+            r#"{"language":5,"window":{"maximized":false}}"#,
+            r#"{"window":{"maximized":"no"}}"#,
+            // Valid JSON that Config::validate rejects, some of which Config::load would fix.
+            r#"{"launch":{"console":"ps5"}}"#,
+            r#"{"language":"xx"}"#,
+            r#"{"launch":{"subrenderWorkers":3}}"#,
+            r#"{"launch":{"customEnv":["LARP_LOG=trace"]}}"#,
+            r#"{"theme":{"preset":"neon"}}"#,
+        ] {
+            fs::write(&path, json).unwrap();
+            save_window_state(dir.path(), true).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), json, "{json}");
+        }
+    }
+
+    #[test]
+    fn old_configs_load_without_window_autoplay_or_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        fs::write(&path, r#"{"language":"de","launch":{"console":"series-x","prepareMode":"fast"}}"#).unwrap();
+        let mut config = Config::load(dir.path()).unwrap();
+        assert!(!config.window.maximized);
+        assert!(!config.launch.play_after_shaders);
+        assert!(config.launch.custom_env.is_empty());
+        assert_eq!(config.launch.prepare_mode, "fast");
+        config.validate().unwrap();
+        config.window.maximized = true;
+        config.save(dir.path()).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["window"], serde_json::json!({ "maximized": true }));
+        assert_eq!(saved["launch"]["playAfterShaders"], false);
+        assert_eq!(saved["launch"]["customEnv"], serde_json::json!([]));
+        assert!(saved_maximized(dir.path()));
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+    }
+
+    #[test]
+    fn custom_env_keeps_order_skips_comments_and_rejects_bad_lines() {
+        let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let accepted = lines("# overlay\n\n  DXVK_HUD = fps,frametimes \n_PRIVATE=\nLARP_RT=off\nPATH_EXTRA=C:\\Tools;D:\\a=b");
+        assert_eq!(
+            custom_env(&accepted).unwrap(),
+            [
+                ("DXVK_HUD", "fps,frametimes"),
+                ("_PRIVATE", ""),
+                ("LARP_RT", "off"),
+                ("PATH_EXTRA", "C:\\Tools;D:\\a=b"),
+            ]
+        );
+        assert!(custom_env(&[]).unwrap().is_empty());
+        // The same lines as the frontend's tests, with the line each problem is reported on.
+        for (text, problem) in [
+            ("FOO", "line 1: use KEY=VALUE"),
+            ("# fine\n=value", "line 2: use KEY=VALUE"),
+            ("1ST=x", "line 1: 1ST is not a valid name"),
+            ("MY VAR=x", "line 1: MY VAR is not a valid name"),
+            ("FÖÖ=x", "line 1: FÖÖ is not a valid name"),
+            ("NUL=a\0b", "line 1: values cannot contain NUL characters"),
+            ("larp_log=debug", "line 1: larp_log cannot be changed"),
+            ("NO_COLOR=0", "line 1: NO_COLOR cannot be changed"),
+            ("# fine\nlarp_data_dir=x", "line 2: larp_data_dir comes from the launcher's"),
+            ("Foo=1\nBAR=2\nFOO=3", "line 3: FOO is set more than once"),
+        ] {
+            let error = custom_env(&lines(text)).unwrap_err().to_string();
+            assert!(error.starts_with("Environment variables, line "), "{error}");
+            assert!(error.contains(problem), "{text:?}: {error}");
+        }
+        // The folders and files the launcher sets from its own settings, in any case.
+        for key in PATH_ENV_KEYS {
+            for name in [key.to_string(), key.to_ascii_lowercase()] {
+                let error = custom_env(&[format!("{name}=C:\\Other")]).unwrap_err().to_string();
+                let expected = format!("line 1: {name} comes from the launcher's own settings");
+                assert!(error.contains(&expected), "{error}");
+            }
+        }
+        // A saved line with a line break inside, which the text box would show as two lines,
+        // comments included. Line breaks around a line are whitespace, as in the frontend.
+        for line in ["FOO=a\rb", "FOO=a\nb", "FOO=1\r\nBAR=2", "# note\nFOO=1", "\n# x\rFOO=1\n"] {
+            let error = custom_env(&["DXVK_HUD=fps".into(), line.into()]).unwrap_err().to_string();
+            assert!(error.contains("line 2: use one KEY=VALUE per line"), "{line:?}: {error}");
+        }
+        assert_eq!(
+            custom_env(&["\r\nFOO=1\r\n".into(), "\n# note\n".into()]).unwrap(),
+            [("FOO", "1")]
+        );
+    }
+
+    #[test]
+    fn custom_env_round_trips_comments_and_blocks_invalid_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.launch.play_after_shaders = true;
+        config.launch.custom_env = vec!["# overlay".into(), String::new(), "DXVK_HUD=fps".into()];
+        config.save(dir.path()).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("launcher-config.json")).unwrap()).unwrap();
+        assert_eq!(saved["launch"]["customEnv"], serde_json::json!(["# overlay", "", "DXVK_HUD=fps"]));
+        assert_eq!(saved["launch"]["playAfterShaders"], true);
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+        config.launch.custom_env.push("dxvk_hud=full".into());
+        assert!(config.save(dir.path()).is_err());
+        assert_eq!(Config::load(dir.path()).unwrap().launch.custom_env.len(), 3);
+    }
+
+    #[test]
+    fn load_comments_out_environment_lines_that_would_block_every_save() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            r##"{"launch":{"customEnv":["DXVK_HUD=fps","LARP_LOG=trace","dxvk_hud=full","oops","# note"]}}"##,
+        )
+        .unwrap();
+        let config = Config::load(dir.path()).unwrap();
+        assert_eq!(
+            config.launch.custom_env,
+            ["DXVK_HUD=fps", "# LARP_LOG=trace", "# dxvk_hud=full", "# oops", "# note"]
+        );
+        assert_eq!(custom_env(&config.launch.custom_env).unwrap(), [("DXVK_HUD", "fps")]);
+        config.validate().unwrap();
+        // The fixed list was saved, so loading again changes nothing.
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+    }
+
+    #[test]
+    fn load_splits_hand_edited_lines_at_line_breaks_before_checking_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        fs::write(
+            &path,
+            r##"{"launch":{"customEnv":["DXVK_HUD=fps\nLARP_DATA_DIR=D:\\Other","# note\r\nFOO=1","BAR=2\rBAZ=3","QUX=4\n"]}}"##,
+        )
+        .unwrap();
+        let config = Config::load(dir.path()).unwrap();
+        // Each part is the line the text box shows, checked on its own: the hidden variable
+        // after the comment runs, and the data folder is commented out.
+        assert_eq!(
+            config.launch.custom_env,
+            [
+                "DXVK_HUD=fps",
+                "# LARP_DATA_DIR=D:\\Other",
+                "# note",
+                "FOO=1",
+                "BAR=2",
+                "BAZ=3",
+                "QUX=4",
+                "",
+            ]
+        );
+        assert_eq!(
+            custom_env(&config.launch.custom_env).unwrap(),
+            [("DXVK_HUD", "fps"), ("FOO", "1"), ("BAR", "2"), ("BAZ", "3"), ("QUX", "4")]
+        );
+        config.validate().unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["launch"]["customEnv"], serde_json::json!(config.launch.custom_env));
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
     }
 }

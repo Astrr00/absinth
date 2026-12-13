@@ -40,6 +40,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
 use crate::host::{HostList, host};
+use crate::pipeline::host::FirstBind;
 
 // Build once when compiling the clamp. The shader writes exactly the records
 // draw.rs executes, with the same group bases and scratch stride.
@@ -363,6 +364,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// Translating threads bind it: its first bind by one list alone, as for
+    /// the title's pipelines.
+    first_bind: FirstBind,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -446,7 +450,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
             },
             ..Default::default()
         })?;
-        Ok(Clamp { root, pso })
+        Ok(Clamp { root, pso, first_bind: FirstBind::default() })
     }
 }
 
@@ -801,7 +805,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     unsafe {
         let l = &list.list;
         l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
+        c.first_bind.pass(|| l.SetPipelineState(&c.pso));
         l.SetComputeRootUnorderedAccessView(4, budget);
         l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, src_gpu);
@@ -931,7 +935,7 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             }
             if !bound {
                 l.SetComputeRootSignature(&c.root);
-                l.SetPipelineState(&c.pso);
+                c.first_bind.pass(|| l.SetPipelineState(&c.pso));
                 l.SetComputeRootUnorderedAccessView(4, budget);
                 bound = true;
             }

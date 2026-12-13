@@ -95,9 +95,13 @@ Choose **Performance overlay size** in **Graphics** or **F10 → Picture** to re
 
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
+**Graphics**, **Upscaling & Frame Gen** and the quick settings on **Play** warn when frame generation outputs more frames than your main display's refresh rate (FPS cap × factor; Auto counts as 30). The factor counts only frames that will be generated: it follows the frame generator, your card and the runtimes whose files **Runtimes** finds, even with a hash mismatch, because the game loads those too (without Streamline, for example, Auto falls back to FSR at 2×). The warning offers the largest factor that fits, else an FPS cap of 30, 40 or 60, else turning frame generation off. When your display supports a faster refresh rate at its resolution, the warning names it, and **Open display settings** opens the Windows page where you choose it. Presets that turn on 2× frame generation also lower the FPS cap to 40 or 30 where that keeps the frames within your display's refresh rate.
+
+Separately, whenever frame generation is on with less than 9 GB of video memory at an output of 3440×1440 pixels or more (about 5 megapixels; it is a pixel count, so 3840×1080 does not count), these pages warn that it can overflow video memory and recommend frame generation off, Ultra Performance and a 30 FPS cap. That warning replaces the refresh rate one. When frame generation also outputs more frames than your display's refresh rate and the display supports a faster one, the warning still names it, with **Open display settings**. With that little video memory at such an output, the launcher also stops suggesting presets that turn frame generation on, even while it is off. Nothing changes until you select a button.
+
 ### PC Setup
 
-The launcher's **PC Setup** page checks the usual causes of crashes and low frame rates: pagefile, NVIDIA shader cache profile, which GPU runs `absinth.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up Absinth's own saves first.
+The launcher's **PC Setup** page checks the usual causes of crashes and low frame rates: pagefile, NVIDIA shader cache profile, which GPU runs `absinth.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, your main display's refresh rate, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). When your main display runs below a clearly faster refresh rate it supports at its resolution, **Open display settings** opens the Windows display settings so you can choose it there; **Apply all recommended** leaves that change to you. Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up Absinth's own saves first.
 
 ### Mods
 
@@ -200,6 +204,8 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
 
 Choose **Settings → Advanced → Shader preparation**. **Full** is the launcher default. **Balanced** prepares compute shaders and graphics shaders used in previous draws. **Fast** translates shaders without preparing pipelines. On the command line, use `--prepare-mode full`, `--prepare-mode balanced` or `--prepare-mode fast`. The CLI defaults to Fast. The existing `--pipelines` flag selects Full and cannot be combined with `--prepare-mode`.
 
+Turn on **Play after preparing shaders** below it, or in the shader progress box, to start the game as soon as a preparation started in the launcher finishes without errors. A cancelled or failed preparation never starts the game. Neither does a preparation during which a PC Setup action is used or an update installs.
+
 ## Diagnosing long frames
 
 For a repeatable GPU crash, enable **Settings → Advanced → GPU crash details** before launching again. This adds diagnostic overhead. Turn it off after collecting the log. Command-line users can set `LARP_D3D12_DRED=hw` for hardware breadcrumbs on supported devices.
@@ -210,7 +216,7 @@ The log reports frame intervals of 65 ms or more after startup. Search for `hitc
 
 Each hitch report shows the time and volume of data copied from the game's memory during preparation (`copies_ms`, `copies_mb`). `copyback_ms` measures time spent comparing and copying results back, and `copyback_mb` counts the data that changed. Both pairs measure activity between consecutive presents. Worker activity can cross frame boundaries, so compare several reports from the same view before attributing a slowdown to copying or streaming.
 
-Optional environment variables for troubleshooting are listed below. Restart the game after changing one.
+Optional environment variables for troubleshooting are listed below. Restart the game after changing one. In the launcher, enter them in **Settings → Advanced → Environment variables**, one `KEY=VALUE` per line (lines starting with `#` are ignored). They apply to Play and Prepare Shaders and override the launcher's own settings. `LARP_LOG` and `NO_COLOR` are reserved for the launcher. So are `LARP_GAME_DIR`, `LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_SHADER_REPLACE`, `LARP_MNK_BINDINGS` and `LARP_MODS_DIR`, which it sets from its own folder and file settings.
 
 | Variable | Effect |
 | --- | --- |
@@ -218,10 +224,12 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
+| `LARP_TITLE_PRIORITY_MAX=off` | Leave the game's thread priority requests unclamped. By default, they are capped at above normal on CPUs with up to 16 threads, and on any CPU when the game's threads are limited to 12 or fewer processors. Time-critical requests are never capped. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
 | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
+| `LARP_PSO_FIRST_BIND_GATE=0` | Let translator threads bind a new pipeline at the same time instead of one after another. By default, one thread binds a pipeline the first time while the others wait, which avoids a crash in NVIDIA's driver at a pipeline's first use. |
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
 | `LARP_DLSS_KEEP_SR=0` | Release Super Resolution while Ray Reconstruction is active to conserve VRAM. A transition can take longer. |
 

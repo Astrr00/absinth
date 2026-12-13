@@ -53,10 +53,7 @@ struct Bootstrap {
 
 #[tauri::command]
 fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
-    let (config, notice) = match Config::load(&state.base) {
-        Ok(config) => (config, None),
-        Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
-    };
+    let (config, notice) = startup_config(&state.base);
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
         system_language: config::system_language(),
@@ -69,9 +66,46 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     }
 }
 
-#[tauri::command]
+/// The saved config, or the first-run defaults and the reason when it does not load.
+fn startup_config(base: &Path) -> (Config, Option<String>) {
+    match Config::load(base) {
+        Ok(config) => (config, None),
+        Err(error) => {
+            let mut config = Config::initial(base);
+            // The window was built from the file's flag (`setup`): the same flag here leaves
+            // the frontend no change to save at startup.
+            config.window.maximized = config::saved_maximized(base);
+            (config, Some(format!("{error:#}")))
+        }
+    }
+}
+
+#[test]
+fn a_config_that_does_not_load_keeps_the_window_it_opened_with() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("launcher-config.json");
+    for (json, maximized) in [
+        (r#"{"language":5,"window":{"maximized":true}}"#, true),
+        (r#"{"language":5}"#, false),
+    ] {
+        fs::write(&path, json).unwrap();
+        let (config, notice) = startup_config(temp.path());
+        assert!(notice.is_some(), "{json}");
+        assert_eq!(config.window.maximized, maximized, "{json}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), json, "nothing is saved at startup");
+    }
+}
+
+// Off the main thread: DXGI and the display modes take a moment to read.
+#[tauri::command(async)]
 fn hardware_info() -> hardware::Hardware {
-    hardware::detect()
+    hardware::detect().with_display()
+}
+
+/// The primary display alone, read again when the window gets the focus.
+#[tauri::command(async)]
+fn display_info() -> Option<hardware::DisplayInfo> {
+    hardware::primary_display().map(|monitor| monitor.info())
 }
 
 #[tauri::command]
@@ -122,6 +156,14 @@ fn updater_drains_saves_rejects_late_writes_and_reopens_only_on_failure() {
 fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
     let _lock = settings_write(&state.settings_io)?;
     reply(config.save(&state.base))
+}
+
+/// Saves only the window flag, onto the file as it is now (#1150), never the frontend's copy of
+/// the other settings: see [`config::save_window_state`].
+#[tauri::command]
+fn save_window_state(state: State<'_, Launcher>, maximized: bool) -> Reply<()> {
+    let _lock = settings_write(&state.settings_io)?;
+    reply(config::save_window_state(&state.base, maximized))
 }
 
 #[tauri::command]
@@ -295,12 +337,14 @@ async fn install_update(
     .map_err(|error| error.to_string())?
 }
 
-/// Community links the launcher may open. Only these fixed URLs are accepted.
+/// Community links the launcher may open, plus the driver download and the
+/// Windows display settings page for PC Setup. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("fluxer", "https://fluxer.gg/KWtkSeP9"),
     ("kofi", "https://ko-fi.com/skuza"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
+    ("display-settings", "ms-settings:display-advanced"),
 ];
 
 /// The folder `vodka.exe` runs from (its runtimes, the MFG ini), or the
@@ -505,6 +549,8 @@ fn main() {
             };
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
+            // Read before the window exists, so a maximized window never flashes at its normal size (#1150).
+            let maximized = config::saved_maximized(&base);
             app.manage(Launcher {
                 base,
                 operations: Arc::default(),
@@ -514,6 +560,7 @@ fn main() {
             let window = &app.config().app.windows[0];
             let result = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .data_directory(webview_data)
+                .maximized(maximized)
                 .build();
             #[cfg(windows)]
             if let Err(error) = &result {
@@ -534,8 +581,10 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             hardware_info,
+            display_info,
             check_path,
             save_config,
+            save_window_state,
             load_settings,
             save_settings,
             load_bindings,
