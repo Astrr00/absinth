@@ -323,18 +323,34 @@ const COMPACT_SLACK_BLOCKS: u64 = 3;
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
-    block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
+    let [count, pooled] = pool_blocks()?;
+    let [all, _] = bytes()?;
+    Some([count, pooled, all])
 }
 
-/// Same pass, including allocated bytes for compaction.
-pub(crate) fn block_usage() -> Option<[u64; 4]> {
+fn pool_blocks() -> Option<[u64; 2]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
+    let (mut count, mut pooled) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe {
-        larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled);
-        larp_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
+    unsafe { larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled) };
+    Some([count, pooled])
+}
+
+/// Only compaction calls this. Even all heaps together must have three
+/// blocks free before it is worth walking the individual pools.
+pub(crate) fn block_usage() -> Option<[u64; 4]> {
+    compaction_usage(bytes()?, block(), pool_blocks)
+}
+
+fn compaction_usage(
+    [all, taken]: [u64; 2],
+    block: u64,
+    pools: impl FnOnce() -> Option<[u64; 2]>,
+) -> Option<[u64; 4]> {
+    if block == 0 || all.saturating_sub(taken) < block * COMPACT_SLACK_BLOCKS {
+        return None;
     }
+    let [count, pooled] = pools()?;
     Some([count, pooled, all, taken])
 }
 
@@ -383,6 +399,21 @@ mod tests {
             let mut other = base;
             change(&mut other);
             assert!(!equal(&base, &other), "field {i}");
+        }
+    }
+
+    #[test]
+    fn compaction_skips_pool_walks_below_the_slack_floor() {
+        let b = BLOCK_COMPACT;
+        let skip = || panic!("too little space to justify walking the pools");
+        assert_eq!(compaction_usage([20 * b, 17 * b + 1], b, skip), None);
+        assert_eq!(compaction_usage([20 * b, 21 * b], b, skip), None);
+        for blocks in [12, 13] {
+            let usage = compaction_usage([20 * b, 17 * b], b, || Some([blocks, blocks * b]));
+            let [_, pooled, all, taken] = usage.unwrap();
+            let pooled_taken = taken.saturating_sub(all.saturating_sub(pooled));
+            assert_eq!(compaction_wanted(pooled, pooled_taken, b, false), blocks == 12);
+            assert!(compaction_wanted(pooled, pooled_taken, b, true));
         }
     }
 

@@ -112,6 +112,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DISCORD_RPC",
     "LARP_DISCORD_APP_ID",
     "LARP_VSYNC",
+    "LARP_DISPLAY_SYNC",
     "LARP_NO_TEARING",
     "LARP_PERF_OVERLAY",
     "LARP_PERF_OVERLAY_POS",
@@ -121,6 +122,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MONITOR",
     "LARP_PHOTO_EXPORT",
     "LARP_DLSS_PRESET",
+    "LARP_FRAME_GENERATION_UI",
+    "LARP_MIP_BIAS",
+    "LARP_UPSCALER_SCALE",
+    "LARP_LENS_FLARES",
     "LARP_XESS_FG",
     // Input and prompts. Keep these exact so an unrelated new switch
     // still participates in the identity by default.
@@ -138,6 +143,12 @@ const RUNTIME_ONLY: &[&str] = &[
     // Store entitlements, the DirectStorage cap and queue/thread layout.
     "LARP_OWNED",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_DSTORAGE_STAGING_MB",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_TEXEVENT_THREADS",
+    "LARP_STREAM_PRESSURE_MARGIN_PCT",
+    "LARP_TITLE_PRIORITY_MIN",
+    "LARP_TITLE_PRIORITY_MAX",
     "LARP_INFLATE_CACHE_MB",
     "LARP_INFLATE_STATS",
     "LARP_ARENA_KEEP",
@@ -733,7 +744,11 @@ mod tests {
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
             "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_DISCORD_RPC", "LARP_DISCORD_APP_ID",
-            "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
+            "LARP_VSYNC", "LARP_DISPLAY_SYNC", "LARP_NO_TEARING", "LARP_FRAME_GENERATION_UI",
+            "LARP_MIP_BIAS", "LARP_UPSCALER_SCALE", "LARP_LENS_FLARES",
+            "LARP_STREAM_PRESSURE_MARGIN_PCT", "LARP_TITLE_PRIORITY_MIN", "LARP_TITLE_PRIORITY_MAX",
+            "LARP_TEXEVENT_THREADS", "LARP_DSTORAGE_STAGING_MB", "LARP_DSTORAGE_WORKERS",
+            "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -751,11 +766,15 @@ mod tests {
             decode(&bytes, &changed.identity())
         };
         for key in [
-            "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PERF_OVERLAY_POS", "LARP_PERF_OVERLAY_OPACITY",
+            "LARP_NO_TEARING", "LARP_DISPLAY_SYNC", "LARP_PERF_OVERLAY", "LARP_PERF_OVERLAY_POS", "LARP_PERF_OVERLAY_OPACITY",
             "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_MONITOR", "LARP_PHOTO_EXPORT", "LARP_DLSS_PRESET",
+            "LARP_FRAME_GENERATION_UI", "LARP_MIP_BIAS", "LARP_UPSCALER_SCALE", "LARP_LENS_FLARES",
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
-            "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
+            "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB",
+            "LARP_DSTORAGE_STAGING_MB", "LARP_DSTORAGE_WORKERS", "LARP_TEXEVENT_THREADS",
+            "LARP_STREAM_PRESSURE_MARGIN_PCT", "LARP_TITLE_PRIORITY_MIN", "LARP_TITLE_PRIORITY_MAX",
+            "LARP_SUBRENDER_WORKERS",
             "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB",
             "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
             "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
@@ -768,7 +787,7 @@ mod tests {
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
         for key in [
-            "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
+            "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_ANISOTROPY", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");

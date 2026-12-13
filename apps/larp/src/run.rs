@@ -292,6 +292,8 @@ pub fn run(
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
+    // SAFETY: the title image is mapped and no title thread runs yet.
+    unsafe { larp_hle::screenfx::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::achievements::install(&hash, image.base(), larp_hle::runtime::title().achievements_file());

@@ -148,12 +148,17 @@ fn pick(index: usize) -> Pick {
     index.checked_sub(1)
 }
 
-/// Hide Native when the active profile, output or backend cannot use it.
-/// Recheck on confirmation too, in case the backend changed while editing.
+/// Hide Native (and custom scales above 77% Ultra Quality) when the active
+/// profile, output or backend cannot use native-budgeted scales. Recheck on
+/// confirmation too, in case the backend changed while editing.
 fn hidden(def: &larp_game::settings::Setting, index: usize) -> bool {
-    matches!(def.target, Target::UpscalerScale)
-        && pick(index).is_some_and(|i| def.choices[i].value == 1.0)
-        && !larp_gpu::dlss::native_available()
+    if def.target != Target::UpscalerScale {
+        return false;
+    }
+    let Some(scale) = super::pick_value(def, pick(index)) else {
+        return false;
+    };
+    !larp_gpu::dlss::native_available() && scale > 0.77 + 1e-6
 }
 
 /// The next choice from `from` by `step` (1 or `n - 1`) of `n`, past those
@@ -544,7 +549,7 @@ fn act_on(s: &mut State, act: u32) {
             fov::adjust(s, o, e, act);
             return;
         }
-        let n = def.choices.len() + 1;
+        let n = super::pick_count(def) + 1;
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some(step_choice(def, e, n - 1, n));
         } else if act & (DOWN | RIGHT) != 0 {
@@ -577,10 +582,15 @@ fn act_on(s: &mut State, act: u32) {
             None => {
                 let opt = &s.opts[o];
                 let current = index(opt.wanted);
-                // A saved Native may have come from a different profile.
+                // A saved Native or >77% scale may have come from a different profile.
                 // Open on the effective choice without overwriting the file.
                 s.menu.edit = Some(if hidden(opt.def, current) {
-                    index(opt.def.choices.iter().position(|c| c.text == "quality"))
+                    let fallback = if super::pick_value(opt.def, opt.wanted).is_some_and(|v| v < 0.98) {
+                        "ultra quality"
+                    } else {
+                        "quality"
+                    };
+                    index(opt.def.choices.iter().position(|c| c.text == fallback))
                 } else {
                     current
                 });
@@ -608,8 +618,8 @@ fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
-    let text = to.map_or("default", |i| def.choices[i].text);
-    if let Err(e) = save_choice(&s.path, &mut s.file, def, text) {
+    let text = super::pick_save_text(def, to);
+    if let Err(e) = save_choice(&s.path, &mut s.file, def, &text) {
         // The FOV slider previews before confirmation. All other choices
         // remain unapplied until the save succeeds, so retry stays possible.
         if def.target == Target::FirstPersonFov {
@@ -624,7 +634,7 @@ fn change(s: &mut State, o: usize, to: Pick) {
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
-            super::ours(def.target, to.map(|i| def.choices[i].value));
+            super::ours(def.target, super::pick_value(def, to));
             if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
                 .to_owned()
         }
@@ -950,7 +960,7 @@ fn show(s: &mut State) {
             (Some((text, _)), Some(var)) => (
                 format!("Fixed by {var}={text} in the environment; the file's value is not used."),
                 Tone::Fixed,
-                if o.def.target == Target::UpscalerScale {
+                if matches!(o.def.target, Target::UpscalerScale | Target::DisplaySync) {
                     super::ours_status(o.def.target)
                 } else {
                     String::new()
@@ -1098,11 +1108,17 @@ mod tests {
     /// panel's rows for it, and each label fits before the value's column.
     #[test]
     fn the_screen_effects_help_fits_the_panel() {
-        for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"] {
+        for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze", "lens_flares"] {
             let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).expect(key);
             let about = wrap(def.about, (COLUMNS - 2) as usize);
             assert!(about.len() <= ABOUT_ROWS, "{key}: {about:?}");
             assert!(def.about.starts_with("Experimental"), "{key}");
+            assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
+        }
+        for key in ["display_sync", "upscaler_mode"] {
+            let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).expect(key);
+            let about = wrap(def.about, (COLUMNS - 2) as usize);
+            assert!(about.len() <= ABOUT_ROWS, "{key}: {about:?}");
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
         }
     }

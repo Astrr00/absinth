@@ -761,6 +761,99 @@ impl Module {
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
         }
+        if crate::emit::by_hash::current_hash() == 0xd4f7_cbbb_f181_e452 {
+            self.road_normal_gradients();
+        }
+    }
+
+    /// The four conditional layers of the road material select between the
+    /// same two parallax-corrected UV pairs. Adjacent pixels can have zero
+    /// weight for different layers. An implicit gradient in such a branch
+    /// can use a missing neighbour, producing isolated steep normals.
+    ///
+    /// Differentiate both pairs at the start of their common join (right after
+    /// its phis, before any discard in the block), then use each layer's
+    /// uniform UV selector for the gradients too. Keep sampling conditional:
+    /// no speculative descriptor reads, extra taps, or changes to mip bias.
+    fn road_normal_gradients(&mut self) {
+        let Some(&sample) = self.func_ids.get("dx.op.sample.f32") else { return };
+        let mut joins = HashMap::new();
+        let mut masks = HashMap::<u32, u32>::new();
+        for (block, b) in self.blocks.iter().enumerate() {
+            for &id in &b.phis {
+                joins.insert(V::Inst(id), block);
+            }
+            for &id in &b.body {
+                if let Op::Extract(V::Inst(value), channel @ 0..=3) = self.insts[id as usize].op {
+                    *masks.entry(value).or_default() |= 1 << channel;
+                }
+            }
+        }
+
+        // Match the RG-only reads (GFX10 image_sample dmask:3). Neither
+        // register numbers nor block indices survive the different backends.
+        let mut sites = Vec::new();
+        for (block, b) in self.blocks.iter().enumerate() {
+            for &id in &b.body {
+                let Op::Call(f, a) = &self.insts[id as usize].op else { continue };
+                if *f != sample || a.len() != 11 || masks.get(&id) != Some(&3) {
+                    continue;
+                }
+                let (Some(&Op::Select(cond, u, s)), Some(&Op::Select(other, v, t))) =
+                    (self.op_of(a[3]), self.op_of(a[4]))
+                else { continue };
+                let uv = [u, v, s, t];
+                let Some(&join) = joins.get(&u) else { continue };
+                if cond == other && uv.iter().all(|x| joins.get(x) == Some(&join)) {
+                    sites.push((block, id, cond, join, uv));
+                }
+            }
+        }
+        let [(.., join, uv), _, _, _] = sites.as_slice() else { return };
+        let (join, uv) = (*join, *uv);
+        let tree = self.dominator_tree();
+        if !sites.iter().all(|&(block, _, _, b, xy)| {
+            b == join && xy == uv && Self::dominates(&tree.idom, join, block) && block != join
+        }) {
+            return;
+        }
+        let (float, int) = (self.float(), self.int(32));
+        let ty = self.func_ty(float, vec![int, float]);
+        let unary = self.function("dx.op.unary.f32", ty, Some(Attr::ReadNone), false);
+        // Place the eight DerivFineX/DerivFineY ops at the start of `join.body`
+        // (right after `join.phis`) so any `dx.op.discard` inside `join` cannot
+        // invalidate helper-lane derivatives.
+        let join_rest = std::mem::take(&mut self.blocks[join].body);
+        let gradients = [85, 86].map(|opcode| {
+            let code = self.i32(opcode);
+            uv.map(|x| self.call(join, unary, vec![code, x]))
+        });
+        self.blocks[join].body.extend(join_rest);
+        let TypeDef::Func(ret, mut params) = self.types[self.funcs[sample as usize].ty.0 as usize].clone() else {
+            unreachable!()
+        };
+        params.extend([float; 6]);
+        let ty = self.func_ty(ret, params);
+        let V::Func(grad) = self.function("dx.op.sampleGrad.f32", ty, Some(Attr::ReadOnly), false) else {
+            unreachable!()
+        };
+        let opcode = self.i32(63);
+        let unused = self.undef(float);
+        for (block, id, cond, _, _) in sites {
+            let pos = self.blocks[block].body.iter().position(|&i| i == id).unwrap();
+            let rest = self.blocks[block].body.split_off(pos);
+            let xy = gradients.map(|[u, v, s, t]| {
+                [self.select(block, cond, u, s), self.select(block, cond, v, t), unused]
+            });
+            self.blocks[block].body.extend(rest);
+            let Op::Call(f, args) = &mut self.insts[id as usize].op else { unreachable!() };
+            *f = grad;
+            args[0] = opcode;
+            args.splice(10..10, xy.into_iter().flatten());
+        }
+        // Rewriting may remove the last call to `dx.op.sample.f32`; drop any
+        // unused declaration so DXIL validation stays valid.
+        self.drop_unused_functions();
     }
 
     fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
@@ -13311,5 +13404,159 @@ mod pr3145_tests {
             .any(|&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.unary.f32" && s.m.int_value(args[0]) == Some(7)));
         assert!(!has_binary_f32, "med3(x, 0.0, 1.0) should collapse all FMin/FMax calls");
         assert!(has_sat, "med3(x, 0.0, 1.0) should fold to Saturate(x)");
+    }
+
+    fn build_road_normal_test_shader(site_count: usize, extra_alpha_extract: bool) -> (crate::emit::shader::Shader, usize, Vec<V>) {
+        let mut s = crate::emit::shader::Shader::new(true);
+        let entry = s.entry;
+        let left = s.m.new_block();
+        let right = s.m.new_block();
+        let join = s.m.new_block();
+        let exit = s.m.new_block();
+
+        let in_f = s.m.global("in_f", s.t.f32, 3);
+        let in_b = s.m.global("in_b", s.t.i1, 3);
+        let out_f = s.m.global("out_f", s.t.f32, 3);
+        let branch = s.m.load(entry, in_b);
+        let tex = s.root_srv_handle(0);
+        let samp = s.root_srv_handle(1);
+        s.m.terminate(entry, Term::CondBr(branch, left, right));
+
+        let l_uv: [V; 4] = std::array::from_fn(|_| s.m.load(left, in_f));
+        s.m.terminate(left, Term::Br(join));
+        let r_uv: [V; 4] = std::array::from_fn(|_| s.m.load(right, in_f));
+        s.m.terminate(right, Term::Br(join));
+
+        let uv: [V; 4] = std::array::from_fn(|k| {
+            let p = s.m.phi(join, s.t.f32);
+            s.m.set_phi(p, vec![(l_uv[k], left), (r_uv[k], right)]);
+            p
+        });
+        // Put a discard in `join` so tests verify derivatives are hoisted BEFORE it.
+        let disc_cond = s.m.load(join, in_b);
+        let _ = s.op(join, "discard", Attr::NoUnwind, s.t.void, 82, &[disc_cond]);
+
+        let undef_f = s.m.undef(s.t.f32);
+        let undef_i = s.m.undef(s.t.i32);
+        let mut samples = Vec::new();
+        let mut cur = join;
+        for idx in 0..site_count {
+            let site_blk = s.m.new_block();
+            let next_blk = if idx + 1 == site_count { exit } else { s.m.new_block() };
+            let gate = s.m.load(cur, in_b);
+            s.m.terminate(cur, Term::CondBr(gate, site_blk, next_blk));
+
+            let cond = s.m.load(site_blk, in_b);
+            let cu = s.m.select(site_blk, cond, uv[0], uv[2]);
+            let cv = s.m.select(site_blk, cond, uv[1], uv[3]);
+            let call = s.op(
+                site_blk,
+                "sample.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                60,
+                &[tex, samp, cu, cv, undef_f, undef_f, undef_i, undef_i, undef_i, undef_f],
+            );
+            let r = s.m.extract(site_blk, call, 0);
+            let g = s.m.extract(site_blk, call, 1);
+            s.m.store(site_blk, out_f, r);
+            s.m.store(site_blk, out_f, g);
+            if extra_alpha_extract && idx == 0 {
+                let a = s.m.extract(site_blk, call, 3);
+                s.m.store(site_blk, out_f, a);
+            }
+            s.m.terminate(site_blk, Term::Br(next_blk));
+            samples.push(call);
+            cur = next_blk;
+        }
+        s.m.terminate(exit, Term::Ret);
+        (s, join, samples)
+    }
+
+    #[test]
+    fn road_normal_gradients_hoists_derivatives_to_join_start_and_cleans_unused_sample() {
+        let (mut s, join, samples) = build_road_normal_test_shader(4, false);
+        {
+            let _hash = crate::emit::by_hash::enter_hash(0xd4f7_cbbb_f181_e452);
+            s.m.optimise(DEAD | FOLD);
+        }
+
+        // All 4 sites were rewritten to sampleGrad.f32 (opcode 63, 17 args).
+        for sample in samples {
+            let args = s
+                .m
+                .call_args(sample, "dx.op.sampleGrad.f32")
+                .expect("road normal sample should become sampleGrad.f32");
+            assert_eq!(args.len(), 17);
+            assert_eq!(s.m.int_value(args[0]), Some(63));
+            assert!(matches!(args[12], V::Const(_)), "unused ddx.z should be undef");
+            assert!(matches!(args[15], V::Const(_)), "unused ddy.z should be undef");
+        }
+
+        // The 8 DerivFineX (85) / DerivFineY (86) ops must sit at the start of
+        // `join.body`, strictly before `dx.op.discard`.
+        let join_body = &s.m.blocks[join].body;
+        assert!(join_body.len() >= 9);
+        let mut fine_x = 0usize;
+        let mut fine_y = 0usize;
+        for &inst in &join_body[..8] {
+            let args = s
+                .m
+                .call_args(V::Inst(inst), "dx.op.unary.f32")
+                .expect("first 8 instructions of join must be DerivFineX/Y");
+            match s.m.int_value(args[0]) {
+                Some(85) => fine_x += 1,
+                Some(86) => fine_y += 1,
+                other => panic!("unexpected unary opcode at join start: {other:?}"),
+            }
+        }
+        assert_eq!((fine_x, fine_y), (4, 4));
+        let discard_pos = join_body
+            .iter()
+            .position(|&id| {
+                matches!(&s.m.insts[id as usize].op, Op::Call(f, _) if s.m.funcs[*f as usize].name == "dx.op.discard")
+            })
+            .expect("discard should remain in join");
+        assert!(discard_pos >= 8, "derivatives must be hoisted before discard");
+
+        // No remaining calls to sample.f32 -> its declaration must be dropped.
+        assert!(
+            !s.m.funcs.iter().any(|f| f.name == "dx.op.sample.f32"),
+            "unused dx.op.sample.f32 declaration must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn road_normal_gradients_ignores_other_hashes_and_mismatched_shapes() {
+        // Different shader hash: untouched.
+        let (mut other, _, samples) = build_road_normal_test_shader(4, false);
+        {
+            let _hash = crate::emit::by_hash::enter_hash(0x1234_5678_9abc_def0);
+            other.m.optimise(DEAD | FOLD);
+        }
+        for sample in samples {
+            assert!(other.m.call_args(sample, "dx.op.sample.f32").is_some());
+            assert!(other.m.call_args(sample, "dx.op.sampleGrad.f32").is_none());
+        }
+
+        // Matching hash but only 3 RG sites: untouched.
+        let (mut three, _, samples3) = build_road_normal_test_shader(3, false);
+        {
+            let _hash = crate::emit::by_hash::enter_hash(0xd4f7_cbbb_f181_e452);
+            three.m.optimise(DEAD | FOLD);
+        }
+        for sample in samples3 {
+            assert!(three.m.call_args(sample, "dx.op.sample.f32").is_some());
+        }
+
+        // Matching hash with 4 sites but site 0 extracts alpha too (mask != 3): untouched.
+        let (mut rgba, _, samples4) = build_road_normal_test_shader(4, true);
+        {
+            let _hash = crate::emit::by_hash::enter_hash(0xd4f7_cbbb_f181_e452);
+            rgba.m.optimise(DEAD | FOLD);
+        }
+        for sample in samples4 {
+            assert!(rgba.m.call_args(sample, "dx.op.sample.f32").is_some());
+        }
     }
 }

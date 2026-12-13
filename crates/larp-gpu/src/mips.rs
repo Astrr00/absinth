@@ -2255,6 +2255,7 @@ fn check_compaction() {
 fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool> {
     match figures {
         Some((used, target)) if always || used > target.saturating_sub(256 << 20) => Some(used > target),
+        Some((used, target)) if crate::cardmem::past_copy_cap(used, target) => Some(false),
         _ if always => Some(false),
         _ => None,
     }

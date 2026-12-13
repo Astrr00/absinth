@@ -13,7 +13,7 @@
 //! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
 //! settings menu, in the middle, shows beside it.
 //!
-//! Hidden, a present reads one atomic here. Shown, each of the title's
+//! Only the full panel samples CPU time inside Present. Each of the title's
 //! frames at the host's present notes its time ([`frame`]), and four times a
 //! second a worker makes and draws the panel from the recorded times, the
 //! frame line's figures ([`second`]), and the system's memory queries.
@@ -73,6 +73,7 @@ pub fn toggle() {
             super::hide_corner();
         }
         Size::Simple | Size::Full => {
+            PRESENT_TIMES.store(0, Ordering::Relaxed);
             super::temps::set_visible(true);
             // Preserve collected frame history when switching Simple -> Full
             // and force an immediate redraw on the next frame.
@@ -86,6 +87,37 @@ pub fn toggle() {
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn full() -> bool {
+    Size::of(toggles()) == Size::Full
+}
+
+// One atomic snapshot per panel refresh (250 ms). Keep actual DXGI
+// calls separate from the pictures added to PRESENTS by SDKs.
+static PRESENT_TIMES: AtomicU64 = AtomicU64::new(0);
+
+fn encode_present_sample(us: u64) -> u64 {
+    (us.min(u64::from(u32::MAX)) << 32) | 1
+}
+
+pub(crate) fn present_time(us: u64) {
+    PRESENT_TIMES.fetch_add(encode_present_sample(us), Ordering::Relaxed);
+}
+
+fn mean_present_ms(sample: u64) -> Option<f64> {
+    let calls = sample as u32;
+    (calls != 0).then(|| (sample >> 32) as f64 / f64::from(calls) / 1000.0)
+}
+
+#[cfg(test)]
+#[test]
+fn present_average_counts_calls_including_submicrosecond_ones_and_clamps_overflow() {
+    assert_eq!(mean_present_ms(0), None);
+    assert_eq!(mean_present_ms((7500 << 32) | 3), Some(2.5));
+    assert_eq!(mean_present_ms(1), Some(0.0));
+    assert_eq!(encode_present_sample(u64::MAX), (u64::from(u32::MAX) << 32) | 1);
+    assert_eq!(encode_present_sample(u64::from(u32::MAX) + 99), (u64::from(u32::MAX) << 32) | 1);
+}
 
 /// A swap chain present was made.
 pub(crate) fn presented() {
@@ -373,6 +405,7 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        present_ms: Option<f64>,
     }
 
     impl Sampler {
@@ -385,6 +418,7 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                present_ms: None,
             }
         }
 
@@ -403,6 +437,7 @@ mod sampler {
             self.times.clone_from(&from.times);
             self.minute.clone_from(&from.minute);
             self.presents.clone_from(&from.presents);
+            self.present_ms = from.present_ms;
         }
     }
 
@@ -569,6 +604,9 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
+        if Size::of(t) == Size::Full {
+            s.present_ms = super::mean_present_ms(super::PRESENT_TIMES.swap(0, Ordering::Relaxed));
+        }
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
@@ -804,6 +842,10 @@ mod sampler {
                     rows.push(line(label, "-", Tone::Dim));
                 }
             }
+            rows.push(line("Sync", crate::display_sync::panel_label(), Tone::Value));
+            if let Some(ms) = self.present_ms {
+                rows.push(line("Present CPU", format!("{ms:.2} ms"), Tone::Value));
+            }
             // The card's last second, from the frame line.
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             if !busy.is_nan() {
@@ -995,6 +1037,50 @@ mod sampler {
                 .find(|r| r.spans.first().is_some_and(|s| s.text == "Temp"))
                 .expect("Temp row present in Full mode");
             assert_eq!(row.spans[1].text, "GPU 71C");
+        }
+
+        #[test]
+        fn sync_and_present_cpu_rows_show_in_full_mode_only_and_fit_columns() {
+            use super::super::super::temps::Readings;
+
+            let mut s_simple = Sampler::new(Size::Simple as u32, Instant::now());
+            s_simple.present_ms = Some(1.25);
+            let simple_panel = s_simple.panel_with_temps(Readings::default());
+            assert!(simple_panel.rows.iter().all(|r| !matches!(
+                r.spans.first().map(|s| s.text.as_str()),
+                Some("Sync" | "Present CPU")
+            )));
+
+            let mut s_full = Sampler::new(Size::Full as u32, Instant::now());
+            s_full.present_ms = Some(1.25);
+            let full_panel = s_full.panel_with_temps(Readings { gpu_c: Some(65), cpu_c: Some(59) });
+            let sync_idx = full_panel
+                .rows
+                .iter()
+                .position(|r| r.spans.first().is_some_and(|s| s.text == "Sync"))
+                .expect("Sync row present in Full mode");
+            let present_idx = full_panel
+                .rows
+                .iter()
+                .position(|r| r.spans.first().is_some_and(|s| s.text == "Present CPU"))
+                .expect("Present CPU row present in Full mode");
+            let temp_idx = full_panel
+                .rows
+                .iter()
+                .position(|r| r.spans.first().is_some_and(|s| s.text == "Temp"))
+                .expect("Temp row preserved in Full mode");
+            assert_eq!(present_idx, sync_idx + 1);
+            assert!(present_idx < temp_idx);
+            assert_eq!(full_panel.rows[present_idx].spans[1].text, "1.25 ms");
+            for idx in [sync_idx, present_idx] {
+                let row = &full_panel.rows[idx];
+                let label = &row.spans[0];
+                let value = &row.spans[1];
+                assert!(label.text.bytes().all(|b| b.is_ascii_graphic() || b == b' '));
+                assert!(value.text.bytes().all(|b| b.is_ascii_graphic() || b == b' '));
+                assert!(label.text.len() < value.column as usize);
+                assert_eq!(value.column as usize + value.text.len(), COLUMNS as usize);
+            }
         }
     }
 }

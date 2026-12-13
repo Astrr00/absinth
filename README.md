@@ -20,7 +20,8 @@ Compared to upstream VODKA v0.7.0, Absinth adds:
   - **Total Playtime Tracker** persisting cumulative hours and sessions across launches.
   - **Save Profiles** under **Settings → Game & Paths** to create, clone, rename, switch (with atomic rollback), and manage separate save sets safely.
   - **Display Monitor Selection** (`LARP_MONITOR`) for multi-monitor setups, **Quick-Play Desktop Shortcut** (`--play`), remembered maximized window state, **Play after preparing shaders**, **Custom environment variables**, and a purple default theme.
-- **Hardware Checks & Stability:** Live non-admin WDDM HAGS driver detection, separate RivaTuner overlay vs. MSI Afterburner warnings, StarDesk virtual GPU deduplication, primary monitor refresh-rate check, MMCSS audio service check, FPS-cap × Frame Generation & 8 GB VRAM/ultrawide warnings, 16-thread CPU game-thread priority capping, and first-bind NVIDIA pipeline crash serialization.
+- **Display Sync, Image Quality & Upscaling Controls:** Live **Display sync** (`No tearing`, `VRR (FreeSync / G-SYNC)`, `VSync`, `Allow tearing`) in **Settings → Graphics** and **F10 → Picture** (with F9 `Sync` and `Present CPU` readouts), custom upscaler scales (**33%–100%** with Series S safety clamping above `77%`), opt-in **DLSS-G HUD recomposition** (`LARP_FRAME_GENERATION_UI=1`) for sharper HUD text and subtitles on separate UI planes, **Automatic mip bias (`auto-soft`)**, **Minimum anisotropic filtering** (`2×`–`16×`), and a live **Lens Flares** toggle (`build 1.0.2.1`).
+- **Hardware Checks, 8 GB VRAM & Stability:** Live non-admin WDDM HAGS driver detection, separate RivaTuner overlay vs. MSI Afterburner warnings, StarDesk virtual GPU deduplication, primary monitor refresh-rate check, MMCSS audio service check, FPS-cap × Frame Generation & 8 GB VRAM/ultrawide warnings, streaming VRAM headroom tracking & idle fixed-tile heap trimming, sharded texture-event worker pool & adaptive DirectStorage staging, 16-thread CPU priority capping + idle-priority thread floor above driver background compilation, and first-bind NVIDIA pipeline crash serialization.
 
 ## Requirements
 
@@ -93,13 +94,17 @@ reflex = on
 
 Game Default (TAAU) uses the game’s own upscaler. At 1920×1080 it renders at 1280×720. Existing `upscaler = off` settings keep this behavior.
 
-`upscaler_mode` takes `native` (DLAA with DLSS), `ultra quality`, `quality`, `balanced`, `performance` or `ultra performance`.
+`upscaler_mode` takes `native` (DLAA with DLSS), `ultra quality`, `quality`, `balanced`, `performance`, `ultra performance`, or a custom percentage from `33%` to `100%` (for example `42%` or `85%`, or `LARP_UPSCALER_SCALE=42%`).
 
-For Series S DLAA, select an output resolution up to 2560×1440, then choose DLSS and Native / DLAA. Auto works if it selects DLSS. Native mode is experimental on Series S and falls back to Quality if the memory checks fail.
+For Series S DLAA or custom scales above `77%`, select an output resolution up to 2560×1440, then choose DLSS. Auto works if it selects DLSS. Native mode is experimental on Series S and falls back to Quality if memory checks fail, and custom scales above `77%` clamp to `77%` (or Quality at `98%`–`100%`) when native eligibility is unavailable.
 
-On either profile, DLSS at 1920×1080 uses 1920×1080 for DLAA, 1280×720 for Quality and 960×544 for Performance. Scaled modes round to whole 16-pixel tiles to keep reflection buffers aligned. The launcher shows the expected input size beside each mode. Press F9 to see the game’s actual render and output sizes. The separate DLSS model preset changes how DLSS processes the image.
+On either profile, DLSS at 1920×1080 uses 1920×1080 for DLAA, 1280×720 for Quality and 960×544 for Performance. Scaled modes round to whole 16-pixel tiles to keep reflection buffers aligned. The launcher shows the expected input size beside each mode and beside the custom percentage slider. Press F9 to see the game’s actual render and output sizes. The separate DLSS model preset changes how DLSS processes the image.
 
-Customize the **F9 performance overlay** from **Settings → Graphics** or live in **F10 → Picture**: resize it from 75% to 200% (`LARP_PANEL_SCALE`), move it to any of the four screen corners (`LARP_PERF_OVERLAY_POS`), adjust background opacity from 25% to 100% while keeping text and frametime graphs crisp (`LARP_PERF_OVERLAY_OPACITY`), and monitor live GPU/CPU temperatures alongside FPS, frametimes, and VRAM.
+**DLSS-G HUD recomposition (opt-in)** — Enable **Settings → Upscaling & Frame Gen → DLSS-G HUD recomposition** (or set `LARP_FRAME_GENERATION_UI=1`) to keep HUD text and subtitles sharper during DLSS Frame Generation on separate UI planes (Series S and ultrawide). Off by default.
+
+**Display sync (FreeSync / G-SYNC)** — Choose **Settings → Graphics → Display sync** or switch live in **F10 → Picture** (or set `LARP_DISPLAY_SYNC=vrr|vsync|tearing`). **Auto (No tearing)** keeps default flip presentation without tearing; **VRR (FreeSync / G-SYNC)** paces presents below the active monitor's refresh rate, including generated frames; **VSync** locks to display refresh; **Allow tearing** presents immediately. Enable FreeSync or G-SYNC on your monitor and in your graphics driver first.
+
+Customize the **F9 performance overlay** from **Settings → Graphics** or live in **F10 → Picture**: resize it from 75% to 200% (`LARP_PANEL_SCALE`), move it to any of the four screen corners (`LARP_PERF_OVERLAY_POS`), adjust background opacity from 25% to 100% while keeping text and frametime graphs crisp (`LARP_PERF_OVERLAY_OPACITY`), and monitor live GPU/CPU temperatures alongside FPS, frametimes, VRAM, active `Sync` mode, and `Present CPU`.
 
 **XeSS frame generation** — Install **Intel XeSS** under **Runtimes**, set **Frame generation** to **2x**, then select **XeSS** as the **Frame generator** on NVIDIA or AMD. Restart the game. You can keep DLSS as your upscaler. This selects Intel’s swap chain and skips MFG Unlocker. It does not load a separate XeSS engine from an external SM86 pack.
 
@@ -158,8 +163,9 @@ In **Settings → Graphics → Post-Processing & Screen Effects** (also in `sett
 - **Aim & Speed Vignette** (`aim_vignette` / `LARP_AIM_VIGNETTE=0`) — *experimental, build 1.0.2.1*; disables the extra dark vignette and exposure shift while aiming or driving fast.
 - **Dark Screen Edges** (`dark_edges` / `LARP_DARK_EDGES=0`) — *experimental, partial*; disables the dark top/bottom/side screen gradients in both the composite and local-exposure grid.
 - **Heat Haze** (`heat_haze` / `LARP_HEAT_HAZE=0`) — *experimental*; takes the built-in zero-heat-haze skip path in `PS_EarlyComposite_HeatHaze_*` and `CS_*ApplyDiffusionInScattering_HeatHaze`, removing heat shimmer distortion while keeping sky and atmospheric scattering intact.
+- **Lens Flares** (`lens_flares` / `LARP_LENS_FLARES=0`) — *experimental, build 1.0.2.1*; hides bright light and sun lens flares live without touching the shader cache.
 
-All five shader/hook toggles default to **On** (leaving the title's look and full shader cache untouched until toggled off).
+All six shader/hook toggles default to **On** (leaving the title's look and full shader cache untouched until toggled off).
 
 ## Performance
 
@@ -214,7 +220,7 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
 
 Choose **Settings → Advanced → Shader preparation**. **Full** is the launcher default. **Balanced** prepares compute shaders and graphics shaders used in previous draws. **Fast** translates shaders without preparing pipelines. On the command line, use `--prepare-mode full`, `--prepare-mode balanced` or `--prepare-mode fast`. The CLI defaults to Fast. The existing `--pipelines` flag selects Full and cannot be combined with `--prepare-mode`.
 
-Turn on **Play after preparing shaders** below it, or in the shader progress box, to start the game as soon as a preparation started in the launcher finishes without errors. A cancelled or failed preparation never starts the game. Neither does a preparation during which a PC Setup action is used or an update installs.
+Turn on **Play after preparing shaders** below it, or in the shader progress box, to start the game as soon as a preparation started in the launcher finishes without errors. A cancelled or failed preparation never starts the game. Neither does a preparation during which a PC Setup action is used, an update installs, or **Minimum anisotropic filtering** is changed (since anisotropy affects pipeline cache identity).
 
 ## Diagnosing long frames
 
@@ -235,6 +241,16 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
 | `LARP_TITLE_PRIORITY_MAX=off` | Leave the game's thread priority requests unclamped. By default, they are capped at above normal on CPUs with up to 16 threads, and on any CPU when the game's threads are limited to 12 or fewer processors. Time-critical requests are never capped. |
+| `LARP_TITLE_PRIORITY_MIN=off` | Disable the idle-priority thread floor. By default, the game's idle-priority threads are raised to lowest (`-2`) so they stay above the driver's background shader compiler without starving foreground work (capped by `LARP_TITLE_PRIORITY_MAX`). |
+| `LARP_STREAM_PRESSURE_MARGIN_PCT=12` | Opt into earlier texture-streaming thinning when DXGI VRAM usage comes within this percentage of the effective budget (0 / off by default; does not change placement or pool budgets). |
+| `LARP_TEXEVENT_THREADS=4` | Override the sharded texture-event worker pool thread count. |
+| `LARP_DSTORAGE_STAGING_MB=64` | Override the adaptive DirectStorage staging buffer cap (in MiB). |
+| `LARP_DISPLAY_SYNC=vrr` | Override the `display_sync` presentation policy (`vrr`, `vsync`, `tearing`, or default no-tearing). Live-adjustable in **F10 → Picture** when unset. |
+| `LARP_UPSCALER_SCALE=42%` | Override `upscaler_mode` with a custom percentage (`33%`–`100%`) or factor (`0.33`–`1.00`). |
+| `LARP_FRAME_GENERATION_UI=1` | Opt-in DLSS-G HUD and subtitle recomposition on separate UI planes (Series S and ultrawide). Also under **Settings → Upscaling & Frame Gen**. Off by default. |
+| `LARP_ANISOTROPY=8` | Optional minimum anisotropic filtering for repeating, mip-filtered textures (`2`, `4`, `8`, or `16`). Also under **Settings → Graphics**. Preserves stronger game filtering and existing LOD bias. Restart required (affects pipeline cache identity). Unset by default. |
+| `LARP_MIP_BIAS=auto-soft` | Under **Advanced**, **Automatic mip bias (auto-soft)** uses log₂(render width / display width) for eligible dynamic samplers when created. It replaces the saved manual launcher offset and adds to the game's own bias. May sharpen details or increase shimmer. Off by default. |
+| `LARP_LENS_FLARES=0` | Hide bright light and sun lens flares live on build 1.0.2.1 (also in **Settings → Graphics** and **F10 → Picture**). |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |

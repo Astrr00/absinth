@@ -16,6 +16,11 @@ import {
   advancedEngineFields,
   allowsNative,
   renderDimensions,
+  UPSCALER_SCALE_MIN_PERCENT,
+  UPSCALER_SCALE_MAX_PERCENT,
+  UPSCALER_SERIES_S_MAX_PERCENT,
+  parseUpscalerPercent,
+  upscalerPresetPercent,
   advancedGroup,
   advancedGroups,
   advancedOverrideFields,
@@ -122,6 +127,10 @@ const TITLE_CASE: Values = {
   default: 'Auto',
   borderless: 'Borderless',
   windowed: 'Windowed',
+  'no tearing': 'No tearing',
+  vrr: 'VRR (FreeSync / G-SYNC)',
+  vsync: 'VSync',
+  tearing: 'Allow tearing',
   dlss: 'DLSS',
   fsr: 'FSR',
   xess: 'XeSS',
@@ -483,6 +492,7 @@ function dlssFgStackState(): {
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
+  if (key === 'mipBias' && config.launch.autoMipBias) return { disabled: true }
   if (config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
     return { disabled: true }
   }
@@ -491,7 +501,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
 
-  if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
+  if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker', 'frameGenerationUi'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
   }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
@@ -516,6 +526,10 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
+    if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
+  }
+  if (key === 'frameGenerationUi') {
+    if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use DLSS-G HUD recomposition.') }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
   }
   return { disabled: false }
@@ -610,7 +624,8 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
     const fg = String(settingValue('frame_generation') ?? 'off').toLowerCase()
     if (fg !== 'off' && fg !== 'default' && fg !== '0') tips.push(t('try Frame Generation Off'))
     const mode = String(settingValue('upscaler_mode') ?? '').toLowerCase()
-    if (mode === 'native' || mode === 'ultra quality' || mode === 'quality') {
+    const customScale = parseUpscalerPercent(mode)
+    if (mode === 'native' || mode === 'ultra quality' || mode === 'quality' || (customScale !== null && customScale >= 66)) {
       tips.push(t('lower Upscaler Mode to Balanced or Performance'))
     }
     if (config.launch.console === 'series-x') {
@@ -1104,34 +1119,64 @@ function nativeAvailable(): boolean {
   return allowsNative(config.launch.console, config.launch.resolution, settingValue('upscaler'), isNvidiaGpu())
 }
 
-// Keep a saved Native preference when changing profile or resolution. Display
-// the effective fallback without silently overwriting the player's INI.
+// Keep a saved Native or >77% preference when changing profile or resolution.
+// Display the effective fallback without silently overwriting the player's INI.
 function displayChoice(key: string): string {
   const value = settingValue(key)
-  return key === 'upscaler_mode' && value === 'native' && !nativeAvailable() ? 'quality' : value
+  if (key !== 'upscaler_mode' || nativeAvailable()) return value
+  const pct = parseUpscalerPercent(value)
+  if (value === 'native' || (pct !== null && pct >= 98)) return 'quality'
+  if (pct !== null && pct > UPSCALER_SERIES_S_MAX_PERCENT) return `${UPSCALER_SERIES_S_MAX_PERCENT}%`
+  return value
 }
 
 function choicesFor(key: string, choices: string[]): string[] {
   return key === 'upscaler_mode' && !nativeAvailable() ? choices.filter(c => c !== 'native') : choices
 }
 
-function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
+function renderUpscalerModeSelectHtml(id: string, disabled = false, showCustomSlider = false): string {
   const def = definitions.get('upscaler_mode')
   const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
   const current = displayChoice('upscaler_mode')
   const { console: profile, resolution } = config.launch
   const backend = settingValue('upscaler')
+  const nvidia = isNvidiaGpu()
+  const customPct = parseUpscalerPercent(current)
+  const isCustom = customPct !== null
+  const maxPct = nativeAvailable() ? UPSCALER_SCALE_MAX_PERCENT : UPSCALER_SERIES_S_MAX_PERCENT
   const opts = ['default', ...choices].map(mode => {
     const label = mode === 'default' ? t('Auto') : formatChoiceLabel(mode)
-    const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu())
+    const size = renderDimensions(profile, resolution, mode, backend, nvidia)
     return [mode, size ? `${label} · \u2066${size}\u2069` : label]
   })
-  return `
+  const customSize = isCustom ? renderDimensions(profile, resolution, `${customPct}%`, backend, nvidia) : ''
+  const customLabel = isCustom
+    ? (customSize ? `${t('Custom ({0}%)', customPct)} · \u2066${customSize}\u2069` : t('Custom ({0}%)', customPct))
+    : t('Custom (%)')
+  opts.push(['custom', customLabel])
+  const selected = isCustom ? 'custom' : current
+  const selectHtml = `
     <div class="select-wrap">
       <select id="${id}" class="select-native" aria-label="${tx(def?.label ?? 'Upscaler mode')}" data-setting="upscaler_mode"${disabled ? ' disabled' : ''}>
-        ${opts.map(([v, l]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+        ${opts.map(([v, l]) => `<option value="${esc(v)}"${selected === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
       </select>
       <span class="select-chevron">${icons.chevron}</span>
+    </div>`
+  if (!showCustomSlider || !isCustom) return selectHtml
+  const clampedPct = Math.min(maxPct, Math.max(UPSCALER_SCALE_MIN_PERCENT, customPct))
+  const fill = maxPct > UPSCALER_SCALE_MIN_PERCENT
+    ? ((clampedPct - UPSCALER_SCALE_MIN_PERCENT) / (maxPct - UPSCALER_SCALE_MIN_PERCENT)) * 100
+    : 0
+  const readoutText = customSize ? `${clampedPct}% · \u2066${customSize}\u2069` : `${clampedPct}%`
+  return `
+    <div class="upscaler-mode-stack">
+      ${selectHtml}
+      <div class="slider-control upscaler-custom-slider">
+        <input type="range" id="${id}-custom" class="slider-input"
+          data-upscaler-custom="1" min="${UPSCALER_SCALE_MIN_PERCENT}" max="${maxPct}" step="1" value="${clampedPct}"
+          style="--fill:${fill}%" aria-label="${tx('Custom scale (%)')}" aria-valuetext="${esc(readoutText)}"${disabled ? ' disabled' : ''}>
+        <span class="slider-readout" id="${id}-custom-readout">${esc(readoutText)}</span>
+      </div>
     </div>`
 }
 
@@ -1393,7 +1438,9 @@ function renderQuickGraphicsInner(): string {
       ${row(
         t('Upscaler'),
         displayChoice('upscaler_mode') !== settingValue('upscaler_mode') && up !== 'off'
-          ? t('DLAA is unavailable with these settings. Using Quality.')
+          ? (displayChoice('upscaler_mode') === 'quality'
+            ? t('DLAA is unavailable with these settings. Using Quality.')
+            : t('Series S scales above 77% require DLSS and up to 2560×1440. Using 77%.'))
           : t('Boosts FPS by rendering fewer pixels.'),
         renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
           renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
@@ -1656,9 +1703,12 @@ function renderTitleSettingRow(def: Definition): string {
   const modified = isRes ? isLaunchModified('resolution') : isTitleModified(def.key)
   const dim = getFieldDimState(def.key)
   const id = 'setting-' + def.key
+  const rawCustomPct = def.key === 'upscaler_mode' ? parseUpscalerPercent(settingValue('upscaler_mode')) : null
   const desc = dim.disabled && dim.offHint ? dim.offHint
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
-      ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
+      ? rawCustomPct !== null && rawCustomPct > UPSCALER_SERIES_S_MAX_PERCENT && rawCustomPct < 98
+        ? 'Series S scales above 77% require DLSS and up to 2560×1440. Using 77%.'
+        : 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
       : friendlyDescriptions[def.key] ?? def.description
 
   let controlHtml = ''
@@ -1675,7 +1725,7 @@ function renderTitleSettingRow(def: Definition): string {
       </div>`
   } else if (def.key === 'upscaler_mode') {
     cellClass += ' wide'
-    controlHtml = renderUpscalerModeSelectHtml(id, dim.disabled)
+    controlHtml = renderUpscalerModeSelectHtml(id, dim.disabled, true)
   } else if (!isRes && titleSwitchOff[def.key]) {
     controlHtml = renderSwitch('title-switch', def.key, def.label, current === 'on', dim.disabled)
   } else if (!isRes && segmentedTitleControls[def.key]) {
@@ -4243,6 +4293,14 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: LaunchOptions[key
     window.clearTimeout(optionRangeSaveTimer)
     optionRangeSaveTimer = undefined
   }
+  // Changing anisotropy alters the shader/pipeline cache identity, so any
+  // in-flight Prepare Shaders run would no longer match Play.
+  if (key === 'anisotropy' && config.launch.anisotropy !== value && autoPlayPending) {
+    if (config.launch.playAfterShaders) {
+      setNotice(t('This preparation will not start the game, because anisotropic filtering was changed.'))
+    }
+    autoPlayPending = false
+  }
   Object.assign(config.launch, { [key]: value })
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? t('Resolution') : key === 'monitor' ? t('Display Monitor') : t(field?.label ?? key)
@@ -4257,6 +4315,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: LaunchOptions[key
 }
 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions): void {
+  if (key === 'mipBias' && config.launch.autoMipBias) return
   if (!target.reportValidity()) return
   const field = launchFields.find(f => f.key === key)
   let value: string | boolean | number | null = target.value
@@ -4341,7 +4400,14 @@ async function resetActiveSettingsTab(): Promise<void> {
         delete values[key]
         pendingSettingWrites[key] = 'default'
       } else if (key in boot.defaultLaunch) {
-        Object.assign(config.launch, { [key]: boot.defaultLaunch[key as keyof LaunchOptions] })
+        const nextVal = boot.defaultLaunch[key as keyof LaunchOptions]
+        if (key === 'anisotropy' && config.launch.anisotropy !== nextVal && autoPlayPending) {
+          if (config.launch.playAfterShaders) {
+            setNotice(t('This preparation will not start the game, because anisotropic filtering was changed.'))
+          }
+          autoPlayPending = false
+        }
+        Object.assign(config.launch, { [key]: nextVal })
         launchChanged = true
       }
     }
@@ -5003,7 +5069,7 @@ function updateLocksClose(): boolean {
 function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()
-  const version = boot?.appVersion || '0.1.0'
+  const version = boot?.appVersion || '0.2.0'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -5366,8 +5432,23 @@ function wireEvents(): void {
         refreshSettingsViewPreservingFocus()
       }
     } else if (target.dataset.setting) {
-      saveTitleSetting(target.dataset.setting, target.value)
+      if (target.dataset.setting === 'upscaler_mode' && target.value === 'custom') {
+        const maxPct = nativeAvailable() ? UPSCALER_SCALE_MAX_PERCENT : UPSCALER_SERIES_S_MAX_PERCENT
+        const currentVal = settingValue('upscaler_mode')
+        const existing = parseUpscalerPercent(currentVal)
+        const fallback = upscalerPresetPercent(currentVal) ?? 67
+        const pct = Math.min(maxPct, Math.max(UPSCALER_SCALE_MIN_PERCENT, existing ?? fallback))
+        saveTitleSetting('upscaler_mode', `${pct}%`)
+      } else {
+        saveTitleSetting(target.dataset.setting, target.value)
+      }
       refreshSettingsViewPreservingFocus()
+    } else if (target.dataset.upscalerCustom && target instanceof HTMLInputElement) {
+      const maxPct = nativeAvailable() ? UPSCALER_SCALE_MAX_PERCENT : UPSCALER_SERIES_S_MAX_PERCENT
+      const pct = Math.min(maxPct, Math.max(UPSCALER_SCALE_MIN_PERCENT, Math.round(Number(target.value))))
+      if (Number.isFinite(pct)) {
+        saveTitleSetting('upscaler_mode', `${pct}%`)
+      }
     } else if (target.dataset.customEnv !== undefined) {
       void saveCustomEnv(target.value)
     } else if (target.dataset.playProfileSwitch !== undefined) {
@@ -5479,6 +5560,28 @@ function wireEvents(): void {
           const label = t(field?.label ?? key)
           void saveConfig(`${label}: ${text}`).catch(() => undefined)
         }, 180)
+      }
+    } else if (target.dataset.upscalerCustom) {
+      const maxPct = nativeAvailable() ? UPSCALER_SCALE_MAX_PERCENT : UPSCALER_SERIES_S_MAX_PERCENT
+      const pct = Math.min(maxPct, Math.max(UPSCALER_SCALE_MIN_PERCENT, Math.round(Number(target.value))))
+      if (Number.isFinite(pct)) {
+        const fill = maxPct > UPSCALER_SCALE_MIN_PERCENT
+          ? ((pct - UPSCALER_SCALE_MIN_PERCENT) / (maxPct - UPSCALER_SCALE_MIN_PERCENT)) * 100
+          : 0
+        target.style.setProperty('--fill', `${fill}%`)
+        const size = renderDimensions(config.launch.console, config.launch.resolution, `${pct}%`, settingValue('upscaler'), isNvidiaGpu())
+        const readoutText = size ? `${pct}% · \u2066${size}\u2069` : `${pct}%`
+        target.setAttribute('aria-valuetext', readoutText)
+        const readout = el(target.id + '-readout')
+        if (readout) readout.textContent = readoutText
+        const select = target.closest('.upscaler-mode-stack')?.querySelector<HTMLSelectElement>('select[data-setting="upscaler_mode"]')
+        const customOpt = select?.querySelector<HTMLOptionElement>('option[value="custom"]')
+        if (customOpt) {
+          customOpt.textContent = size ? `${t('Custom ({0}%)', pct)} · \u2066${size}\u2069` : t('Custom ({0}%)', pct)
+        }
+        const row = target.closest<HTMLElement>('.setting-row')
+        if (row) row.classList.add('is-modified')
+        saveTitleSetting('upscaler_mode', `${pct}%`, undefined, 180)
       }
     } else if (target.dataset.slider) {
       const key = target.dataset.slider
@@ -5792,7 +5895,7 @@ function mountShell(): void {
           </nav>
           <div class="rail-footer">
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates (GitHub, mirror git.gtahub.st)')}">
-              <span class="rail-update-ver">v0.1.0</span>
+              <span class="rail-update-ver">v0.2.0</span>
               <span class="rail-update-label">${tx('Check updates')}</span>
             </button>
           </div>

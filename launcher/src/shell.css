@@ -234,18 +234,19 @@ select:disabled {
 
 .nav-item {
   height: 42px;
-  padding: 0 12px;
-  gap: 12px;
+  padding: 0 10px;
+  gap: 9px;
   border: 0;
   border-radius: var(--r);
-  font-size: 14.5px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--fg-muted);
 }
 
 .nav-item > svg {
-  width: 17px;
-  height: 17px;
+  width: 16px;
+  height: 16px;
+  flex: none;
 }
 
 .nav-item:hover:not(:disabled) {
@@ -271,6 +272,12 @@ select:disabled {
   font-weight: 800;
   font-size: 11px;
   padding: 2px 7px;
+}
+
+#nav-badge-achievements {
+  font-size: 10px;
+  padding: 2px 6px;
+  letter-spacing: -0.02em;
 }
 
 .rail-footer {
@@ -1291,6 +1298,25 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 
 .setting-control-cell.wide:has(.revert-btn) {
   width: 300px;
+}
+
+.upscaler-mode-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.upscaler-custom-slider {
+  width: 100%;
+  gap: 8px;
+}
+
+.upscaler-custom-slider .slider-readout {
+  min-width: 0;
+  white-space: nowrap;
+  font-size: 12px;
 }
 
 .setting-control-cell,

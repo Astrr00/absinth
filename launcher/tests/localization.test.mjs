@@ -5,7 +5,8 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import {
-  launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, renderDimensions, segmentedTitleControls,
+  launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, postfxFields, upscalingTabFields,
+  friendlyDescriptions, allowsNative, renderDimensions, parseUpscalerPercent, segmentedTitleControls,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
@@ -84,6 +85,84 @@ test('DLSS preview follows the output resolution on both profiles', () => {
   assert.equal(renderDimensions('series-s', 'default', 'performance', 'off', true), '')
 })
 
+test('custom upscaler percentages parse bounds, round to 16px tiles, and clamp Series S above 77%', () => {
+  assert.equal(parseUpscalerPercent('32%'), null)
+  assert.equal(parseUpscalerPercent('33%'), 33)
+  assert.equal(parseUpscalerPercent('42%'), 42)
+  assert.equal(parseUpscalerPercent('100%'), 100)
+  assert.equal(parseUpscalerPercent('101%'), null)
+  assert.equal(parseUpscalerPercent('quality'), null)
+  assert.equal(renderDimensions('series-x', '3840x2160', '40%', 'dlss', true), '1536×864')
+  assert.equal(renderDimensions('series-x', '3840x2160', '42%', 'dlss', true), '1616×912')
+  assert.equal(renderDimensions('series-x', '3440x1440', '40%', 'dlss', true), '1376×576')
+  assert.equal(renderDimensions('series-x', '3440x1440', '42%', 'dlss', true), '1440×608')
+  assert.equal(renderDimensions('series-x', '3840x2160', '85%', 'dlss', true), '3264×1840')
+  assert.equal(renderDimensions('series-s', '3840x2160', '85%', 'dlss', true), '2960×1664')
+  assert.equal(renderDimensions('series-s', '3840x2160', '100%', 'dlss', true), '2560×1440')
+  assert.equal(renderDimensions('series-s', '1920x1080', '100%', 'dlss', true), '1920×1080')
+  assert.equal(renderDimensions('series-s', '1920x1080', '85%', 'fsr', true), '1472×832')
+  assert.equal(renderDimensions('series-x', '3840x2160', '32%', 'dlss', true), '')
+
+  // Verify displayChoice matches dlss.rs / F10 fallback: 78..=97 -> 77%, 98..=100 & native -> quality.
+  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
+  const fn = main.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'displayChoice')
+  let saved = 'native'
+  let nativeOk = false
+  const state = {
+    settingValue: () => saved,
+    nativeAvailable: () => nativeOk,
+    parseUpscalerPercent,
+    UPSCALER_SERIES_S_MAX_PERCENT: 77,
+  }
+  runInNewContext(ts.transpileModule(fn.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText, state)
+  for (const [value, expected] of [
+    ['native', 'quality'], ['100%', 'quality'], ['99%', 'quality'], ['98%', 'quality'],
+    ['97%', '77%'], ['85%', '77%'], ['78%', '77%'], ['77%', '77%'], ['42%', '42%'],
+  ]) {
+    saved = value
+    assert.equal(state.displayChoice('upscaler_mode'), expected, value)
+  }
+  nativeOk = true
+  for (const value of ['native', '100%', '85%', '77%']) {
+    saved = value
+    assert.equal(state.displayChoice('upscaler_mode'), value, 'nativeOk ' + value)
+  }
+})
+
+test('Graphics exposes only supported anisotropy levels and keeps texture mip bias', async () => {
+  const field = launchFields.find(f => f.key === 'anisotropy')
+  assert.equal(graphicsTabFields.filter(key => key === field.key).length, 1)
+  assert.equal(field.control, 'select')
+  assert.deepEqual(field.choices, [['default', 'Default'], ['2', '2×'], ['4', '4×'], ['8', '8×'], ['16', '16×']])
+  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
+  const names = ['renderLaunchFieldRow', 'getFieldDimState', 'isLaunchModified', 'handleLaunchInput', 'launchChoiceLabel']
+  const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const config = { launch: { anisotropy: 'default', mipBias: -0.5 } }
+  const state = {
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, getLanguage,
+    t, esc, tx: (...args) => esc(t(...args)), icons: {},
+    HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
+    setLaunchOptionValue(key, value) { config.launch[key] = value },
+  }
+  runInNewContext(ts.transpileModule(functions.map(node => node.getText()).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText, state)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') assert.notEqual(t(field.label), field.label, code)
+    for (const [value, label] of field.choices) {
+      state.handleLaunchInput({ value, reportValidity: () => true }, field.key)
+      const html = state.renderLaunchFieldRow(field)
+      assert.match(html, /<select [^>]*data-option="anisotropy">/)
+      assert.ok(html.includes('LARP_ANISOTROPY'), code)
+      assert.ok(html.includes('<option value="' + value + '" selected>' + esc(t(label)) + '</option>'), code)
+      assert.deepEqual(state.config.launch, { anisotropy: value, mipBias: -0.5 })
+    }
+  }
+})
+
 test('PlayStation input uses one localized select and preserves effects while SDL is selected', async () => {
   const [input, ...effects] = dualsenseFields
   assert.equal(input, 'dsInput')
@@ -144,6 +223,51 @@ test('PlayStation input uses one localized select and preserves effects while SD
         sdl[property] = []
       }
     }
+  }
+})
+
+test('Graphics offers display sync as one localized choice shared with F10', async () => {
+  assert.equal(graphicsTabFields.filter(key => key === 'display_sync').length, 1)
+  assert.ok(!launchFields.some(field => ['allowTearing', 'vsync'].includes(field.key)))
+  for (const code of languages) {
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    const choices = ['No tearing', 'VRR (FreeSync / G-SYNC)', 'VSync', 'Allow tearing']
+    assert.equal(new Set(choices.map(label => catalog[label])).size, choices.length, code)
+    assert.ok(catalog[friendlyDescriptions.display_sync].includes('FreeSync'), code)
+    assert.ok(catalog[friendlyDescriptions.display_sync].includes('G-SYNC'), code)
+  }
+})
+
+test('Graphics post-FX includes lens flares and Upscaling exposes opt-in DLSS-G HUD recomposition', async () => {
+  assert.equal(postfxFields.filter(key => key === 'lens_flares').length, 1)
+  assert.equal(upscalingTabFields.filter(key => key === 'frameGenerationUi').length, 1)
+  const uiField = launchFields.find(f => f.key === 'frameGenerationUi')
+  assert.equal(uiField.control, 'toggle')
+  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
+  const fn = main.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'getFieldDimState')
+  let nvidia = true
+  const values = { frame_generation: 'default', frame_generator: 'default', upscaler: 'dlss' }
+  const state = {
+    config: { launch: { autoMipBias: false, dsInput: 'auto' } },
+    t, isNvidiaGpu: () => nvidia, settingValue: k => values[k] ?? 'default',
+  }
+  runInNewContext(ts.transpileModule(fn.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText, state)
+  await setLanguage('en', null)
+  assert.equal(state.getFieldDimState('frameGenerationUi').disabled, true)
+  values.frame_generation = '2x'
+  assert.equal(state.getFieldDimState('frameGenerationUi').disabled, false)
+  values.frame_generator = 'fsr'
+  assert.equal(state.getFieldDimState('frameGenerationUi').disabled, true)
+  values.frame_generator = 'dlss'
+  nvidia = false
+  assert.equal(state.getFieldDimState('frameGenerationUi').disabled, true)
+  for (const code of languages) {
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    assert.ok(catalog['Lens flares']?.trim(), code)
+    assert.ok(catalog[friendlyDescriptions.lens_flares]?.includes('1.0.2.1'), code)
+    assert.ok(catalog[uiField.label]?.includes('DLSS-G'), code)
   }
 })
 
@@ -245,6 +369,48 @@ test('segmented controls translate visible labels without changing stored values
   }
 })
 
+test('auto-soft keeps the manual launcher bias visible and inactive without changing the title setting', async () => {
+  const auto = launchFields.find(f => f.key === 'autoMipBias')
+  const manual = launchFields.find(f => f.key === 'mipBias')
+  assert.equal(auto.control, 'toggle')
+  assert.equal(manual.placeholder, 'Default')
+  assert.equal(advancedEngineFields.filter(key => key === auto.key).length, 1)
+  assert.equal(advancedEngineFields[advancedEngineFields.indexOf(auto.key) + 1], manual.key)
+  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
+  const names = ['renderLaunchFieldRow', 'getFieldDimState', 'isLaunchModified', 'handleLaunchInput', 'launchChoiceLabel']
+  const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const config = { launch: { autoMipBias: false, mipBias: -0.5 } }
+  const state = {
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, getLanguage, renderSwitch,
+    t, esc, tx: (...args) => esc(t(...args)), icons: {},
+    HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
+    setLaunchOptionValue(key, value) { config.launch[key] = value },
+  }
+  runInNewContext(ts.transpileModule(functions.map(node => node.getText()).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText, state)
+  const toggle = Object.assign(new state.HTMLInputElement(), { type: 'checkbox', reportValidity: () => true })
+  const number = Object.assign(new state.HTMLInputElement(), { type: 'number', value: '', reportValidity: () => true })
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') assert.notEqual(t(auto.description), auto.description, code)
+    assert.ok(state.renderLaunchFieldRow(auto).includes('auto-soft'), code)
+    for (const checked of [true, false]) {
+      toggle.checked = checked
+      state.handleLaunchInput(toggle, auto.key)
+      const row = state.renderLaunchFieldRow(manual)
+      assert.match(row, /data-option="mipBias"\s+value="-0\.5"/)
+      assert.equal(/<input\b[^>]* disabled>/.test(row), checked, code)
+      assert.equal(/<button\b[^>]* disabled>/.test(row), checked, code)
+      assert.equal(state.getFieldDimState('manual_mip_bias').disabled, false)
+      if (checked) state.handleLaunchInput(number, manual.key)
+      assert.deepEqual(state.config.launch, { autoMipBias: checked, mipBias: -0.5 })
+    }
+  }
+  state.handleLaunchInput(number, manual.key)
+  assert.equal(state.config.launch.mipBias, null)
+})
+
 test('DLSS choices preserve model letters, precision and sparsity in every language', async () => {
   const technical = label => (label.match(/(?<!\p{L})(?:[A-Z]|FP16|INT8|2:4)(?!\p{L})/gu) ?? []).sort()
   for (const code of languages) {
@@ -311,6 +477,9 @@ function requiredMessages() {
     scan(root)
   }
   for (const match of settings.matchAll(/(?:label: |untested\("[^"]+", )"([^"]+)"/g)) required.add(match[1])
+  const filterValidation = 'Choose Default, 2×, 4×, 8× or 16× for anisotropic filtering.'
+  assert.ok(read('../src-tauri/src/config.rs').includes(JSON.stringify(filterValidation)))
+  required.add(filterValidation)
   for (const match of read('../src-tauri/src/runtimes.rs').matchAll(/detail: "([^"]+)"/g)) required.add(match[1])
   // Native diagnostics and status messages that reach the UI without a frontend literal.
   const nativeSources = ['main', 'process', 'runtimes', 'pcsetup', 'save_import']

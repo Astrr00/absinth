@@ -9,7 +9,7 @@ import { advancedEngineFields, launchFields } from '../src/controls.ts'
 // Run the launcher's start, stop and status handling against fake IPC (#1133).
 const file = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true)
 const names = ['takeAutoPlay', 'launchProcess', 'stopProcess', 'applySetupFix', 'applyAllSetupFixes', 'isBulkSetupFix',
-  'isBusyProcess']
+  'isBusyProcess', 'setLaunchOptionValue', 'launchChoiceLabel']
 const functions = file.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(functions.length, names.length)
 function findStatusListener(node) {
@@ -28,7 +28,10 @@ function fixture({ playAfterShaders = true } = {}) {
     process: undefined, starting: false, stopping: false, runtimeBusy: false, modsBusy: false, saveProfilesBusy: false,
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, setupBusy: null, setupResults: {},
     tab: 'Play', autoPlayPending: false, shaderResult: undefined, telemetry: {}, pathStates: {},
-    config: { launch: { playAfterShaders } }, started, failStart: false, failFix: false, setupChecks: [], notices: [],
+    config: { launch: { playAfterShaders, anisotropy: 'default', skipIntro: false } },
+    launchFields, optionRangeSaveTimer: undefined, window: { clearTimeout() {} }, getLanguage: () => 'en',
+    saveConfig: async () => {}, refreshSettingsViewPreservingFocus() {},
+    started, failStart: false, failFix: false, setupChecks: [], notices: [],
     pathsReady: () => true, resetLiveMetrics() {}, updateChrome() {}, renderPane() {},
     setNotice(text, error = false) { state.notices.push([text, error]) },
     refineFailureNotice: status => ({ text: status.message, actions: [] }), refreshSettings() {}, refreshAchievements() {},
@@ -93,6 +96,35 @@ test('Play never follows a failure, a cancel, a PC Setup action, an update or th
 })
 
 const setupNote = 'This preparation will not start the game, because PC Setup was used.'
+const anisoNote = 'This preparation will not start the game, because anisotropic filtering was changed.'
+
+test('changing anisotropy during shader preparation cancels auto-Play with a notice', async () => {
+  const s = fixture()
+  assert.deepEqual(await prepare(s, undefined, s => {
+    s.setLaunchOptionValue('anisotropy', '8')
+    assert.equal(s.autoPlayPending, false)
+    assert.deepEqual(s.notices.at(-1), [anisoNote, false])
+    // A second change after cancellation does not repeat the notice.
+    s.setLaunchOptionValue('anisotropy', '16')
+  }), ['shaders'])
+  assert.equal(s.notices.filter(([text]) => text === anisoNote).length, 1)
+  assert.equal(s.config.launch.anisotropy, '16')
+
+  // Unrelated launch options or re-selecting the same anisotropy do not cancel auto-Play.
+  const same = fixture()
+  assert.deepEqual(await prepare(same, undefined, s => {
+    s.setLaunchOptionValue('anisotropy', 'default')
+    s.setLaunchOptionValue('skipIntro', true)
+  }), ['shaders', 'play'])
+  assert.ok(!same.notices.some(([text]) => text === anisoNote))
+
+  // No notice when idle or when playAfterShaders is turned off.
+  const idle = fixture()
+  idle.setLaunchOptionValue('anisotropy', '4')
+  const off = fixture({ playAfterShaders: false })
+  assert.deepEqual(await prepare(off, undefined, s => s.setLaunchOptionValue('anisotropy', '4')), ['shaders'])
+  for (const state of [idle, off]) assert.ok(!state.notices.some(([text]) => text === anisoNote))
+})
 
 test('a PC Setup action during a preparation says that the preparation will not start the game', async () => {
   // Links and Windows pages too: any action cancels Play, so each says so.

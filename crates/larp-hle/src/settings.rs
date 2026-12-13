@@ -30,7 +30,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
+use larp_game::settings::{
+    BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, UPSCALER_SCALE_MAX_PERCENT,
+    UPSCALER_SCALE_MIN_PERCENT, When, parse_upscaler_percent, parse_upscaler_scale, size, size_of,
+};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
@@ -40,6 +43,44 @@ pub use menu::{
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
 type Pick = Option<usize>;
+
+const UPSCALER_PERCENT_COUNT: usize =
+    (UPSCALER_SCALE_MAX_PERCENT - UPSCALER_SCALE_MIN_PERCENT) as usize + 1;
+
+fn custom_upscaler_percent(def: &Setting, index: usize) -> Option<u8> {
+    if def.target == Target::UpscalerScale && index >= def.choices.len() {
+        let offset = index - def.choices.len();
+        (offset < UPSCALER_PERCENT_COUNT).then_some(UPSCALER_SCALE_MIN_PERCENT + offset as u8)
+    } else {
+        None
+    }
+}
+
+fn pick_count(def: &Setting) -> usize {
+    match def.target {
+        Target::UpscalerScale => def.choices.len() + UPSCALER_PERCENT_COUNT,
+        _ => def.choices.len(),
+    }
+}
+
+fn pick_value(def: &Setting, pick: Pick) -> Option<f64> {
+    pick.and_then(|i| {
+        if let Some(c) = def.choices.get(i) {
+            Some(c.value)
+        } else {
+            custom_upscaler_percent(def, i).map(|pct| f64::from(pct) / 100.0)
+        }
+    })
+}
+
+fn pick_save_text(def: &Setting, pick: Pick) -> String {
+    match pick {
+        None => "default".to_owned(),
+        Some(i) if let Some(c) = def.choices.get(i) => c.text.to_owned(),
+        Some(i) if let Some(pct) = custom_upscaler_percent(def, i) => format!("{pct}%"),
+        Some(_) => "default".to_owned(),
+    }
+}
 
 struct Opt {
     def: &'static Setting,
@@ -66,7 +107,7 @@ impl Opt {
         self.env
             .as_ref()
             .map(|e| e.1)
-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or_else(|| pick_value(self.def, self.running))
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -86,10 +127,17 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             None if self.def.target == Target::FirstPersonFov => "Game default".to_owned(),
+            Some(i) if self.def.target == Target::DisplaySync => match self.def.choices[i].text {
+                "vrr" => "FreeSync / G-SYNC",
+                "vsync" => "VSync",
+                _ => "Allow tearing",
+            }
+            .to_owned(),
             Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
             }
+            Some(i) if let Some(pct) = custom_upscaler_percent(self.def, i) => format!("{pct}%"),
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None => match self.title {
@@ -158,6 +206,12 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     {
         return Some(Some(i));
     }
+    if s.target == Target::UpscalerScale
+        && let Some(pct) = parse_upscaler_percent(value)
+    {
+        let idx = s.choices.len() + usize::from(pct - UPSCALER_SCALE_MIN_PERCENT);
+        return Some(Some(idx));
+    }
     let n = value.parse::<f64>().ok()?;
     s.choices
         .iter()
@@ -192,11 +246,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        Target::UpscalerScale => {
+            parse_upscaler_scale(&text).or_else(|| parse_scale_env(&text, 0.33, 1.0))
+        }
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -226,6 +278,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // `default` explicitly overrides settings.ini back to Mode::Default ("no tearing").
+        Target::DisplaySync => match text.trim() {
+            t if t.eq_ignore_ascii_case("default") => Some(0.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
         Target::FrameWarp => larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8)),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
@@ -246,7 +303,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
+        Target::RayReconstruction | Target::ScreenEffect(_) | Target::LensFlares | Target::Hdr => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -313,8 +370,18 @@ fn ours(target: Target, value: Option<f64>) {
                 ScreenEffect::AimVignette => {}
             }
         }
+        Target::LensFlares => crate::screenfx::set_lens_flares(value.is_none_or(|v| v >= 0.5)),
         // Borderless fullscreen by default unless windowed is chosen.
         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
+        Target::DisplaySync => {
+            use larp_gpu::display_sync::Mode;
+            larp_gpu::display_sync::ask(match value {
+                Some(1.0) => Mode::Vrr,
+                Some(2.0) => Mode::Vsync,
+                Some(3.0) => Mode::Tearing,
+                _ => Mode::Default,
+            });
+        }
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
@@ -342,12 +409,14 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
+        Target::DisplaySync => larp_gpu::display_sync::status(),
         Target::Hdr => larp_gpu::hdr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::FirstPerson
         | Target::FirstPersonFov
         | Target::ScreenEffect(_)
+        | Target::LensFlares
         | Target::DrawScale
         | Target::PanelScale
         | Target::PanelPos
@@ -457,7 +526,22 @@ pub fn load(path: PathBuf) {
             path.display()
         );
     }
+    let mut explicit_display_sync = false;
+    let mut legacy_vsync: Option<bool> = None;
     for e in file.entries() {
+        if e.key == "vsync" {
+            match e.value.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" | "yes" => legacy_vsync = Some(true),
+                "0" | "off" | "false" | "no" | "default" => legacy_vsync = Some(false),
+                _ => tracing::warn!(
+                    "settings: {} line {}: `{}` is not a value of legacy vsync (off, on), ignored",
+                    path.display(),
+                    e.line,
+                    e.value
+                ),
+            }
+            continue;
+        }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
@@ -481,7 +565,12 @@ pub fn load(path: PathBuf) {
             continue;
         }
         match parse(o.def, e.value) {
-            Some(pick) => o.wanted = pick,
+            Some(pick) => {
+                o.wanted = pick;
+                if o.def.target == Target::DisplaySync {
+                    explicit_display_sync = true;
+                }
+            }
             None => tracing::warn!(
                 "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
                 path.display(),
@@ -491,6 +580,12 @@ pub fn load(path: PathBuf) {
                 file::values(o.def)
             ),
         }
+    }
+    if !explicit_display_sync
+        && legacy_vsync == Some(true)
+        && let Some(o) = opts.iter_mut().find(|o| o.def.target == Target::DisplaySync)
+    {
+        o.wanted = parse(o.def, "vsync").flatten();
     }
     for o in &mut opts {
         o.running = o.wanted;
@@ -726,7 +821,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
+            | Target::LensFlares
             | Target::DisplayMode
+            | Target::DisplaySync
             | Target::Hdr
             | Target::DrawScale
             | Target::CrowdDensity
@@ -766,7 +863,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
+            | Target::LensFlares
             | Target::DisplayMode
+            | Target::DisplaySync
             | Target::Hdr
             | Target::DrawScale
             | Target::CrowdDensity
@@ -1602,5 +1701,418 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn display_sync_cycles_live_in_picture_and_migrates_legacy_vsync() {
+        use std::fs;
+
+        const CHILD: &str = "LARP_TEST_DISPLAY_SYNC";
+        let Ok(case) = std::env::var(CHILD) else {
+            let def = SETTINGS.iter().find(|s| s.target == Target::DisplaySync).unwrap();
+            assert!(file::default_text().contains("display_sync = default\n"));
+            let opt = Opt { def, wanted: None, running: None, queued: None, title: None, env: None };
+            assert_eq!(opt.text(None), "default (no tearing)");
+            assert_eq!(opt.text(parse(def, "vrr").unwrap()), "FreeSync / G-SYNC");
+            assert_eq!(opt.text(parse(def, "vsync").unwrap()), "VSync");
+            assert_eq!(opt.text(parse(def, "tearing").unwrap()), "Allow tearing");
+
+            for (case, sync_env, vsync_env) in [
+                ("menu_cycle", None, None),
+                ("legacy_ini_vsync", None, None),
+                ("env_display_sync", Some("vsync"), None),
+                ("env_display_sync_default", Some("default"), None),
+                ("legacy_env_vsync", None, Some("1")),
+            ] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, case)
+                    .env_remove("LARP_DISPLAY_SYNC")
+                    .env_remove("LARP_VSYNC");
+                if let Some(v) = sync_env {
+                    cmd.env("LARP_DISPLAY_SYNC", v);
+                }
+                if let Some(v) = vsync_env {
+                    cmd.env("LARP_VSYNC", v);
+                }
+                let output = cmd.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{case}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+
+        let path = std::env::temp_dir().join(format!("larp-display-sync-{}.ini", std::process::id()));
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        let row = SETTINGS
+            .iter()
+            .filter(|s| s.page == larp_game::settings::Page::Picture && !s.at_launch() && !s.ini_only())
+            .position(|s| s.target == Target::DisplaySync)
+            .unwrap();
+
+        match case.as_str() {
+            "menu_cycle" => {
+                let text = "[picture]\ndisplay_sync = default\nframe_rate = 40\nsync_interval = 2\n";
+                fs::write(&path, text).unwrap();
+                load(path.clone());
+                press(TOGGLE);
+                for _ in 0..row {
+                    press(DOWN);
+                }
+                for mode in ["vrr", "vsync", "tearing", "default"] {
+                    press(CONFIRM);
+                    press(RIGHT);
+                    press(CONFIRM);
+                    assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("default", mode));
+                    assert!(!QUEUED.load(Ordering::Acquire));
+                    let status = ours_status(Target::DisplaySync);
+                    // No swap chain in this test, so both immediate modes fall back.
+                    assert!(
+                        status.starts_with(match mode {
+                            "vsync" => "VSync",
+                            "default" => "No tearing",
+                            _ => "Unavailable",
+                        }),
+                        "{mode}: {status}"
+                    );
+                }
+                press(TOGGLE);
+            }
+            "legacy_ini_vsync" => {
+                fs::write(&path, "[picture]\nvsync = on\n").unwrap();
+                load(path.clone());
+                assert!(ours_status(Target::DisplaySync).starts_with("VSync"));
+
+                fs::write(&path, "[picture]\nvsync = off\n").unwrap();
+                load(path.clone());
+                assert!(ours_status(Target::DisplaySync).starts_with("No tearing"));
+
+                // Explicit display_sync always wins over a leftover legacy vsync key.
+                fs::write(&path, "[picture]\nvsync = on\ndisplay_sync = default\n").unwrap();
+                load(path.clone());
+                assert!(ours_status(Target::DisplaySync).starts_with("No tearing"));
+
+                fs::write(&path, "[picture]\ndisplay_sync = tearing\nvsync = on\n").unwrap();
+                load(path.clone());
+                assert!(ours_status(Target::DisplaySync).starts_with("Unavailable"));
+            }
+            "env_display_sync" => {
+                let text = "[picture]\ndisplay_sync = default\n";
+                fs::write(&path, text).unwrap();
+                load(path.clone());
+                assert!(ours_status(Target::DisplaySync).starts_with("VSync"));
+                press(TOGGLE);
+                for _ in 0..row {
+                    press(DOWN);
+                }
+                press(CONFIRM);
+                press(RIGHT);
+                press(CONFIRM);
+                assert_eq!(fs::read_to_string(&path).unwrap(), text);
+                press(TOGGLE);
+            }
+            "env_display_sync_default" => {
+                // `LARP_DISPLAY_SYNC=default` must override settings.ini back to no tearing.
+                for saved in ["vrr", "vsync"] {
+                    fs::write(&path, format!("[picture]\ndisplay_sync = {saved}\n")).unwrap();
+                    load(path.clone());
+                    assert!(
+                        ours_status(Target::DisplaySync).starts_with("No tearing"),
+                        "{saved}: {}",
+                        ours_status(Target::DisplaySync)
+                    );
+                }
+            }
+            "legacy_env_vsync" => {
+                fs::write(&path, "[picture]\ndisplay_sync = default\n").unwrap();
+                load(path.clone());
+                assert!(ours_status(Target::DisplaySync).starts_with("VSync"));
+            }
+            other => panic!("unexpected case {other}"),
+        }
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn upscaler_scale_parses_custom_percentages_env_and_steps_in_menu() {
+        use std::fs;
+
+        const CHILD: &str = "LARP_TEST_UPSCALER_SCALE";
+        let Ok(case) = std::env::var(CHILD) else {
+            let def = SETTINGS.iter().find(|d| d.target == Target::UpscalerScale).unwrap();
+            assert!(file::default_text().contains("upscaler_mode = default\n"));
+            assert_eq!(parse(def, "default"), Some(None));
+            for (preset, expected) in [
+                ("native", 1.0),
+                ("ultra quality", 0.77),
+                ("quality", 2.0 / 3.0),
+                ("balanced", 0.58),
+                ("performance", 0.5),
+                ("ultra performance", 1.0 / 3.0),
+            ] {
+                let p = parse(def, preset).unwrap();
+                assert_eq!(pick_value(def, p), Some(expected), "{preset}");
+                assert_eq!(pick_save_text(def, p), preset);
+            }
+            for (pct_text, expected) in [("33%", 0.33), ("42%", 0.42), ("77%", 0.77), ("100%", 1.0)] {
+                let p = parse(def, pct_text).unwrap();
+                assert_eq!(pick_value(def, p), Some(expected), "{pct_text}");
+                assert_eq!(pick_save_text(def, p), pct_text);
+            }
+            for invalid in ["32%", "101%", "42.5%", "+42%", "-42%", "0%", "bad", ""] {
+                assert_eq!(parse(def, invalid), None, "{invalid}");
+            }
+
+            for (case, env_val) in [
+                ("series_x_menu", None),
+                ("series_s_hides_over_77", None),
+                ("env_percent", Some("42%")),
+                ("env_factor", Some("0.67")),
+                ("env_preset", Some("quality")),
+                ("env_low_oob", Some("32%")),
+                ("env_high_oob", Some("101%")),
+            ] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, case)
+                    .env_remove("LARP_UPSCALER_SCALE");
+                if let Some(v) = env_val {
+                    cmd.env("LARP_UPSCALER_SCALE", v);
+                }
+                let output = cmd.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{case}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+
+        let path = std::env::temp_dir().join(format!("larp-upscaler-scale-{}.ini", std::process::id()));
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        let row = SETTINGS
+            .iter()
+            .filter(|s| s.page == larp_game::settings::Page::Picture && !s.at_launch() && !s.ini_only())
+            .position(|s| s.target == Target::UpscalerScale)
+            .unwrap();
+        let current_written = || {
+            let guard = state();
+            let s = guard.as_ref().unwrap();
+            let o = s.opts.iter().find(|o| o.def.target == Target::UpscalerScale).unwrap();
+            (o.text(o.wanted), o.written())
+        };
+
+        match case.as_str() {
+            "series_x_menu" => {
+                larp_gpu::console::set(larp_gpu::console::Console::SeriesX);
+                let text = "[picture]\nupscaler_mode = 42%\n";
+                fs::write(&path, text).unwrap();
+                load(path.clone());
+                assert_eq!(current_written(), ("42%".to_owned(), Some(0.42)));
+
+                press(TOGGLE);
+                for _ in 0..row {
+                    press(DOWN);
+                }
+                press(CONFIRM);
+                press(RIGHT);
+                press(CONFIRM);
+                assert_eq!(fs::read_to_string(&path).unwrap(), "[picture]\nupscaler_mode = 43%\n");
+                assert_eq!(current_written(), ("43%".to_owned(), Some(0.42)));
+
+                press(CONFIRM);
+                press(LEFT);
+                press(LEFT);
+                press(CONFIRM);
+                assert_eq!(fs::read_to_string(&path).unwrap(), "[picture]\nupscaler_mode = 41%\n");
+                press(TOGGLE);
+
+                // Reloading saved custom percentage restores it cleanly.
+                load(path.clone());
+                assert_eq!(current_written(), ("41%".to_owned(), Some(0.41)));
+
+                // Wrapping across 100% <-> default works on Series X.
+                fs::write(&path, "[picture]\nupscaler_mode = 100%\n").unwrap();
+                load(path.clone());
+                assert_eq!(current_written(), ("100%".to_owned(), Some(1.0)));
+                press(TOGGLE);
+                for _ in 0..row {
+                    press(DOWN);
+                }
+                press(CONFIRM);
+                press(RIGHT);
+                press(CONFIRM);
+                assert_eq!(fs::read_to_string(&path).unwrap(), "[picture]\nupscaler_mode = default\n");
+                press(CONFIRM);
+                press(LEFT);
+                press(CONFIRM);
+                assert_eq!(fs::read_to_string(&path).unwrap(), "[picture]\nupscaler_mode = 100%\n");
+                press(TOGGLE);
+            }
+            "series_s_hides_over_77" => {
+                larp_gpu::console::set(larp_gpu::console::Console::SeriesS);
+                fs::write(&path, "[picture]\nupscaler_mode = 77%\n").unwrap();
+                load(path.clone());
+                press(TOGGLE);
+                for _ in 0..row {
+                    press(DOWN);
+                }
+                // Stepping right from 77% skips hidden 78%..=100% straight to default.
+                press(CONFIRM);
+                press(RIGHT);
+                press(CONFIRM);
+                assert_eq!(fs::read_to_string(&path).unwrap(), "[picture]\nupscaler_mode = default\n");
+                // Stepping right from default skips hidden native straight to ultra quality.
+                press(CONFIRM);
+                press(RIGHT);
+                press(CONFIRM);
+                assert_eq!(fs::read_to_string(&path).unwrap(), "[picture]\nupscaler_mode = ultra quality\n");
+                // Stepping left twice goes default -> 77% (skipping hidden 100%..=78%).
+                press(CONFIRM);
+                press(LEFT);
+                press(LEFT);
+                press(CONFIRM);
+                assert_eq!(fs::read_to_string(&path).unwrap(), "[picture]\nupscaler_mode = 77%\n");
+                press(TOGGLE);
+            }
+            "env_percent" => {
+                fs::write(&path, "[picture]\nupscaler_mode = quality\n").unwrap();
+                load(path.clone());
+                assert_eq!(current_written().1, Some(0.42));
+            }
+            "env_factor" => {
+                fs::write(&path, "[picture]\nupscaler_mode = quality\n").unwrap();
+                load(path.clone());
+                assert_eq!(current_written().1, Some(0.67));
+            }
+            "env_preset" => {
+                fs::write(&path, "[picture]\nupscaler_mode = 42%\n").unwrap();
+                load(path.clone());
+                assert_eq!(current_written().1, Some(2.0 / 3.0));
+            }
+            "env_low_oob" | "env_high_oob" => {
+                // Invalid out-of-range env values are ignored and fall back to the file.
+                fs::write(&path, "[picture]\nupscaler_mode = 42%\n").unwrap();
+                load(path.clone());
+                assert_eq!(current_written(), ("42%".to_owned(), Some(0.42)));
+            }
+            other => panic!("unexpected case {other}"),
+        }
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn lens_flares_toggles_live_saves_and_respects_environment() {
+        use std::fs;
+
+        const CHILD: &str = "LARP_TEST_LENS_FLARES";
+        let Ok(case) = std::env::var(CHILD) else {
+            let def = SETTINGS.iter().find(|d| d.target == Target::LensFlares).unwrap();
+            assert_eq!(def.when, When::Now);
+            assert_eq!(def.env, Some("LARP_LENS_FLARES"));
+            assert!(file::default_text().contains("lens_flares = default\n"));
+
+            for (case, env_val) in [
+                ("menu_live", None),
+                ("env_off", Some("off")),
+                ("env_zero", Some("0")),
+                ("env_on", Some("1")),
+            ] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, case)
+                    .env_remove("LARP_LENS_FLARES");
+                if let Some(v) = env_val {
+                    cmd.env("LARP_LENS_FLARES", v);
+                }
+                let output = cmd.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{case}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+
+        let path = std::env::temp_dir().join(format!("larp-lens-flares-{}.ini", std::process::id()));
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        let row = SETTINGS
+            .iter()
+            .filter(|s| s.page == larp_game::settings::Page::Picture && !s.at_launch() && !s.ini_only())
+            .position(|s| s.target == Target::LensFlares)
+            .unwrap();
+
+        match case.as_str() {
+            "menu_live" => {
+                let text = "[picture]\nlens_flares = default\n";
+                fs::write(&path, text).unwrap();
+                load(path.clone());
+                assert!(crate::screenfx::lens_flares_enabled());
+
+                press(TOGGLE);
+                for _ in 0..row {
+                    press(DOWN);
+                }
+                for (expected_text, enabled) in [("off", false), ("on", true), ("default", true)] {
+                    press(CONFIRM);
+                    press(RIGHT);
+                    press(CONFIRM);
+                    assert_eq!(crate::screenfx::lens_flares_enabled(), enabled);
+                    assert_eq!(
+                        fs::read_to_string(&path).unwrap(),
+                        text.replace("default", expected_text)
+                    );
+                    assert!(!QUEUED.load(Ordering::Acquire));
+                }
+                press(TOGGLE);
+
+                // Reloading saved off state disables lens flares at startup.
+                fs::write(&path, "[picture]\nlens_flares = off\n").unwrap();
+                load(path.clone());
+                assert!(!crate::screenfx::lens_flares_enabled());
+            }
+            "env_off" | "env_zero" => {
+                let text = "[picture]\nlens_flares = on\n";
+                fs::write(&path, text).unwrap();
+                load(path.clone());
+                assert!(!crate::screenfx::lens_flares_enabled());
+                press(TOGGLE);
+                for _ in 0..row {
+                    press(DOWN);
+                }
+                press(CONFIRM);
+                press(RIGHT);
+                press(CONFIRM);
+                assert_eq!(fs::read_to_string(&path).unwrap(), text);
+                press(TOGGLE);
+            }
+            "env_on" => {
+                fs::write(&path, "[picture]\nlens_flares = off\n").unwrap();
+                load(path.clone());
+                assert!(crate::screenfx::lens_flares_enabled());
+            }
+            other => panic!("unexpected case {other}"),
+        }
+
+        fs::remove_file(path).unwrap();
     }
 }

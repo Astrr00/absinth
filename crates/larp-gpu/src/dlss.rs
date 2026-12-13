@@ -142,7 +142,7 @@ pub fn render_pools_ready(width: u32, height: u32) {
     if BUDGETED_OUTPUT.set((width, height)).is_ok()
         && TAKEN.load(Relaxed) == NOT_TAKEN && SIZES.load(Relaxed) == 0
         && RESET_REQUEST.load(Relaxed) != 0
-        && let Some(scale) = dlss_mip_scale(selection(), None)
+        && let Some(scale) = early_mip_scale(selection(), None, crate::mip_bias::mode())
     {
         crate::mip_bias::set_scale(Some(scale));
     }
@@ -165,12 +165,20 @@ pub fn native_available() -> bool {
 
 // Keep the previous Series S guard for custom near-native scales. Only
 // exactly 1.0 opts into DLAA, including LARP_UPSCALER_SCALE overrides.
+// Custom scales above Ultra Quality (77%) require the same checked Series S
+// native budget so >1440p outputs cannot overflow the Series S render pools.
 const NATIVE: f32 = 0.98;
+const ULTRA_QUALITY: f32 = 0.77;
 const QUALITY: f32 = 2.0 / 3.0;
 
 fn resolved_scale(scale: f32, console: Console, upscaler: u32, output: Option<(u32, u32)>) -> f32 {
-    if console == Console::SeriesS && scale >= NATIVE && (scale != 1.0 || !native_allowed(console, upscaler, output)) {
-        return QUALITY;
+    if console == Console::SeriesS {
+        if scale >= NATIVE && (scale != 1.0 || !native_allowed(console, upscaler, output)) {
+            return QUALITY;
+        }
+        if scale > ULTRA_QUALITY && scale < NATIVE && !native_allowed(console, upscaler, output) {
+            return ULTRA_QUALITY;
+        }
     }
     scale
 }
@@ -217,7 +225,7 @@ pub fn ask_scale(scale: f64) {
 pub fn reset_hooked(request: usize) {
     RESET_REQUEST.store(request, Relaxed);
     // Both upscaler hooks are installed and the title has not started.
-    if let Some(scale) = dlss_mip_scale(selection(), None) {
+    if let Some(scale) = early_mip_scale(selection(), None, crate::mip_bias::mode()) {
         crate::mip_bias::set_scale(Some(scale));
     }
 }
@@ -315,10 +323,11 @@ pub(crate) fn on() -> bool {
 }
 
 // Tequila 94e3ef8: the first samplers can precede the first dispatch.
-// Use only the selected, available DLSS backend and replace the provisional
-// scale as soon as the title sizes its targets (including tile rounding).
-fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
-    (upscaler_of(selected) == DLSS)
+// For auto-soft also cover selected FSR/XeSS backends. Replace the
+// provisional scale as soon as the title sizes its targets (tile rounding).
+fn early_mip_scale(selected: u64, measured: Option<f32>, mode: crate::mip_bias::Mode) -> Option<f32> {
+    let backend = upscaler_of(selected);
+    (backend == DLSS || (mode == crate::mip_bias::Mode::AutoSoft && matches!(backend, FSR | XESS)))
         .then(|| measured.unwrap_or_else(|| f32::from_bits(selected as u32)))
         .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
 }
@@ -354,12 +363,14 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let selected = taken();
     let mut scale = f32::from_bits(selected as u32);
     // Check the hook arguments too: a changed or substituted output must
-    // never inherit a different size's permission to render natively.
-    let mismatch = scale == 1.0
-        && crate::console::current() == Console::SeriesS
+    // never inherit a different size's permission to render natively or above 77%.
+    let unbudgeted = crate::console::current() == Console::SeriesS
         && BUDGETED_OUTPUT.get().copied() != Some((width as u32, height as u32));
+    let mismatch = scale == 1.0 && unbudgeted;
     if mismatch {
         scale = QUALITY;
+    } else if unbudgeted && scale > ULTRA_QUALITY && scale < 1.0 {
+        scale = ULTRA_QUALITY;
     }
     if mismatch || native_fallback(selected) {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -374,7 +385,7 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let render = scaled_size(width, height, scale, upscaler_of(selected));
     // The size hook can be installed even if the mode hook failed.
     if width > 0 && render.0 > 0 && NOT_USED.get().is_none()
-        && let Some(scale) = dlss_mip_scale(selected, Some(render.0 as f32 / width as f32))
+        && let Some(scale) = early_mip_scale(selected, Some(render.0 as f32 / width as f32), crate::mip_bias::mode())
     {
         crate::mip_bias::set_scale(Some(scale));
     }
@@ -1463,21 +1474,30 @@ fn ensure_feature(
     }) {
         return (slot.feature.clone(), false);
     }
-    // A refused request can coexist with a different, prewarmed SR
-    // feature. A cache hit on the refusal must leave that fallback intact.
-    if slot.refused == Some(request) {
-        return (None, false);
-    }
-    let feature = {
+    slot.replace_incompatible(request, || {
         let _held = lock();
-        make_feature(ngx, ctx, raw, request).map(Arc::new)
-    };
-    slot.refused = feature.is_none().then_some(request);
-    let old = std::mem::replace(&mut slot.feature, feature.clone());
-    // Dropping the last share calls NGX and takes its lock.
-    drop(slot);
-    drop(old);
-    (feature, true)
+        make_feature(ngx, ctx, raw, request)
+    })
+}
+
+impl<T> FeatureSlot<T> {
+    fn replace_incompatible(
+        &mut self,
+        request: FeatureRequest,
+        create: impl FnOnce() -> Option<T>,
+    ) -> (Option<Arc<T>>, bool) {
+        // A cached refusal must leave any prewarmed fallback intact.
+        if self.refused == Some(request) {
+            return (None, false);
+        }
+        // Retire the slot's share before allocating the replacement. The last
+        // drop takes the NGX lock, so it must run before create acquires it.
+        // Submitted lists retain their own shares until the GPU is done.
+        drop(self.feature.take());
+        self.feature = create().map(Arc::new);
+        self.refused = self.feature.is_none().then_some(request);
+        (self.feature.clone(), true)
+    }
 }
 
 fn release_idle(slot: &Mutex<FeatureSlot>) -> bool {
@@ -2096,17 +2116,87 @@ mod tests {
     }
 
     #[test]
-    fn early_mip_scale_tracks_only_dlss_then_uses_the_aligned_width() {
+    fn early_mip_scale_tracks_eligible_backends_then_uses_the_aligned_width() {
+        use crate::mip_bias::Mode;
         let selected = |backend: u32| (u64::from(backend) << super::UPSCALER_SHIFT) | u64::from(QUALITY.to_bits());
-        assert_eq!(super::dlss_mip_scale(selected(DLSS), None), Some(QUALITY));
-        let measured = 848.0 / 1280.0;
-        assert_eq!(super::dlss_mip_scale(selected(DLSS), Some(measured)), Some(measured));
-        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-            assert_eq!(super::dlss_mip_scale(selected(DLSS), Some(invalid)), None);
+        for mode in [Mode::Auto, Mode::AutoSoft, Mode::Off, Mode::Offset(-0.5)] {
+            for backend in [OWN, DLSS, FSR, XESS] {
+                let scale = |r| super::early_mip_scale(selected(backend), r, mode);
+                let early = backend == DLSS || (backend != OWN && mode == Mode::AutoSoft);
+                let measured = 1712.0 / 2560.0;
+                assert_eq!(scale(None), early.then_some(QUALITY));
+                assert_eq!(scale(Some(measured)), early.then_some(measured));
+                for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+                    assert_eq!(scale(Some(invalid)), None);
+                }
+            }
         }
-        for backend in [OWN, FSR, XESS] {
-            assert_eq!(super::dlss_mip_scale(selected(backend), None), None);
-            assert_eq!(super::dlss_mip_scale(selected(backend), Some(measured)), None);
+    }
+
+    #[test]
+    fn replacing_a_feature_retires_only_the_slot_before_creation() {
+        use std::sync::Arc;
+        let request = super::FeatureRequest {
+            render: [1280, 720],
+            output: [1920, 1080],
+            quality: 1,
+            auto_exposure: true,
+            packed: None,
+        };
+        for in_flight in [false, true] {
+            let mut slot = super::FeatureSlot { feature: Some(Arc::new(1)), refused: None };
+            let old = Arc::downgrade(slot.feature.as_ref().unwrap());
+            let list = in_flight.then(|| slot.feature.clone().unwrap());
+            let (new, attempted) = slot.replace_incompatible(request, || {
+                assert_eq!(old.upgrade().is_some(), in_flight);
+                Some(2)
+            });
+            assert!(attempted && new.as_deref() == Some(&2));
+            drop(list);
+            assert!(old.upgrade().is_none());
+            let (failed, attempted) = slot.replace_incompatible(request, || None);
+            assert!(failed.is_none() && attempted);
+            slot.install_standby(&Some(Arc::new(3)));
+            let (_, attempted) = slot.replace_incompatible(request, || panic!("cached refusal"));
+            assert!(!attempted);
+            assert_eq!(slot.feature.as_deref(), Some(&3));
+        }
+    }
+
+    #[test]
+    fn custom_percentage_scales_round_to_tiles_and_clamp_above_77_on_unbudgeted_series_s() {
+        assert_eq!(scaled_size(3840, 2160, 0.40, DLSS), (1536, 864));
+        assert_eq!(scaled_size(3840, 2160, 0.42, DLSS), (1616, 912));
+        assert_eq!(scaled_size(3440, 1440, 0.40, DLSS), (1376, 576));
+        assert_eq!(scaled_size(3440, 1440, 0.42, DLSS), (1440, 608));
+        assert_eq!(scaled_size(3840, 2160, 0.85, DLSS), (3264, 1840));
+        assert_eq!(scaled_size(3840, 2160, 0.95, DLSS), (3648, 2048));
+        for (w, h) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            for scale in [0.40f32, 0.42, 0.85, 0.95] {
+                let (rw, rh) = scaled_size(w, h, scale, DLSS);
+                assert_eq!((rw % 16, rh % 16), (0, 0));
+                assert!(rw <= w && rh <= h);
+            }
+        }
+        // 40% and 42% are allowed on both consoles at every output.
+        for scale in [0.40f32, 0.42] {
+            assert_eq!(resolved_scale(scale, Console::SeriesS, DLSS, Some((3840, 2160))), scale);
+            assert_eq!(resolved_scale(scale, Console::SeriesS, FSR, None), scale);
+            assert_eq!(resolved_scale(scale, Console::SeriesX, DLSS, None), scale);
+        }
+        // 85% and 95% on Series S are clamped to 77% when native pools are not allowed.
+        for scale in [0.85f32, 0.95] {
+            for output in [None, Some((3440, 1440)), Some((3840, 2160))] {
+                assert_eq!(resolved_scale(scale, Console::SeriesS, DLSS, output), super::ULTRA_QUALITY);
+            }
+            for backend in [OWN, FSR, XESS] {
+                assert_eq!(resolved_scale(scale, Console::SeriesS, backend, Some((1920, 1080))), super::ULTRA_QUALITY);
+            }
+            // Allowed on checked Series S DLSS <=1440p and always on Series X.
+            assert_eq!(resolved_scale(scale, Console::SeriesS, DLSS, Some((1920, 1080))), scale);
+            assert_eq!(resolved_scale(scale, Console::SeriesS, DLSS, Some((2560, 1440))), scale);
+            assert_eq!(resolved_scale(scale, Console::SeriesX, DLSS, None), scale);
+            assert_eq!(resolved_scale(scale, Console::SeriesX, FSR, None), scale);
         }
     }
 

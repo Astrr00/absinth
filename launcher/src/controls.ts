@@ -98,6 +98,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'frameGenerationUi',
+    label: 'DLSS-G HUD recomposition',
+    description: 'Keeps HUD text and subtitles sharper during DLSS Frame Generation on separate UI planes (Series S and ultrawide).',
+    control: 'toggle',
+  },
+  {
     key: 'perfOverlay',
     label: 'Performance Overlay',
     description: 'Press F9 to show FPS, frame time and video memory use.',
@@ -187,18 +193,6 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
-    key: 'allowTearing',
-    label: 'Allow tearing',
-    description: 'Reduces input delay. Turn off if you see horizontal lines.',
-    control: 'toggle',
-  },
-  {
-    key: 'vsync',
-    label: 'VSync',
-    description: 'Prevents screen tearing but can add input delay.',
-    control: 'toggle',
-  },
-  {
     key: 'gameLanguage',
     label: 'Game Language',
     description: 'Changes game text and subtitles.',
@@ -249,6 +243,13 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'In-Game Photo Export',
     description: 'Automatically saves Phone Camera and Photo Mode pictures as JPEG files in your Photos folder.',
     control: 'toggle',
+  },
+  {
+    key: 'anisotropy',
+    label: 'Minimum anisotropic filtering',
+    description: 'May sharpen tiled textures with mipmaps at shallow viewing angles and increase GPU time. Higher game settings stay in effect. Default keeps LARP_ANISOTROPY.',
+    control: 'select',
+    choices: [['default', 'Default'], ['2', '2×'], ['4', '4×'], ['8', '8×'], ['16', '16×']],
   },
   {
     key: 'asyncCompute',
@@ -311,11 +312,17 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'autoMipBias',
+    label: 'Automatic mip bias (auto-soft)',
+    description: 'Uses the upscaling ratio in place of the saved launcher value. Adds to the game’s mip bias and may increase shimmer.',
+    control: 'toggle',
+  },
+  {
     key: 'mipBias',
     label: 'Texture Mip Bias',
     description: 'Lower values sharpen textures but may cause shimmer.',
     control: 'decimal',
-    placeholder: 'Auto',
+    placeholder: 'Default',
   },
   {
     key: 'streamBudget',
@@ -494,10 +501,10 @@ export const graphicsTabFields: string[] = [
   'hdr',
   'resolution',
   'ultrawide',
-  'allowTearing',
-  'vsync',
+  'display_sync',
   'frame_rate',
   'texture_detail',
+  'anisotropy',
   'gamma',
   'first_person',
   'first_person_fov',
@@ -519,6 +526,7 @@ export const postfxFields: string[] = [
   'aim_vignette',
   'dark_edges',
   'heat_haze',
+  'lens_flares',
 ]
 
 /** World detail & population: lower to cut CPU load in the city (applied live). */
@@ -533,6 +541,7 @@ export const upscalingTabFields: string[] = [
   'frame_generation',
   'frame_generator',
   'useMfgUnlocker',
+  'frameGenerationUi',
   'reflex',
 ]
 
@@ -551,6 +560,7 @@ export const advancedEngineFields: string[] = [
   'lazyPipelines',
   'gpuCrashDiagnostics',
   'subrenderWorkers',
+  'autoMipBias',
   'mipBias',
   'streamBudget',
   'cardBudget',
@@ -568,11 +578,12 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
+  display_sync: 'Enable FreeSync or G-SYNC on your monitor and in the driver first. VRR caps FPS below the refresh rate, including generated frames.',
   hdr: 'Turn on HDR in Windows first. Restart the game to apply.',
   resolution: 'Higher resolutions look sharper and use more video memory.',
   frame_rate: 'Limits FPS for steadier motion.',
   upscaler: 'Boosts FPS by rendering fewer pixels.',
-  upscaler_mode: 'Choose Quality for detail, Performance for speed or DLAA for native resolution.',
+  upscaler_mode: 'Choose Quality for detail, Performance for speed, DLAA for native resolution or a custom percentage.',
   ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
   upscaler_sharpening: 'Adjusts edge sharpness after upscaling.',
   upscaler_sharpener: 'RCAS reduces halos. CAS brings out fine detail.',
@@ -586,6 +597,7 @@ export const friendlyDescriptions: Record<string, string> = {
   aim_vignette: 'Darkens corners when aiming or driving fast.',
   dark_edges: 'Turn back on if you see blocky edges.',
   heat_haze: 'Adds a shimmer above hot surfaces.',
+  lens_flares: 'Hides bright light and sun lens flares live (experimental, build 1.0.2.1).',
   draw_scale: 'Lower this to show fewer distant objects and improve FPS.',
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
@@ -764,18 +776,43 @@ export function allowsNative(profile: string, resolution: string, upscaler: stri
     && seriesSNative.has(outputSize(profile, resolution))
 }
 
+export const UPSCALER_SCALE_MIN_PERCENT = 33
+export const UPSCALER_SCALE_MAX_PERCENT = 100
+export const UPSCALER_SERIES_S_MAX_PERCENT = 77
+
 const renderScales = new Map([
   ['default', 0.5], ['native', 1], ['ultra quality', 0.77], ['quality', 2 / 3],
   ['balanced', 0.58], ['performance', 0.5], ['ultra performance', 1 / 3],
 ])
 
+export function parseUpscalerPercent(value: string): number | null {
+  const m = value.trim().match(/^(\d+)%$/)
+  if (!m) return null
+  const pct = Number(m[1])
+  if (!Number.isInteger(pct) || pct < UPSCALER_SCALE_MIN_PERCENT || pct > UPSCALER_SCALE_MAX_PERCENT) return null
+  return pct
+}
+
+export function upscalerPresetPercent(mode: string): number | null {
+  const scale = renderScales.get(mode.trim().toLowerCase())
+  return scale === undefined ? null : Math.round(scale * 100)
+}
+
 // Preview the requested size. F9 reports the actual dispatch after any backend fallback.
 export function renderDimensions(profile: string, resolution: string, mode: string, upscaler: string, nvidia: boolean): string {
   const output = outputSize(profile, resolution)
   const backend = upscaler === 'default' ? (nvidia ? 'dlss' : 'fsr') : upscaler
-  const effective = mode === 'native' && !allowsNative(profile, resolution, upscaler, nvidia) ? 'quality' : mode
-  const scale = renderScales.get(effective)
+  const customPct = parseUpscalerPercent(mode)
+  let scale = renderScales.get(mode) ?? (customPct !== null ? customPct / 100 : undefined)
   if (!scale || !/^\d+x\d+$/.test(output) || !['dlss', 'fsr', 'xess'].includes(backend)) return ''
+  if (profile === 'series-s') {
+    const nativeOk = allowsNative(profile, resolution, upscaler, nvidia)
+    if (scale >= 0.98 && (scale !== 1 || !nativeOk)) {
+      scale = 2 / 3
+    } else if (scale > 0.77 && scale < 0.98 && !nativeOk) {
+      scale = 0.77
+    }
+  }
   const unit = backend === 'dlss' && scale === 1 ? 1 : 16
   return output.split('x').map(Number).map(side =>
     Math.max(1, Math.min(Math.floor(side / unit), Math.round(side * Math.fround(scale) / unit))) * unit

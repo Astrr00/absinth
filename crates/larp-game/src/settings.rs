@@ -69,6 +69,10 @@ pub enum Target {
     /// How the presentation window is shown (`larp_gpu::ask_display_mode`):
     /// 0 windowed, 1 borderless fullscreen (default; Alt+Enter toggles).
     DisplayMode,
+    /// Host presentation policy, independent of the title's sync_interval.
+    DisplaySync,
+    /// Live lens-flare intensity gate (`larp_hle::screenfx`): 0 off, 1 on (default).
+    LensFlares,
     /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
     Hdr,
     /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
@@ -105,8 +109,9 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
-            Target::ScreenEffect(_) => Some("on"),
+            Target::ScreenEffect(_) | Target::LensFlares => Some("on"),
             Target::DisplayMode => Some("borderless"),
+            Target::DisplaySync => Some("no tearing"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::PanelPos => Some("top-left"),
@@ -132,7 +137,9 @@ impl Target {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
+            | Target::LensFlares
             | Target::DisplayMode
+            | Target::DisplaySync
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -223,6 +230,38 @@ pub fn output_choice(text: &str) -> Option<(u32, u32)> {
         .iter()
         .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
         .map(|c| size_of(c.value))
+}
+
+/// Inclusive integer percentage range accepted for custom upscaler render scales.
+pub const UPSCALER_SCALE_MIN_PERCENT: u8 = 33;
+pub const UPSCALER_SCALE_MAX_PERCENT: u8 = 100;
+
+/// Parses an integer percentage (`33%`..=`100%`) for custom upscaler render scales.
+pub fn parse_upscaler_percent(text: &str) -> Option<u8> {
+    let digits = text.trim().strip_suffix('%')?.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let percent = digits.parse::<u8>().ok()?;
+    (UPSCALER_SCALE_MIN_PERCENT..=UPSCALER_SCALE_MAX_PERCENT)
+        .contains(&percent)
+        .then_some(percent)
+}
+
+/// Parses an `upscaler_mode` value: one of the six named presets (case ignored)
+/// or an integer percentage (`33%`..=`100%`) returned as a factor (`0.33`..=`1.0`).
+pub fn parse_upscaler_scale(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    if let Some(percent) = parse_upscaler_percent(trimmed) {
+        return Some(f64::from(percent) / 100.0);
+    }
+    let def = SETTINGS
+        .iter()
+        .find(|s| s.target == Target::UpscalerScale)?;
+    def.choices
+        .iter()
+        .find(|c| c.text.eq_ignore_ascii_case(trimmed))
+        .map(|c| c.value)
 }
 
 /// When a changed value reaches the game.
@@ -440,6 +479,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_DISPLAY_MODE"),
     },
     Setting {
+        key: "display_sync",
+        page: Page::Picture,
+        label: "Display sync",
+        about: "VRR limits FPS below the display refresh rate. Enable FreeSync or G-SYNC on the monitor and in the driver first.",
+        target: Target::DisplaySync,
+        choices: &[c("vrr", 1.0), c("vsync", 2.0), c("tearing", 3.0)],
+        when: When::Now,
+        env: Some("LARP_DISPLAY_SYNC"),
+    },
+    Setting {
         key: "hdr",
         page: Page::Picture,
         label: "HDR10",
@@ -476,7 +525,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Native uses DLAA with DLSS. Series S supports up to 2560x1440 (experimental). At 1920x1080, Quality renders at 1280x720.",
+        about: "Preset or 33%-100%. Native uses DLAA (Series S up to 2560x1440). At 1920x1080, Quality renders at 1280x720.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -656,6 +705,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the title's shaders are translated with it once, at start"),
         env: Some("LARP_HEAT_HAZE"),
+    },
+    Setting {
+        key: "lens_flares",
+        page: Page::Picture,
+        label: "Lens flares",
+        about: "Experimental, game build 1.0.2.1 only. Off: hides bright light and sun lens flares live.",
+        target: Target::LensFlares,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_LENS_FLARES"),
     },
     Setting {
         key: "draw_scale",
@@ -1036,6 +1095,53 @@ mod tests {
             assert_eq!(s.env, Some(format!("LARP_{}", key.to_ascii_uppercase()).as_str()), "{key}");
             assert!(s.about.starts_with("Experimental"), "{key}");
             assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
+        }
+    }
+
+    #[test]
+    fn display_sync_and_lens_flares_are_live_picture_settings() {
+        let sync = SETTINGS.iter().find(|s| s.key == "display_sync").unwrap();
+        assert_eq!(sync.page, Page::Picture);
+        assert_eq!(sync.target, Target::DisplaySync);
+        assert_eq!(sync.target.layer_default(), Some("no tearing"));
+        assert!(!sync.target.in_block() && !sync.at_launch() && !sync.ini_only());
+        assert_eq!(sync.when, When::Now);
+        assert_eq!(sync.env, Some("LARP_DISPLAY_SYNC"));
+        assert!(sync.label.len() < 32 && lines(sync.about, 74) <= 2);
+        let sync_names: Vec<&str> = sync.choices.iter().map(|c| c.text).collect();
+        assert_eq!(sync_names, ["vrr", "vsync", "tearing"]);
+
+        let flares = SETTINGS.iter().find(|s| s.key == "lens_flares").unwrap();
+        assert_eq!(flares.page, Page::Picture);
+        assert_eq!(flares.target, Target::LensFlares);
+        assert_eq!(flares.target.layer_default(), Some("on"));
+        assert!(!flares.target.in_block() && !flares.at_launch() && !flares.ini_only());
+        assert_eq!(flares.choices, SWITCH);
+        assert_eq!(flares.when, When::Now);
+        assert_eq!(flares.env, Some("LARP_LENS_FLARES"));
+        assert!(flares.about.starts_with("Experimental"));
+        assert!(flares.label.len() < 32 && lines(flares.about, 74) <= 2);
+    }
+
+    #[test]
+    fn parse_upscaler_scale_accepts_named_presets_and_integer_percentages() {
+        assert_eq!(parse_upscaler_scale("native"), Some(1.0));
+        assert_eq!(parse_upscaler_scale("ULTRA QUALITY"), Some(0.77));
+        assert_eq!(parse_upscaler_scale(" quality "), Some(2.0 / 3.0));
+        assert_eq!(parse_upscaler_scale("balanced"), Some(0.58));
+        assert_eq!(parse_upscaler_scale("performance"), Some(0.5));
+        assert_eq!(parse_upscaler_scale("ultra performance"), Some(1.0 / 3.0));
+
+        assert_eq!(parse_upscaler_scale("33%"), Some(0.33));
+        assert_eq!(parse_upscaler_scale("42%"), Some(0.42));
+        assert_eq!(parse_upscaler_scale(" 75 % "), Some(0.75));
+        assert_eq!(parse_upscaler_scale("100%"), Some(1.0));
+
+        for bad in [
+            "", "default", "0%", "32%", "101%", "256%", "42.5%", "+42%", "-42%",
+            "42", "0.42", "%", "NaN%", "high",
+        ] {
+            assert_eq!(parse_upscaler_scale(bad), None, "{bad}");
         }
     }
 }

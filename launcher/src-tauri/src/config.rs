@@ -89,7 +89,10 @@ pub struct LaunchOptions {
     pub dlss_preset: String,
     pub dlss_int8: String,
     pub rt: String,
+    pub auto_mip_bias: bool,
     pub mip_bias: Option<f32>,
+    pub anisotropy: String,
+    pub frame_generation_ui: bool,
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
@@ -103,8 +106,9 @@ pub struct LaunchOptions {
     pub ultrawide: bool,
     pub photo_export: bool,
     pub disable_native_mods: bool,
-    pub allow_tearing: bool,
-    pub vsync: bool,
+    // Retain an old VSync preference only until its settings.ini is writable.
+    #[serde(rename = "vsync", skip_serializing_if = "Option::is_none")]
+    pub legacy_vsync: Option<bool>,
     pub async_compute: bool,
     pub weather_fix: bool,
     pub discord_rpc: bool,
@@ -139,7 +143,10 @@ impl Default for LaunchOptions {
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
+            auto_mip_bias: false,
             mip_bias: None,
+            anisotropy: DEFAULT.into(),
+            frame_generation_ui: false,
             subrender_workers: 8,
             lazy_pipelines: false,
             prepare_mode: "full".into(),
@@ -153,8 +160,7 @@ impl Default for LaunchOptions {
             ultrawide: false,
             photo_export: true,
             disable_native_mods: false,
-            allow_tearing: true,
-            vsync: false,
+            legacy_vsync: None,
             async_compute: true,
             weather_fix: false,
             discord_rpc: true,
@@ -482,6 +488,14 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                // allowTearing was true by default. It cannot tell us whether
+                // a player has VRR enabled. Only migrate the VSync opt-in.
+                if let Some(vsync) = config.launch.legacy_vsync
+                    && (!vsync || settings::migrate_vsync(&config.paths.data_dir).is_ok())
+                {
+                    config.launch.legacy_vsync = None;
+                    dirty = true;
+                }
                 let clamped = config.launch.subrender_workers.clamp(5, 8);
                 if clamped != config.launch.subrender_workers {
                     config.launch.subrender_workers = clamped;
@@ -616,6 +630,10 @@ impl Config {
         ensure!(
             options.mip_bias.is_none_or(f32::is_finite),
             "Mip bias must be a finite number"
+        );
+        ensure!(
+            matches!(options.anisotropy.as_str(), "default" | "2" | "4" | "8" | "16"),
+            "Choose Default, 2×, 4×, 8× or 16× for anisotropic filtering."
         );
         ensure!(
             matches!(options.prepare_mode.as_str(), "full" | "balanced" | "fast"),
@@ -1307,5 +1325,81 @@ mod tests {
         let repaired2 = Config::load(dir.path()).unwrap();
         assert_eq!(repaired2.launch.perf_overlay_pos, "top-left");
         assert_eq!(repaired2.launch.perf_overlay_opacity, 100);
+    }
+
+    #[test]
+    fn old_sync_switches_never_opt_into_tearing_or_replace_an_ini_choice() {
+        for (vsync, existing, expected) in [
+            (false, "", None),
+            (true, "", Some("vsync")),
+            (true, "display_sync = vrr\n", Some("vrr")),
+            (true, "display_sync = default\n", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let path = root.join("launcher-config.json");
+            let json = serde_json::json!({
+                "paths": { "dataDir": root },
+                "launch": { "allowTearing": true, "vsync": vsync }
+            });
+            fs::write(&path, json.to_string()).unwrap();
+            let ini = format!("[picture]\nframe_rate = 30\nhdr = default\n{existing}");
+            settings::atomic_write(&settings::path(root), ini.as_bytes()).unwrap();
+            let loaded = Config::load(root).unwrap();
+            assert_eq!(loaded.launch.legacy_vsync, None);
+            let values = settings::load(root).unwrap();
+            assert_eq!(values.get("display_sync").map(String::as_str), expected);
+            assert_eq!(values["frame_rate"], "30");
+            let ini = fs::read_to_string(settings::path(root)).unwrap();
+            assert!(ini.contains("hdr = default"));
+            assert_eq!(ini.matches("[picture]").count(), 1);
+            assert!(!fs::read_to_string(&path).unwrap().contains("allowTearing"));
+        }
+    }
+
+    #[test]
+    fn automatic_mip_bias_preserves_the_saved_manual_offset() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"mipBias":-0.5}}"#).unwrap();
+        assert!(!config.launch.auto_mip_bias);
+        for enabled in [true, false] {
+            config.launch.auto_mip_bias = enabled;
+            config.validate().unwrap();
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["autoMipBias"], enabled);
+            config = serde_json::from_value(saved).unwrap();
+            assert_eq!(config.launch.auto_mip_bias, enabled);
+            assert_eq!(config.launch.mip_bias, Some(-0.5));
+        }
+    }
+
+    #[test]
+    fn anisotropy_round_trips_supported_levels_independently_of_mip_bias() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"mipBias":-0.5}}"#).unwrap();
+        assert_eq!(config.launch.anisotropy, DEFAULT);
+        for value in ["2", "4", "8", "16", DEFAULT] {
+            config.launch.anisotropy = value.into();
+            config.validate().unwrap();
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["anisotropy"], value);
+            let restored = serde_json::from_value::<Config>(saved).unwrap();
+            assert_eq!(restored.launch.anisotropy, value);
+            assert_eq!(restored.launch.mip_bias, Some(-0.5));
+        }
+        for invalid in ["", "0", "1", "3", "8x", "32"] {
+            config.launch.anisotropy = invalid.into();
+            assert!(config.validate().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn frame_generation_ui_defaults_off_and_round_trips() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
+        assert!(!config.launch.frame_generation_ui);
+        config.launch.frame_generation_ui = true;
+        config.validate().unwrap();
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["launch"]["frameGenerationUi"], true);
+        let restored: Config = serde_json::from_value(saved).unwrap();
+        assert!(restored.launch.frame_generation_ui);
     }
 }

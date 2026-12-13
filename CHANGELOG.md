@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0 - Image quality, 8 GB VRAM, G-SYNC pacing and DirectStorage
+
+### Image quality and Frame Generation
+- Added opt-in **DLSS-G HUD recomposition** (**Settings → Graphics → Upscaling & Frame Gen**, `LARP_FRAME_GENERATION_UI=1`) to keep HUD text and subtitles sharper on separate UI planes during DLSS Frame Generation (including Series S, ultrawide, step-down plane probing, and Absinth's translucent F9 overlay merge), plus a stale RTV-cache drop guard (`RetiredTarget`) during live F10 toggles.
+- Added **Automatic mip bias (`auto-soft`)** under **Settings → Advanced** (`LARP_MIP_BIAS=auto-soft`, runtime-only without rebuilding pipelines) and enabled early FSR/XeSS sampler bias so upscaled textures stay sharp without overriding saved manual offsets.
+- Preserved secondary console texture LOD bias and added **Minimum anisotropic filtering** (`Default`, `2×`, `4×`, `8×`, `16×`, `LARP_ANISOTROPY`) under **Settings → Graphics**, kept consistent between shader preparation and play (cancelling pending auto-play if changed during shader prep).
+- Fixed road normal-map gradients in shader `0xd4f7_cbbb_f181_e452` by hoisting fine derivatives to the start of the join block before any discard and dropping unused helper functions. (Triggers a one-time CPU DXIL re-translation while reusing existing D3D12 PSO blobs on disk.)
+- Added **Custom (%)** upscaler scaling (`33%–100%`) in the launcher and **F10** menu with live 16 px-rounded render-resolution previews and Series S bounds protection (`> 77%` clamp, `>= 98%` → Quality fallback).
+- Added a live **Lens flares** toggle (`LARP_LENS_FLARES`) in **Settings → Graphics → Post-FX** and **F10 → Picture** for game build `1.0.2.1`.
+
+### Display sync, VRAM, CPU and DirectStorage
+- Added live **Display sync** (`Auto (No tearing)`, `FreeSync / G-SYNC`, `VSync`, `Allow tearing`, `LARP_DISPLAY_SYNC`) in **Settings → Graphics** and **F10 → Picture**, with fractional refresh-rate detection (`QueryDisplayConfig`), automatic VRR headroom capping across Frame Generation multipliers, `LARP_MONITOR` / borderless output tracking, legacy `vsync` migration, and `Sync` + `Present CPU` rows in the F9 performance overlay.
+- Improved 8 GB VRAM stability: release idle DLSS features before allocating replacements on mode switches, track VRAM budget excursions with tunable streaming headroom (`LARP_STREAM_PRESSURE_MARGIN_PCT`), report reserved VRAM, and trim idle fixed-tile heaps when memory tightens.
+- Improved CPU scheduling and asset streaming: lift idle title threads above the driver background compiler (`LARP_TITLE_PRIORITY_MIN`) while preserving Absinth's 16-thread priority cap (`LARP_TITLE_PRIORITY_MAX`), cap default DirectStorage workers to 8 on 12+ thread CPUs with a host-RAM staging floor (`LARP_DSTORAGE_STAGING_MB`), and shard texture-event workers per texture (`LARP_TEXEVENT_THREADS`).
+
+### Launcher polish and localization
+- Compacted the sidebar **Achievements** badge so `Achievements 1/55` fits cleanly without truncation.
+- Updated all 12 launcher locales and the Absinth README for all new v0.2.0 settings and environment variables.
+
 ## 0.1.0 - Initial Absinth release
 
 Based on VODKA v0.7.0.

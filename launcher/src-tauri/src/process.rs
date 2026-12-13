@@ -366,6 +366,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MODS_DIR",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
+    "LARP_FRAME_GENERATION_UI",
     "LARP_ASYNC_COMPUTE",
     "LARP_WEATHER_FIX",
     "LARP_DISCORD_RPC",
@@ -442,6 +443,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             .into_iter()
             .find(|path| path.is_dir())
     };
+    if config.launch.anisotropy != DEFAULT {
+        child.env("LARP_ANISOTROPY", &config.launch.anisotropy);
+    }
     let Some(dir) = shader_replace else {
         anyhow::bail!(
             "Missing 'shader-replace' folder next to vodka.exe ({}). Extract the full vodka-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
@@ -514,6 +518,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
     let launch = &config.launch;
     let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
+    // The INI may have been read-only during the one-time migration.
+    if launch.legacy_vsync == Some(true) && !saved_settings.contains_key("display_sync") {
+        child.env("LARP_VSYNC", "1");
+    }
     let xess_fg_mult = if saved_settings
         .get("frame_generator")
         .map(String::as_str)
@@ -621,11 +629,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if !launch.game_language.is_empty() && launch.game_language != "auto" {
         child.env("LARP_GAME_LANGUAGE", &launch.game_language);
     }
-    if !launch.allow_tearing {
-        child.env("LARP_NO_TEARING", "1");
-    }
-    if launch.vsync {
-        child.env("LARP_VSYNC", "1");
+    if launch.frame_generation_ui {
+        child.env("LARP_FRAME_GENERATION_UI", "1");
     }
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
@@ -668,7 +673,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
         child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
     }
-    if let Some(bias) = launch.mip_bias {
+    if launch.auto_mip_bias {
+        child.env("LARP_MIP_BIAS", "auto-soft");
+    } else if let Some(bias) = launch.mip_bias {
         child.env("LARP_MIP_BIAS", bias.to_string());
     }
     if let Some(mb) = launch.kept_mips_mb {
@@ -2320,7 +2327,7 @@ mod tests {
     }
 
     /// These overrides pass through unless the user explicitly selects a mode.
-    const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
+    const OPTIONAL_OVERRIDES: &[&str] = &["LARP_ANISOTROPY", "LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
 
     /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
     /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.
@@ -2351,7 +2358,7 @@ mod tests {
     fn every_key_prepare_command_sets_is_managed() {
         let literals = prepare_command_literal_keys();
         // (a sanity check that the scan found the body: these are set on every launch)
-        for key in ["LARP_LOG", "LARP_GAME_DIR", "LARP_RT", "LARP_NO_TEARING", "LARP_XESS_FG", "LARP_XESS_PATH"] {
+        for key in ["LARP_LOG", "LARP_GAME_DIR", "LARP_RT", "LARP_XESS_FG", "LARP_XESS_PATH"] {
             assert!(literals.iter().any(|k| k == key), "{key} not found in prepare_command");
         }
         for key in &literals {
@@ -2390,13 +2397,14 @@ mod tests {
         launch.dlss_preset = "k".into();
         launch.dlss_int8 = "m-int8".into();
         launch.ultimate_edition = true;
-        launch.allow_tearing = false;
+        launch.frame_generation_ui = true;
         launch.ds_input = PlayStationInput::Native;
         launch.ds_triggers = false;
         launch.ds_haptics = false;
         launch.ds_trigger_strength = "weak".into();
         launch.ds_lightbar = "off".into();
         launch.mip_bias = Some(-0.5);
+        launch.anisotropy = "8".into();
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
         launch.discord_rpc = false;
@@ -2412,10 +2420,15 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
+        for key in ["LARP_DISPLAY_SYNC", "LARP_NO_TEARING", "LARP_VSYNC"] {
+            assert!(is_managed_larp_env(key));
+            assert!(!set.iter().any(|k| k == key), "{key} would override F10");
+        }
         for key in [
             "LARP_RESOLUTION",
-            "LARP_NO_TEARING",
+            "LARP_FRAME_GENERATION_UI",
             "LARP_MIP_BIAS",
+            "LARP_ANISOTROPY",
             "LARP_KEPT_MIPS_MB",
             "LARP_DSTORAGE_CACHE_GB",
             "LARP_DISCORD_RPC",
@@ -2434,6 +2447,133 @@ mod tests {
                 continue;
             }
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
+        }
+    }
+
+    #[test]
+    fn auto_soft_replaces_the_manual_launcher_offset_only_for_play() {
+        const KEY: &str = "LARP_MIP_BIAS";
+        assert!(is_managed_larp_env(KEY));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let game = root.join("game files");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("absinth.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (manual, auto, expected) in [
+            (None, false, None),
+            (None, true, Some("auto-soft")),
+            (Some(-0.5), false, Some("-0.5")),
+            (Some(-0.5), true, Some("auto-soft")),
+            (Some(-0.5), false, Some("-0.5")),
+            (Some(0.0), false, Some("0")),
+        ] {
+            config.launch.mip_bias = manual;
+            config.launch.auto_mip_bias = auto;
+            for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+                let child = prepare_command(&config, root, kind).unwrap();
+                let value = child
+                    .get_envs()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(KEY))
+                    .and_then(|(_, value)| value);
+                let wanted = if kind == Kind::Play { expected } else { None };
+                assert_eq!(value, wanted.map(std::ffi::OsStr::new), "{kind:?}");
+                assert_eq!(config.launch.mip_bias, manual);
+            }
+        }
+    }
+
+    #[test]
+    fn anisotropy_matches_play_and_preparation_without_clearing_overrides() {
+        const KEY: &str = "LARP_ANISOTROPY";
+        assert!(!is_managed_larp_env(KEY));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let game = root.join("game files");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("absinth.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for level in [DEFAULT, "2", "4", "8", "16", DEFAULT] {
+            config.launch.anisotropy = level.into();
+            for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+                let child = prepare_command(&config, root, kind).unwrap();
+                let assignment = child
+                    .get_envs()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(KEY))
+                    .map(|(_, value)| value);
+                let set = kind != Kind::Profile && level != DEFAULT;
+                assert_eq!(
+                    assignment,
+                    set.then_some(Some(std::ffi::OsStr::new(level))),
+                    "{kind:?}"
+                );
+            }
+        }
+        // Custom env overrides LARP_ANISOTROPY on both Play and Shaders.
+        config.launch.anisotropy = "4".into();
+        config.launch.custom_env = vec!["LARP_ANISOTROPY=16".into()];
+        for kind in [Kind::Play, Kind::Shaders] {
+            let child = prepare_command(&config, root, kind).unwrap();
+            let last = child
+                .get_envs()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(KEY))
+                .last()
+                .and_then(|(_, value)| value);
+            assert_eq!(last, Some(std::ffi::OsStr::new("16")), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn frame_generation_ui_is_emitted_only_for_play() {
+        const KEY: &str = "LARP_FRAME_GENERATION_UI";
+        assert!(is_managed_larp_env(KEY));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let game = root.join("game files");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("absinth.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for enabled in [false, true] {
+            config.launch.frame_generation_ui = enabled;
+            for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+                let child = prepare_command(&config, root, kind).unwrap();
+                let value = child
+                    .get_envs()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(KEY))
+                    .and_then(|(_, value)| value);
+                let wanted = (kind == Kind::Play && enabled).then_some(std::ffi::OsStr::new("1"));
+                assert_eq!(value, wanted, "{kind:?} enabled={enabled}");
+            }
         }
     }
 

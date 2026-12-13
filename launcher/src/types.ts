@@ -46,7 +46,10 @@ export interface LaunchOptions {
   dlssPreset: string
   dlssInt8: string
   rt: string
+  autoMipBias: boolean
   mipBias: number | null
+  anisotropy: 'default' | '2' | '4' | '8' | '16'
+  frameGenerationUi: boolean
   subrenderWorkers: number
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
@@ -60,8 +63,6 @@ export interface LaunchOptions {
   ultrawide: boolean
   photoExport: boolean
   disableNativeMods: boolean
-  allowTearing: boolean
-  vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
   discordRpc: boolean
