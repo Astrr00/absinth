@@ -1277,6 +1277,8 @@ pub struct Hooks {
     pub population: Option<Population>,
     /// Offline local console achievement tracking (`apps/larp` `achievements.rs`).
     pub achievements: Option<Achievements>,
+    /// Live gameplay state for Discord Rich Presence (`apps/larp` `discord_rpc.rs`).
+    pub presence: Option<Presence>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2194,6 +2196,35 @@ const HOOKS: &[Hooks] = &[Hooks {
         lock_fn: 0x4B40,
         unlock_fn: 0x4D9_DAB0,
     }),
+    presence: Some(Presence {
+        // push rsi; sub rsp, 20h; cmp byte ptr [rip+0x04F2A890], 1 (`CNetworkPresence::Update`).
+        update_presence: Function {
+            rva: 0x220_A1F0,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x80, 0x3D, 0x90, 0xA8, 0xF2, 0x04, 0x01],
+            rip_relative: &[7],
+        },
+        lock_fn: 0x4B40,
+        unlock_fn: 0x4D9_DAB0,
+        presence_lock: 0x713_49F0,
+        presence_init: 0x713_4A8C,
+        presence_data: 0x713_4A48,
+        get_local_player_zone: 0x13B_E360,
+        zone_lock: 0xAAD_44E0,
+        the_text_get: 0x10F_BF80,
+        ui_frontend_active: 0x984_8C01,
+        user_pause: 0xABB_E2E0,
+        menu_pause: 0xABB_E2E1,
+        sys_pause: 0x744_6278,
+        extra_pause: 0x745_3ED0,
+        on_mission_flag: 0x9E4_0E38,
+        random_event_flag: 0x98F_84A8,
+        local_player: 0xAB5_6E38,
+        ped_comp_stride: 0xABB_EECC,
+        ped_comp_map: 0xABB_EED8,
+        ped_comp_pools: 0xABB_EEE8,
+        telemetry_ctx: 0x9E2_4D98,
+        mission_metadata_table: 0x7BD_BFF0,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2361,6 +2392,54 @@ pub struct Achievements {
     pub unlock_fn: usize,
 }
 
+/// Live gameplay state sampling for Discord Rich Presence (`apps/larp` `discord_rpc.rs`).
+/// Replaces `CNetworkPresence::Update` (which no-ops offline) on the main title thread
+/// to read the built-in offline Rich Presence singleton, cached player zones via
+/// `GetLocalPlayerZoneAtLevel` + `TheText::Get`, pause/mission flags, and PED ECS
+/// components (character, wanted level, vehicle/swimming locomotion).
+#[derive(Debug, Clone, Copy)]
+pub struct Presence {
+    /// `CNetworkPresence::Update()`: replaced whole on the main title thread.
+    pub update_presence: Function,
+    /// Shared recursive critical-section lock/unlock helpers (reads `gs:[0x58]` TLS;
+    /// title thread only).
+    pub lock_fn: usize,
+    pub unlock_fn: usize,
+    /// Built-in Rich Presence singleton (`CNetworkPresence`): check `presence_init != 0`
+    /// before locking `presence_lock` and copying `presence_data`.
+    pub presence_lock: usize,
+    pub presence_init: usize,
+    pub presence_data: usize,
+    /// `GetLocalPlayerZoneAtLevel(out: *mut ZoneInfo, level: u32 /* 0..=9 */) -> bool`,
+    /// guarded by `zone_lock`.
+    pub get_local_player_zone: usize,
+    pub zone_lock: usize,
+    /// `TheText::Get(label_hash: u32, return_empty_if_missing: bool) -> *const c_char`.
+    /// Title thread only; never hold `presence_lock` or `zone_lock` across this call.
+    pub the_text_get: usize,
+    /// Game phase, pause, mission, and random-event flags (`u8` globals).
+    pub ui_frontend_active: usize,
+    pub user_pause: usize,
+    pub menu_pause: usize,
+    pub sys_pause: usize,
+    pub extra_pause: usize,
+    pub on_mission_flag: usize,
+    pub random_event_flag: usize,
+    /// Local player ped pointer and PED ECS component tables.
+    pub local_player: usize,
+    pub ped_comp_stride: usize,
+    pub ped_comp_map: usize,
+    pub ped_comp_pools: usize,
+    /// Telemetry context singleton pointer (`u64 [base + telemetry_ctx]`):
+    /// `+0x190` (`u64`) active mission ID/hash (zeroed on mission end),
+    /// `+0x1C0` (`u32`) script-set telemetry hash (gate on `on_mission_flag`).
+    pub telemetry_ctx: usize,
+    /// Mission metadata table pointer (`u64 [base + mission_metadata_table]`):
+    /// `+0x20` pointer to `*const *const Entry`, `+0x28` `u16 count`,
+    /// each entry `{ mission_id: u32 @ +0x08 (1..=1023), name_gxt2_hash: u32 @ +0x0C }`.
+    pub mission_metadata_table: usize,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2518,5 +2597,25 @@ mod tests {
         let disp = i32::from_le_bytes(a.update_read_state.entry[7..11].try_into().unwrap()) as isize;
         let pending_write_ptr = (a.update_read_state.rva + 12).wrapping_add_signed(disp);
         assert_eq!(pending_write_ptr, a.read_state + 0x10);
+    }
+
+    #[test]
+    fn presence_hooks_match_retail_entries_and_lock_helpers() {
+        let p = retail().presence.expect("1.0.2.1 presence entry");
+        let pager = retail().stream_pager.unwrap();
+        let weather = retail().weather.unwrap();
+        assert_eq!((p.lock_fn, p.unlock_fn), (pager.lock_fn, pager.unlock_fn));
+        assert_ne!(p.presence_lock, p.zone_lock);
+        assert_ne!(p.presence_lock, pager.lock);
+        assert_ne!(p.zone_lock, pager.lock);
+        assert_eq!(p.update_presence.rva, 0x220_A1F0);
+        assert_eq!(p.update_presence.rip_relative, &[7]);
+        assert_eq!(p.on_mission_flag, weather.globals.on_mission_flag);
+        assert_eq!(p.telemetry_ctx, 0x9E2_4D98);
+        assert_eq!(p.mission_metadata_table, 0x7BD_BFF0);
+        let disp = i32::from_le_bytes(p.update_presence.entry[7..11].try_into().unwrap()) as isize;
+        let presence_init_target = (p.update_presence.rva + 12).wrapping_add_signed(disp);
+        assert_eq!(presence_init_target, p.presence_init);
+        assert!(hooks(&"0".repeat(64)).and_then(|h| h.presence).is_none());
     }
 }

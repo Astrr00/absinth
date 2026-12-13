@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import {
-  fovSlider, fovSetting, graphicsTabFields, automaticSwitchOptions, isBinarySwitchDef, launchFields, pathsReady,
+  fovSlider, fovSetting, gameTabLaunchFields, graphicsTabFields, automaticSwitchOptions, isBinarySwitchDef, launchFields, pathsReady,
   segmentedTitleControls, titleSwitchOff,
 } from '../src/controls.ts'
 import { setLanguage, t } from '../src/i18n.ts'
@@ -121,4 +121,12 @@ test('first-person FOV includes default and every angle in both slider direction
   assert.equal(fovSlider(choices, '120', 'Default').pct, 100)
   assert.equal(fovSlider(choices, 'invalid', 'Default').index, 0)
   assert.equal(fovSetting(choices, 52), 'default')
+})
+
+test('Discord Rich Presence toggle is exposed in Game & Paths', () => {
+  const field = launchFields.find(f => f.key === 'discordRpc')
+  assert.ok(field)
+  assert.equal(field.control, 'toggle')
+  assert.equal(field.label, 'Discord Rich Presence')
+  assert.ok(gameTabLaunchFields.includes('discordRpc'))
 })

@@ -1,4 +1,6 @@
 export default {
+  "Discord Rich Presence": "Discord Rich Presence",
+  "Shows your current location and activity in Discord while playing.": "Oynarken Discord'da mevcut konumunuzu ve etkinliğinizi gösterir.",
   "Achievements": "Başarımlar",
   "{0} / {1} unlocked · {2} / {3} G": "{0} / {1} açıldı · {2} / {3} G",
   "Earn all 55 console achievements offline while playing. Progress saves automatically in your data folder.": "Oynarken 55 konsol başarımının tamamını çevrimdışı olarak kazanın. İlerleme veri klasörünüze otomatik olarak kaydedilir.",

@@ -103,6 +103,7 @@ pub struct LaunchOptions {
     pub vsync: bool,
     pub async_compute: bool,
     pub weather_fix: bool,
+    pub discord_rpc: bool,
     pub gpu_crash_diagnostics: bool,
     #[serde(flatten, with = "ds_input")]
     pub ds_input: PlayStationInput,
@@ -148,6 +149,7 @@ impl Default for LaunchOptions {
             vsync: false,
             async_compute: true,
             weather_fix: false,
+            discord_rpc: true,
             gpu_crash_diagnostics: false,
             ds_input: PlayStationInput::Auto,
             ds_triggers: true,
@@ -1167,6 +1169,21 @@ mod tests {
         config.validate().unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["launch"]["customEnv"], serde_json::json!(config.launch.custom_env));
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+    }
+
+    #[test]
+    fn discord_rpc_defaults_to_enabled_for_legacy_configs_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        fs::write(&path, r#"{"launch":{"console":"series-x"}}"#).unwrap();
+        let mut config = Config::load(dir.path()).unwrap();
+        assert!(config.launch.discord_rpc);
+
+        config.launch.discord_rpc = false;
+        config.save(dir.path()).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["launch"]["discordRpc"], false);
         assert_eq!(Config::load(dir.path()).unwrap(), config);
     }
 }

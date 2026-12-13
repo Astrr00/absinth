@@ -1,6 +1,8 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Discord Rich Presence": "Discord 遊戲狀態",
+  "Shows your current location and activity in Discord while playing.": "遊玩時在 Discord 中顯示你目前所在位置與活動。",
   "Achievements": "成就",
   "{0} / {1} unlocked · {2} / {3} G": "已解鎖 {0} / {1} · {2} / {3} G",
   "Earn all 55 console achievements offline while playing. Progress saves automatically in your data folder.": "遊玩時可離線解鎖全部 55 項主機成就，進度會自動儲存在資料夾中。",

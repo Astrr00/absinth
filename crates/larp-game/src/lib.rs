@@ -3,6 +3,7 @@
 //! offsets or byte-pattern signatures).
 
 pub mod achievements;
+pub mod discord_rpc;
 pub mod hooks;
 pub mod mips;
 pub mod prompts;

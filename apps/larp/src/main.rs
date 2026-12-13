@@ -7,6 +7,7 @@ mod achievements;
 mod agility;
 mod census;
 mod copyback;
+mod discord_rpc;
 mod first_person_fov;
 mod heap_events;
 mod hooks;

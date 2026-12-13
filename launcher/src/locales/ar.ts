@@ -1,4 +1,6 @@
 export default {
+  "Discord Rich Presence": "حالة النشاط في Discord",
+  "Shows your current location and activity in Discord while playing.": "يعرض موقعك الحالي ونشاطك في Discord أثناء اللعب.",
   "Achievements": "الإنجازات",
   "{0} / {1} unlocked · {2} / {3} G": "تم فتح {0} / {1} · {2} / {3} G",
   "Earn all 55 console achievements offline while playing. Progress saves automatically in your data folder.": "احصل على جميع إنجازات وحدة التحكم البالغ عددها 55 دون اتصال أثناء اللعب. يُحفظ التقدم تلقائيًا في مجلد البيانات.",

@@ -364,6 +364,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
     "LARP_WEATHER_FIX",
+    "LARP_DISCORD_RPC",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
     "LARP_DS_TRIGGER_STRENGTH",
@@ -611,6 +612,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
+    }
+    if !launch.discord_rpc {
+        child.env("LARP_DISCORD_RPC", "0");
     }
     // GPU crash diagnostics: the engine's device-removed data (DRED) switch,
     // set only when on. Not managed: a `LARP_D3D12_DRED` a user set by hand
@@ -2346,6 +2350,7 @@ mod tests {
         launch.mip_bias = Some(-0.5);
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
+        launch.discord_rpc = false;
         launch.gpu_crash_diagnostics = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
@@ -2360,6 +2365,7 @@ mod tests {
             "LARP_MIP_BIAS",
             "LARP_KEPT_MIPS_MB",
             "LARP_DSTORAGE_CACHE_GB",
+            "LARP_DISCORD_RPC",
             "LARP_D3D12_DRED",
             "LARP_DUALSENSE",
             "LARP_DS_SDL",
@@ -2439,6 +2445,7 @@ mod tests {
             "LARP_SHADER_OPT",
             "LARP_NO_MODS",
             "LARP_D3D12_DRED",
+            "LARP_DISCORD_APP_ID",
         ] {
             assert!(!is_managed_larp_env(key), "{key} is a user override and must not be cleared");
         }
@@ -2494,5 +2501,51 @@ mod tests {
         // U+201A and U+201B, and reads a doubled one as that character.
         assert_eq!(ps_single_quote("C:\\O\u{2019}Brien"), "'C:\\O\u{2019}\u{2019}Brien'");
         assert_eq!(ps_single_quote("\u{2018}a\u{201A}b\u{201B}"), "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'");
+    }
+
+    #[test]
+    fn play_manages_discord_rpc_and_leaves_app_id_unmanaged() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let launch_env = |child: &Command, name: &str| {
+            child
+                .get_envs()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .and_then(|(_, value)| value.map(|v| v.to_owned()))
+        };
+
+        assert!(config.launch.discord_rpc);
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(launch_env(&child, "LARP_DISCORD_RPC"), None);
+        assert_eq!(launch_env(&child, "LARP_DISCORD_APP_ID"), None);
+
+        config.launch.discord_rpc = false;
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(launch_env(&child, "LARP_DISCORD_RPC"), Some("0".into()));
+
+        config.launch.custom_env = vec![
+            "LARP_DISCORD_RPC=1".into(),
+            "LARP_DISCORD_APP_ID=1576319461319774308".into(),
+        ];
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(launch_env(&child, "LARP_DISCORD_RPC"), Some("1".into()));
+        assert_eq!(
+            launch_env(&child, "LARP_DISCORD_APP_ID"),
+            Some("1576319461319774308".into())
+        );
     }
 }

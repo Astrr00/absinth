@@ -295,6 +295,10 @@ pub fn run(
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::achievements::install(&hash, image.base(), larp_hle::runtime::title().achievements_file());
+    crate::discord_rpc::install(
+        image.base(),
+        larp_game::hooks::hooks(&hash).and_then(|h| h.presence.as_ref()),
+    );
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -322,6 +326,7 @@ pub fn run(
     // the loader's atexit handler ends the other threads.
     larp_hle::modules::lifecycle::drain_saves();
     crate::achievements::flush();
+    crate::discord_rpc::shutdown();
     println!("title exited with {code}");
     Ok(())
 }

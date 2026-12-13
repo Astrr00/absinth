@@ -1,6 +1,8 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Discord Rich Presence": "Discord Rich Presence",
+  "Shows your current location and activity in Discord while playing.": "플레이하는 동안 Discord에 현재 위치와 활동을 표시합니다.",
   "Achievements": "도전 과제",
   "{0} / {1} unlocked · {2} / {3} G": "{0} / {1} 달성 · {2} / {3} G",
   "Earn all 55 console achievements offline while playing. Progress saves automatically in your data folder.": "플레이하는 동안 오프라인으로 콘솔 도전 과제 55개를 모두 달성할 수 있습니다. 진행 상황은 데이터 폴더에 자동 저장됩니다.",

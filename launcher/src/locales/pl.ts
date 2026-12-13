@@ -1,4 +1,6 @@
 export default {
+  "Discord Rich Presence": "Discord Rich Presence",
+  "Shows your current location and activity in Discord while playing.": "Wyświetla w Discordzie Twoją aktualną lokalizację i aktywność podczas gry.",
   "Achievements": "Osiągnięcia",
   "{0} / {1} unlocked · {2} / {3} G": "Odblokowano {0} / {1} · {2} / {3} G",
   "Earn all 55 console achievements offline while playing. Progress saves automatically in your data folder.": "Zdobywaj wszystkie 55 osiągnięć konsolowych offline podczas gry. Postęp zapisuje się automatycznie w folderze danych.",

@@ -1,6 +1,8 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Discord Rich Presence": "Discord Rich Presence",
+  "Shows your current location and activity in Discord while playing.": "Affiche votre position et votre activité actuelles dans Discord pendant que vous jouez.",
   "Achievements": "Succès",
   "{0} / {1} unlocked · {2} / {3} G": "{0} / {1} débloqués · {2} / {3} G",
   "Earn all 55 console achievements offline while playing. Progress saves automatically in your data folder.": "Débloquez les 55 succès console hors ligne en jouant. La progression est enregistrée automatiquement dans votre dossier de données.",
