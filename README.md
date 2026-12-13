@@ -1,16 +1,26 @@
 # Absinth
 
-**[💬 Join the VODKA community on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support VODKA on Ko-fi](https://ko-fi.com/skuza)**
+**Absinth** is a Windows x64 fork of [VODKA](https://github.com/skuza-oss/vodka) (originally by **skuza**, based on `larp`), an Xbox Series compatibility layer that runs the title from a copy you supply. Building on VODKA v0.7.0's performance and rendering work, Absinth adds offline console achievements, Discord Rich Presence, local photo export, customizable F9 overlays with live temperatures, and extra launcher quality-of-life and hardware tools.
 
-Absinth is a rebranded build of [VODKA](https://github.com/skuza-oss/vodka) by **skuza**, a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
+- **Releases & Updates:** [github.com/Astrr00/absinth/releases](https://github.com/Astrr00/absinth/releases) *(the launcher checks only this repository for updates)*
+- **Upstream Base:** [skuza-oss/vodka](https://github.com/skuza-oss/vodka)
 
-**This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
+> **Disclaimer:** This repository and its release archives contain **no** original game files, game code, game assets, saves, caches, or proprietary SDK binaries. Supply your own copy of the Xbox Series title. Absinth is an independent community fork, unaffiliated with the game's developer or publisher. Replacement HLSL shaders are written by hand or adapted from the layer's own shader translation output (see `shaders/replace/README.md`).
 
-## Community & support
+## What's new in Absinth
 
-- Chat, help and news from the VODKA community: [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)
-- Support VODKA's development: [Ko-fi](https://ko-fi.com/skuza)
-- Absinth releases: [github.com/Astrr00/absinth/releases](https://github.com/Astrr00/absinth/releases). The launcher checks only this page for updates.
+Compared to upstream VODKA v0.7.0, Absinth adds:
+
+- **Offline Console Achievements (`Achievements` tab + in-game toast):** Evaluates and tracks all 55 Xbox Series X|S achievements (1,000 Gamerscore) completely offline using the title's own achievement logic — preserving console cheat-blocking, catching up progress from existing saves, auto-unlocking Platinum when all 54 regular achievements are earned, showing a 5-second in-game unlock toast, and presenting a full **Achievements** tab with Gamerscore/tier overview, filters, live search, spoiler hiding/reveal, and English/German descriptions.
+- **Discord Rich Presence:** Built-in zero-dependency Windows Named Pipe Discord IPC client displaying your live district & region (in the active game language), active mission/chapter/activity, playable character (Jason / Lucia), wanted level (1–6 stars), travel mode, and session timer. Enabled by default and toggleable under **Settings → Game & Paths**.
+- **Local Photo Mode & Phone Camera Export + Ultrawide Fix:** Automatically exports Phone Camera and Photo Mode shots losslessly as `.jpg` files into `<data_dir>\7952987A\Photos` (including existing saved photos) with an **Open Photos Folder** button, and fixes horizontal stretching on unfiltered ultrawide phone photos.
+- **Customizable F9 Performance Overlay + Live Temperatures:** Place the F9 HUD in any of the **4 screen corners**, adjust background **opacity (25%–100%)** with crisp text and bars (both in **Settings → Graphics** and live in **F10 → Picture**), and view live non-admin **GPU/CPU temperatures**.
+- **Launcher Quality of Life:**
+  - **Pre-Flight Background VRAM Check** on the Play page showing apps currently holding GPU memory with safe `WM_CLOSE` buttons.
+  - **Total Playtime Tracker** persisting cumulative hours and sessions across launches.
+  - **Save Profiles** under **Settings → Game & Paths** to create, clone, rename, switch (with atomic rollback), and manage separate save sets safely.
+  - **Display Monitor Selection** (`LARP_MONITOR`) for multi-monitor setups, **Quick-Play Desktop Shortcut** (`--play`), remembered maximized window state, **Play after preparing shaders**, **Custom environment variables**, and a purple default theme.
+- **Hardware Checks & Stability:** Live non-admin WDDM HAGS driver detection, separate RivaTuner overlay vs. MSI Afterburner warnings, StarDesk virtual GPU deduplication, primary monitor refresh-rate check, MMCSS audio service check, FPS-cap × Frame Generation & 8 GB VRAM/ultrawide warnings, 16-thread CPU game-thread priority capping, and first-bind NVIDIA pipeline crash serialization.
 
 ## Requirements
 
@@ -42,7 +52,7 @@ Keep `absinth-launcher.exe` beside `absinth.exe`. Start on **Play**, choose your
 
 To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro Movies** before starting the game.
 
-**Go back to an older version** in **Settings → Game & Paths → Previous versions**. Select an eligible stable release from v0.4.15 onward, then confirm **Install and restart**. This changes the Absinth launcher and runtime together. Game files, saves and caches stay in place. Older launchers may ignore newer settings, so keep a copy of custom settings and shaders. Use **Check updates** to return to the latest release.
+**Go back to an older version** in **Settings → Game & Paths → Previous versions**. Select an eligible stable Absinth release from `v0.1.0` onward, then confirm **Install and restart**. This changes the Absinth launcher and runtime together. Game files, saves and caches stay in place. Older launchers may ignore newer settings, so keep a copy of custom settings and shaders. Use **Check updates** to return to the latest release.
 
 ### First-person camera
 
@@ -89,7 +99,7 @@ For Series S DLAA, select an output resolution up to 2560×1440, then choose DLS
 
 On either profile, DLSS at 1920×1080 uses 1920×1080 for DLAA, 1280×720 for Quality and 960×544 for Performance. Scaled modes round to whole 16-pixel tiles to keep reflection buffers aligned. The launcher shows the expected input size beside each mode. Press F9 to see the game’s actual render and output sizes. The separate DLSS model preset changes how DLSS processes the image.
 
-Choose **Performance overlay size** in **Graphics** or **F10 → Picture** to resize the F9 panel from 75% to 200%. The panel shrinks to fit smaller windows. The default is 100%. An explicit `LARP_PANEL_SCALE` value such as `125%` overrides the saved size.
+Customize the **F9 performance overlay** from **Settings → Graphics** or live in **F10 → Picture**: resize it from 75% to 200% (`LARP_PANEL_SCALE`), move it to any of the four screen corners (`LARP_PERF_OVERLAY_POS`), adjust background opacity from 25% to 100% while keeping text and frametime graphs crisp (`LARP_PERF_OVERLAY_OPACITY`), and monitor live GPU/CPU temperatures alongside FPS, frametimes, and VRAM.
 
 **XeSS frame generation** — Install **Intel XeSS** under **Runtimes**, set **Frame generation** to **2x**, then select **XeSS** as the **Frame generator** on NVIDIA or AMD. Restart the game. You can keep DLSS as your upscaler. This selects Intel’s swap chain and skips MFG Unlocker. It does not load a separate XeSS engine from an external SM86 pack.
 
@@ -101,7 +111,7 @@ Separately, whenever frame generation is on with less than 9 GB of video memory 
 
 ### PC Setup
 
-The launcher's **PC Setup** page checks the usual causes of crashes and low frame rates: pagefile, NVIDIA shader cache profile, which GPU runs `absinth.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, your main display's refresh rate, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). When your main display runs below a clearly faster refresh rate it supports at its resolution, **Open display settings** opens the Windows display settings so you can choose it there; **Apply all recommended** leaves that change to you. Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up Absinth's own saves first.
+The launcher's **PC Setup** page checks the usual causes of crashes and low frame rates: pagefile, NVIDIA shader cache profile, which GPU runs `absinth.exe` on PCs with two GPUs (deduplicating virtual display adapters such as StarDesk), live hardware-accelerated GPU scheduling queried directly from the graphics driver, your main display's refresh rate, the Windows MMCSS audio service, driver version, game files, controller remappers, overlays (separating RivaTuner Statistics Server from MSI Afterburner alone), RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile, MMCSS and GPU scheduling ask for administrator approval and a restart). When your main display runs below a clearly faster refresh rate it supports at its resolution, **Open display settings** opens the Windows display settings so you can choose it there; **Apply all recommended** leaves that change to you. Coming from LarpCity or VODKA? The same page finds your existing saves and imports them, backing up Absinth's own saves first.
 
 ### Mods
 
@@ -232,6 +242,13 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_PSO_FIRST_BIND_GATE=0` | Let translator threads bind a new pipeline at the same time instead of one after another. By default, one thread binds a pipeline the first time while the others wait, which avoids a crash in NVIDIA's driver at a pipeline's first use. |
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
 | `LARP_DLSS_KEEP_SR=0` | Release Super Resolution while Ray Reconstruction is active to conserve VRAM. A transition can take longer. |
+| `LARP_ACHIEVEMENTS=0` | Disable offline console achievement tracking and unlock toasts. Enabled by default. |
+| `LARP_DISCORD_RPC=0` | Disable Discord Rich Presence. Enabled by default (also toggleable in **Settings → Game & Paths**). |
+| `LARP_DISCORD_APP_ID=...` | Override the default Discord Application ID (`1576319461319774308`) used for Rich Presence. |
+| `LARP_MONITOR=\\.\DISPLAY2` | Launch the game window on a specific monitor instead of the primary display (`auto`). |
+| `LARP_PERF_OVERLAY_POS=top-right` | Set the F9 overlay corner (`top-left`, `top-right`, `bottom-left`, `bottom-right`). |
+| `LARP_PERF_OVERLAY_OPACITY=85` | Set F9 overlay background opacity from `25` to `100` percent. |
+| `LARP_PHOTO_EXPORT=0` | Disable automatic local `.jpg` export of in-game Phone Camera / Photo Mode photos. Enabled by default. |
 
 Scheduling, pipeline retention and long-frame diagnostics incorporate work from [recompdev/Tequila v0.1.0](https://github.com/recompdev/tequila/tree/b1bafc74a939a183e36f98b175cb277c15a50b1f) under the GNU GPL.
 
@@ -264,7 +281,7 @@ The script builds `absinth.exe` with `-C target-cpu=x86-64-v3` and bundles it wi
 
 Absinth, like VODKA, is licensed under **GPL-3.0-or-later**. Third-party source retains its upstream notices. Publish each binary release alongside equivalent access to the complete corresponding source for that exact build at no additional charge, including its build scripts, shader sources, and launcher sources when applicable. See [LICENSE](LICENSE) and [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
 
-- **VODKA**, by skuza, is the direct base of Absinth: launcher, runtime and shaders. [skuza-oss/vodka](https://github.com/skuza-oss/vodka).
+- **VODKA**, by skuza, is the direct upstream project that Absinth is forked from (launcher, runtime, shaders and performance foundation). [skuza-oss/vodka](https://github.com/skuza-oss/vodka) · [Support VODKA on Ko-fi](https://ko-fi.com/skuza).
 - **VIctory**, by Marvisak and contributors, provides the original Xbox Series compatibility layer. [VIctory](https://github.com/Marvisak/VIctory).
 - **XCL**, by ivall and contributors, served as a reference for title behavior. The resulting fixes were written in VIctory's code. [XCL](https://github.com/ivall/xcl).
 - **Darner**, by TrustNo1 and contributors, provided mouse and keyboard bindings, 1:1 mouse look, map and menu hooks, and post-processing shader/hook strips (`depth_of_field`, `vignette`, `aim_vignette`, `dark_edges`, originally by way of VIda and ZiZc3's VI-Patch) ported from `v2026.12.04.01`. Darner also provided the benchmark baseline. [Darner](https://git.gtahub.st/TrustNo1/Darner).
