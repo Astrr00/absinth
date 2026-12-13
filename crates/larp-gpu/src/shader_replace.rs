@@ -1036,7 +1036,7 @@ mod tests {
     #[ignore = "requires the unpacked Windows release from scripts/build-release.ps1"]
     fn packaged_shadow_variant_for_blackwell_616_92() {
         let dir = std::env::var_os("LARP_SHADER_REPLACE").map(std::path::PathBuf::from).unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/vodka-win64/shader-replace")
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/absinth-win64/shader-replace")
         });
         let replacements = super::read(&dir).expect("read packaged shader replacements");
         let selected = |revision| {

@@ -451,7 +451,7 @@ static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
 #[cfg(windows)]
 fn window_error_message(error: &str, runtime_available: bool) -> String {
-    let mut message = format!("VODKA could not open the launcher window.\n\n{error}");
+    let mut message = format!("Absinth could not open the launcher window.\n\n{error}");
     if !runtime_available {
         message.push_str(
             "\n\nThe launcher uses Microsoft Edge WebView2 to display its interface. \
@@ -470,7 +470,7 @@ fn show_window_error(error: &tauri::Error) {
     let message = window_error_message(&error.to_string(), tauri::webview_version().is_ok());
     // The webview failed to open, so there is no parent window or web UI to show this error.
     unsafe {
-        let _ = MessageBoxW(None, &HSTRING::from(message), w!("VODKA Launcher"), MB_OK | MB_ICONERROR);
+        let _ = MessageBoxW(None, &HSTRING::from(message), w!("Absinth Launcher"), MB_OK | MB_ICONERROR);
     }
 }
 
@@ -586,7 +586,9 @@ fn release_only_reuses_an_existing_legacy_configuration() {
 }
 
 fn portable_directory(dir: &Path) -> bool {
-    dir.join("launcher-config.json").is_file() || dir.join("vodka-portable.txt").is_file()
+    dir.join("launcher-config.json").is_file()
+        || dir.join("absinth-portable.txt").is_file()
+        || dir.join("vodka-portable.txt").is_file()
 }
 
 #[test]
@@ -594,7 +596,10 @@ fn portable_mode_accepts_a_marker_or_an_existing_configuration() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     assert!(!portable_directory(dir));
-    let marker = dir.join("vodka-portable.txt");
+    fs::write(dir.join("vodka-portable.txt"), b"").unwrap();
+    assert!(portable_directory(dir));
+    fs::remove_file(dir.join("vodka-portable.txt")).unwrap();
+    let marker = dir.join("absinth-portable.txt");
     fs::write(&marker, b"").unwrap();
     assert!(portable_directory(dir));
     assert!(!dir.join("launcher-config.json").exists());

@@ -1,4 +1,4 @@
-import { getLanguage, t } from './i18n'
+import { brand, getLanguage, t, translate } from './i18n'
 
 // The native launcher sends these formatted status strings over IPC. Localize
 // known messages for display only; the diagnostic log still receives the original.
@@ -43,7 +43,7 @@ const formattedMessages: readonly [RegExp, string][] = [
 ]
 
 export function backendText(source: string): string {
-  if (getLanguage() === 'en') return source
+  if (getLanguage() === 'en') return brand(source)
   const singleKey = /^([A-Za-z0-9_]+) accepts only one key\. Remove extra bindings before saving\.$/.exec(source)
   if (singleKey) return t('{0}: {1}', singleKey[1], t('Keep only one key for this action.'))
   if (/^Could not read a valid header from .*\. Check the game folder and verify the executable\.$/.test(source)) {
@@ -57,7 +57,8 @@ export function backendText(source: string): string {
     const reason = download[3] ? t('HTTP error {0}.', download[3]) : t(download[2])
     return t('Could not download {0}. {1}', download[1], reason)
   }
-  let text = t(source)
+  // The patterns below match the English text, before Absinth's name is applied.
+  let text = translate(source)
   for (const [pattern, template] of formattedMessages) {
     text = text.replace(pattern, (_full, ...args: unknown[]) => {
       const values = args.slice(0, -2).map(String)
@@ -67,5 +68,5 @@ export function backendText(source: string): string {
       return t(template, ...values)
     })
   }
-  return text
+  return brand(text)
 }

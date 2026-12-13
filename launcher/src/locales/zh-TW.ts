@@ -1246,6 +1246,7 @@ export default {
   "asks for admin": "需要系統管理員權限",
   "borderless": "無邊框",
   "by skuza": "作者：skuza",
+  "based on VODKA": "基於 VODKA",
   "check {0} in PC Setup": "在「電腦設定」中查看{0}",
   "close browsers and overlays (Discord, GeForce Experience, RivaTuner)": "關閉瀏覽器和覆蓋層（Discord、GeForce Experience、RivaTuner）",
   "crouches,": "下蹲、",

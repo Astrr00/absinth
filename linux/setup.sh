@@ -5,7 +5,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 usage() {
     echo 'Usage: bash linux/setup.sh [--check | --install-compiler]'
-    echo 'Only --install-compiler downloads files. It adds the verified SDK DLL beside vodka.exe.'
+    echo 'Only --install-compiler downloads files. It adds the verified SDK DLL beside absinth.exe.'
 }
 
 [[ $# -le 1 ]] || die 'Pass only one setup option. See --help.'
@@ -28,7 +28,7 @@ if matches_hash "$compiler" "$compiler_sha"; then
     echo 'The verified shader compiler is already present.'
     exit 0
 fi
-[[ ! -e $compiler && ! -L $compiler ]] || die "Refusing to replace $compiler. Use a clean VODKA folder."
+[[ ! -e $compiler && ! -L $compiler ]] || die "Refusing to replace $compiler. Use a clean Absinth folder."
 for tool in curl cabextract sha256sum; do
     command -v "$tool" >/dev/null || die "Install $tool to set up the Microsoft shader compiler."
 done

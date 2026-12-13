@@ -1016,6 +1016,7 @@ export default {
   "asks for admin": "wymaga zgody administratora",
   "borderless": "bez ramek",
   "by skuza": "autor: skuza",
+  "based on VODKA": "na bazie VODKA",
   "check {0} in PC Setup": "sprawdź „{0}” w sekcji Konfiguracja PC",
   "close browsers and overlays (Discord, GeForce Experience, RivaTuner)": "zamknij przeglądarki i nakładki (Discord, GeForce Experience, RivaTuner)",
   "full": "pełna",

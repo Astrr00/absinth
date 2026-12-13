@@ -1016,6 +1016,7 @@ export default {
   "asks for admin": "يتطلب موافقة المسؤول",
   "borderless": "بلا حدود",
   "by skuza": "من تطوير skuza",
+  "based on VODKA": "مبني على VODKA",
   "check {0} in PC Setup": "تحقّق من {0} في «إعداد الكمبيوتر»",
   "close browsers and overlays (Discord, GeForce Experience, RivaTuner)": "أغلق المتصفحات وبرامج العرض فوق اللعبة (Discord وGeForce Experience وRivaTuner)",
   "full": "كامل",

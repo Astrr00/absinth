@@ -1271,6 +1271,7 @@ export default {
   "asks for admin": "требуются права администратора",
   "borderless": "без рамки",
   "by skuza": "от skuza",
+  "based on VODKA": "на основе VODKA",
   "check {0} in PC Setup": "проверьте «{0}» на вкладке «Настройка ПК»",
   "close browsers and overlays (Discord, GeForce Experience, RivaTuner)": "закройте браузеры и программы с оверлеями (Discord, GeForce Experience, RivaTuner)",
   "full": "полная",

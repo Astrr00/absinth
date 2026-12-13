@@ -1016,6 +1016,7 @@ export default {
   "asks for admin": "yönetici izni ister",
   "borderless": "kenarlıksız",
   "by skuza": "skuza tarafından",
+  "based on VODKA": "VODKA tabanlı",
   "check {0} in PC Setup": "PC kurulumu bölümünde {0} ayarını denetleyin",
   "close browsers and overlays (Discord, GeForce Experience, RivaTuner)": "tarayıcıları ve oyun içi katmanları (Discord, GeForce Experience, RivaTuner) kapatın",
   "full": "tam",

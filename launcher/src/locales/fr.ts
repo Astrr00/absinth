@@ -1253,6 +1253,7 @@ export default {
   "asks for admin": "nécessite les droits administrateur",
   "borderless": "sans bordure",
   "by skuza": "par skuza",
+  "based on VODKA": "basé sur VODKA",
   "check {0} in PC Setup": "vérifiez {0} dans « Configuration PC »",
   "close browsers and overlays (Discord, GeForce Experience, RivaTuner)": "fermez les navigateurs et superpositions (Discord, GeForce Experience, RivaTuner)",
   "for smooth 60+ FPS on AMD and Intel GPUs.": "pour obtenir une fluidité supérieure à 60 images/s sur les GPU AMD et Intel.",

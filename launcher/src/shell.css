@@ -202,7 +202,8 @@ select:disabled {
   font-style: italic;
   font-weight: 900;
   font-stretch: 118%;
-  font-size: 30px;
+  /* Seven letters (ABSINTH) in the width VODKA had at 30px. */
+  font-size: 24px;
   line-height: 0.86;
   letter-spacing: -0.02em;
   text-transform: uppercase;
@@ -1603,7 +1604,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   }
 
   .wordmark-name {
-    font-size: 15px;
+    font-size: 12px;
   }
 
   .wordmark-by,

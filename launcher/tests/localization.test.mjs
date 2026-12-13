@@ -535,3 +535,23 @@ test('key capture distinguishes numpad digits and respects layout letters', () =
     ['KeyW', 'ц', 'W'], ['NumpadEnter', 'Enter', 'Enter'],
   ]) assert.equal(token({ code, key }), expected, code)
 })
+
+test('Absinth renames the product, but not paths, VODKA credits or other projects', async () => {
+  const path = 'C:\\Games\\VODKA\\vodka.exe'
+  await setLanguage('en', null)
+  assert.equal(t('VODKA v{0} is up to date.', '0.7.0'), 'Absinth v0.7.0 is up to date.')
+  assert.equal(t('Missing: {0}', path), 'Missing: ' + path)
+  assert.equal(t('Support VODKA'), 'Support VODKA')
+  assert.equal(t('Check for updates (GitHub, mirror git.gtahub.st)'), 'Check for updates (GitHub)')
+  assert.equal(backendText('Select vodka.exe or vodka-launcher.exe from vodka-win64.zip in ' + path + ', not vodka-rdna.'),
+    'Select absinth.exe or absinth-launcher.exe from absinth-win64.zip in ' + path + ', not vodka-rdna.')
+  assert.equal(backendText('Downloading VODKA v0.8.0…'), 'Downloading Absinth v0.8.0…')
+  await setLanguage('de', null)
+  assert.equal(t('VODKA v{0} is up to date.', '0.7.0'), 'Absinth v0.7.0 ist aktuell.')
+  assert.equal(t('based on VODKA'), 'auf VODKA-Basis')
+  assert.equal(backendText('Downloading VODKA v0.8.0…'), t('Downloading VODKA v{0}…', '0.8.0'))
+  assert.ok(!backendText('Downloading VODKA v0.8.0…').includes('VODKA'))
+  await setLanguage('zh-CN', null)
+  assert.equal(t('Check for updates (GitHub, mirror git.gtahub.st)'), '检查更新（GitHub）')
+  await setLanguage('en', null)
+})

@@ -1228,6 +1228,7 @@ export default {
   "asks for admin": "관리자 권한 필요",
   "borderless": "테두리 없음",
   "by skuza": "제작자 skuza",
+  "based on VODKA": "VODKA 기반",
   "check {0} in PC Setup": "PC 설정에서 {0} 확인",
   "close browsers and overlays (Discord, GeForce Experience, RivaTuner)": "브라우저 및 오버레이(Discord, GeForce Experience, RivaTuner) 종료",
   "full": "최고",

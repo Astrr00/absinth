@@ -74,8 +74,43 @@ export function getLanguage(): Locale {
   return language
 }
 
+// Absinth is a rebranded build of VODKA. The English source strings stay
+// VODKA's, because they are also the catalog keys: upstream text and all
+// translations then merge unchanged, and only the display is renamed here.
+
+// These name VODKA itself: its community, its author and Absinth's origin.
+const UPSTREAM = new Set([
+  'based on VODKA',
+  'Join the VODKA server on Fluxer',
+  'VODKA community',
+  'Support VODKA on Ko-fi',
+  'Support VODKA',
+])
+
+// A path component (C:\Games\VODKA\vodka.exe) names a real folder or file,
+// so only words that stand alone in the sentence are renamed.
+const RENAMES: readonly [RegExp, string][] = [
+  [/(?<![\\/\w])VODKA(?![\\/\w])/g, 'Absinth'],
+  [/(?<![\\/\w])vodka(?=(?:-launcher)?\.exe\b|-win64\b|-portable\.txt\b)/g, 'absinth'],
+  // Absinth is published on GitHub only, without VODKA's git.gtahub.st mirror.
+  [/GitHub[^()（）]*git\.gtahub\.st[^()（）]*/g, 'GitHub'],
+]
+
+/** The launcher text with Absinth's name. `source` is the catalog key, when there is one. */
+export function brand(text: string, source = text): string {
+  if (UPSTREAM.has(source)) return text
+  for (const [pattern, name] of RENAMES) text = text.replace(pattern, name)
+  return text
+}
+
+/** The catalog text for `source`, before Absinth's name is applied. */
+export function translate(source: string): string {
+  return Object.hasOwn(messages, source) ? messages[source] : source
+}
+
 export function t(source: string, ...args: (string | number)[]): string {
-  const text = Object.hasOwn(messages, source) ? messages[source] : source
+  // Rename the template only: arguments are paths and names that must stay as they are.
+  const text = brand(translate(source), source)
   if (!args.length) return text
   return text.replace(/\{(\d+)\}/g, (key, index) => {
     const value = args[Number(index)]
