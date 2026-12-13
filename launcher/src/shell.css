@@ -278,7 +278,7 @@ select:disabled {
   padding: 0;
 }
 
-/* community + support links above the version card, each in its brand colour */
+/* support link above the version card, in its brand colour */
 .rail-links {
   display: flex;
   flex-direction: column;
@@ -287,8 +287,8 @@ select:disabled {
 }
 
 .rail-link {
-  --link-bg: #4641d9;
-  --link-hi: #5752ec;
+  --link-bg: var(--accent);
+  --link-hi: var(--accent-hi);
   display: flex;
   align-items: center;
   gap: 10px;

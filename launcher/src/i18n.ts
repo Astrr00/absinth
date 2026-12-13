@@ -81,8 +81,6 @@ export function getLanguage(): Locale {
 // These name VODKA itself: its community, its author and Absinth's origin.
 const UPSTREAM = new Set([
   'based on VODKA',
-  'Join the VODKA server on Fluxer',
-  'VODKA community',
   'Support VODKA on Ko-fi',
   'Support VODKA',
 ])

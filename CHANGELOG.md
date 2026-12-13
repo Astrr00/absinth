@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.0 - Initial Absinth release
+
+Based on VODKA v0.7.0.
+
+### Launcher and achievements
+- Rebranded the desktop launcher, runtime binary (`absinth.exe`), installer and updater to Absinth (pointing updates at `Astrr00/absinth` while preserving VODKA credits and existing data/config paths).
+- Added offline console achievement tracking for all 55 Xbox Series X|S achievements (1,000 Gamerscore, automatic Platinum unlock, console cheat-blocking, savegame progress catch-up, in-game unlock toast) and a dedicated **Achievements** tab with Gamerscore/tier overview, filters, search and spoiler controls.
+- Remember whether the launcher window was maximized across restarts, added **Play after preparing shaders**, and added a **Custom environment variables** editor under **Settings → Advanced**.
+- Improved **PC Setup** and Play hints: deduplicate virtual StarDesk GPU adapters, check the primary monitor's refresh rate with a Windows display-settings shortcut and focus re-check, query HAGS directly from the graphics driver, distinguish RivaTuner overlay from MSI Afterburner alone, and warn when FPS cap × Frame Generation exceeds the display refresh rate or when 8 GB GPUs run 3440×1440+ with Frame Generation.
+- Switched default launcher accents to purple and removed the Fluxer link button.
+
+### Stability and performance
+- Extended the game-thread CPU priority cap to 16-thread CPUs for steadier frame pacing.
+- Serialized concurrent first-time pipeline binds across worker threads to guard against an NVIDIA driver crash when entering the world.
+
 ## 0.7.0 - Camera controls, background saves and experimental Radeon support
 
 ### Camera and launcher

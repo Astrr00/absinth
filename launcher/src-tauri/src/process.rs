@@ -320,8 +320,11 @@ fn mfg_menu_marked_seen(text: &str) -> Option<String> {
 }
 
 fn overlay_theme_env(theme: &config::Theme) -> String {
-    let mut parts = Vec::with_capacity(1 + theme.colors.len());
+    let mut parts = Vec::with_capacity(2 + theme.colors.len());
     parts.push(theme.preset.clone());
+    if theme.preset == "ember" && !theme.colors.contains_key("accent") {
+        parts.push("accent=#9d4edd".to_owned());
+    }
     for (key, value) in &theme.colors {
         parts.push(format!("{key}={value}"));
     }
