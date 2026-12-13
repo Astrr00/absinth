@@ -1275,6 +1275,8 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    /// Offline local console achievement tracking (`apps/larp` `achievements.rs`).
+    pub achievements: Option<Achievements>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2170,6 +2172,28 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    achievements: Some(Achievements {
+        // sub rsp, 28h; cmp qword ptr [rip+6390C14h], 0 (`CAchievementMgr::UpdateReadState`).
+        update_read_state: Function {
+            rva: 0x1B6_F320,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0x3D, 0x14, 0x0C, 0x39, 0x06, 0x00],
+            rip_relative: &[7],
+        },
+        // Eight pushes (r15..rbx) and sub rsp, 48h (`CAchievementMgr::UpdateAchievementProgress`).
+        update_progress: Function {
+            rva: 0x220_C390,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+                0xEC, 0x48,
+            ],
+            rip_relative: &[],
+        },
+        table: 0x713_4028,
+        read_state: 0x7EF_FF30,
+        lock_object: 0x7F0_04F0,
+        lock_fn: 0x4B40,
+        unlock_fn: 0x4D9_DAB0,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2310,6 +2334,31 @@ pub struct Population {
     pub vehicle_density: Function,
     /// `CVehiclePopulation` parked/ambient vehicle density multiplier (leaf returning `f32` in `xmm0`).
     pub vehicle_parked_density: Function,
+}
+
+/// The title's achievement manager (`CAchievementMgr`, `apps/larp` `achievements.rs`).
+/// Without Xbox Live sign-in (`title+0x388490`), `UpdateReadState` stays in state 1 and
+/// `UpdateAchievementProgress` returns `false`. Replacing both lets the title's own
+/// `CAchievementTask` evaluator (including its cheat check at `title+0x2F17C17`) drive
+/// local progress and unlocks persisted under `7952987A/achievements.json`.
+#[derive(Debug, Clone, Copy)]
+pub struct Achievements {
+    /// `CAchievementMgr::UpdateReadState()`: replaced so state `6` (ready) is entered
+    /// offline after loading saved achievements into `table`.
+    pub update_read_state: Function,
+    /// `CAchievementMgr::UpdateAchievementProgress(index, current, max, flags) -> bool`:
+    /// replaced to update `table` (`0..55` records of `0x28` bytes) and persist locally.
+    pub update_progress: Function,
+    /// `g_Achievements`: 55 records of `0x28` bytes (`+0x08` hash, `+0x0C` index,
+    /// `+0x10` xbox_id, `+0x14` percent, `+0x18` progress, `+0x1C` max_progress,
+    /// `+0x20` unlocked u8).
+    pub table: usize,
+    /// `g_AchievementMgrState` (`u32`, `6` = ready/idle; checked `>= 3` by `title+0x55AA1A0`).
+    pub read_state: usize,
+    /// Recursive critical section guarding `g_Achievements` and `g_AchievementMgrState`.
+    pub lock_object: usize,
+    pub lock_fn: usize,
+    pub unlock_fn: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2456,5 +2505,18 @@ mod tests {
         assert_eq!(r.watermark, r.capacity + 0x12);
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
+    }
+
+    #[test]
+    fn achievement_hooks_match_retail_entries_and_lock_helpers() {
+        let a = retail().achievements.expect("1.0.2.1 achievements entry");
+        let pager = retail().stream_pager.unwrap();
+        assert_eq!((a.lock_fn, a.unlock_fn), (pager.lock_fn, pager.unlock_fn));
+        assert_ne!(a.lock_object, pager.lock);
+        assert_eq!(a.update_read_state.rva, 0x1B6_F320);
+        assert_eq!(a.update_progress.rva, 0x220_C390);
+        let disp = i32::from_le_bytes(a.update_read_state.entry[7..11].try_into().unwrap()) as isize;
+        let pending_write_ptr = (a.update_read_state.rva + 12).wrapping_add_signed(disp);
+        assert_eq!(pending_write_ptr, a.read_state + 0x10);
     }
 }

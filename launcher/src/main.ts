@@ -1,9 +1,11 @@
 import { runtimePlan, vendor } from './runtimePlan'
 import { updateFrameMetrics } from './frameMetrics'
+import { renderAchievements, renderAchievementsList, type AchievementsViewState } from './achievements'
 import { renderMods, type ModChange, type ModList } from './mods'
 import { refreshHint, vramHint, vramTight, type HintSettings } from './settingsHints'
 import { parseCustomEnv, type CustomEnvProblem } from './customEnv'
 import { ShaderStats } from './shaderStats'
+import './achievements.css'
 import './mods.css'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -60,6 +62,8 @@ import {
   THEME_TOKENS,
 } from './palette'
 import type {
+  AchievementFilter,
+  AchievementsPayload,
   AutoCenterMode,
   Bindings,
   BindingsPayload,
@@ -98,6 +102,7 @@ import './shell.css'
 
 const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Play', label: 'Play', icon: icons.play },
+  { id: 'Achievements', label: 'Achievements', icon: icons.trophy },
   { id: 'Setup', label: 'PC Setup', icon: icons.setup },
   { id: 'Settings', label: 'Settings', icon: icons.settings },
   { id: 'Mods', label: 'Mods', icon: icons.mods },
@@ -301,6 +306,45 @@ function larpRootDir(): string {
 let mods: ModList | undefined
 let modsBusy = false
 let modsRequest = 0
+let achievements: AchievementsPayload | undefined
+let achievementsRequest = 0
+let achievementFilter: AchievementFilter = 'all'
+let achievementQuery = ''
+let achievementShowSecrets = false
+const achievementPeeked = new Set<number>()
+
+function achievementViewState(): AchievementsViewState {
+  return {
+    filter: achievementFilter,
+    query: achievementQuery,
+    showSecrets: achievementShowSecrets,
+    peeked: achievementPeeked,
+  }
+}
+
+async function refreshAchievements(): Promise<void> {
+  const id = ++achievementsRequest
+  const dataDir = config.paths.dataDir
+  try {
+    const next = await invoke<AchievementsPayload>('achievements_status', { dataDir })
+    if (id !== achievementsRequest || dataDir !== config.paths.dataDir) return
+    achievements = next
+    if (tab === 'Achievements') {
+      if (document.activeElement?.id === 'ach-search' && el('achievements-list')) {
+        el('achievements-list')!.innerHTML = renderAchievementsList(achievements, achievementViewState())
+        updateChrome()
+      } else {
+        renderPane()
+      }
+    } else {
+      updateChrome()
+    }
+    const meta = el('topbar-meta')
+    if (meta && tab === 'Achievements') meta.textContent = getTopbarSubtitle()
+  } catch (error) {
+    if (id === achievementsRequest && tab === 'Achievements') setNotice(error, true)
+  }
+}
 
 function modsLocked(): boolean {
   return modsBusy || isBusyProcess() || stopping || runtimeBusy || updateInstalling
@@ -735,7 +779,7 @@ function ingestLogMetrics(line: LogLine): void {
     updateTopbarLiveChip()
   }
   if (process?.kind === 'shaders' && shaderStats.ingest(text)) updateShaderDrawer()
-
+  if (/^achievement\s+(?:unlocked|progress)\b/i.test(text.trim())) void refreshAchievements()
 }
 
 /* ============================================================================
@@ -757,6 +801,10 @@ function getTopbarSubtitle(): string {
       return ready
         ? t('Changes save automatically')
         : t('Select the game folder and vodka.exe.')
+    case 'Achievements':
+      return achievements
+        ? t('{0} / {1} unlocked · {2} / {3} G', achievements.unlockedCount, achievements.totalCount, achievements.earnedGamerscore, achievements.totalGamerscore)
+        : t('Loading achievements…')
     case 'Setup':
       return t('Check your PC for common problems.')
     case 'Settings':
@@ -842,6 +890,16 @@ function updateChrome(): void {
 
   const consoleDot = el('nav-dot-console')
   if (consoleDot) consoleDot.hidden = !process?.active
+
+  const achBadge = el('nav-badge-achievements')
+  if (achBadge) {
+    if (!achievements || achievements.unlockedCount === 0) {
+      achBadge.hidden = true
+    } else {
+      achBadge.hidden = false
+      achBadge.textContent = `${achievements.unlockedCount}/${achievements.totalCount}`
+    }
+  }
 
   const statusDot = el('rail-status-dot')
   const statusText = el('rail-status-text')
@@ -3148,6 +3206,9 @@ function renderPane(): void {
     case 'Play':
       replaceContent(pane, renderPlay())
       break
+    case 'Achievements':
+      replaceContent(pane, renderAchievements(achievements, achievementViewState()))
+      break
     case 'Setup':
       replaceContent(pane, renderSetup())
       if (document.activeElement?.id === 'saves-heading') document.activeElement.scrollIntoView({ block: 'start' })
@@ -3359,6 +3420,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     if (key === 'dataDir') {
       saveSourcesRequest++
       saveSources = null
+      void refreshAchievements()
       if (tab === 'Setup') {
         renderPane()
         void refreshSaveSources()
@@ -4047,6 +4109,7 @@ function selectTab(next: Tab, focus = false): void {
     if (tab === 'Runtimes' && !runtimeBusy) void refreshRuntimes()
     if (tab === 'Setup') void refreshSetup()
     if (tab === 'Mods') void refreshMods()
+    if (tab === 'Achievements') void refreshAchievements()
   }
   if (focus) el('tab-' + next)?.focus()
 }
@@ -4059,6 +4122,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
   switch (name) {
     case 'mods-refresh':
       await refreshMods()
+      break
+    case 'ach-refresh':
+      await refreshAchievements()
       break
     case 'mods-open':
       await invoke('open_mods_folder', { config, kind: triggerBtn?.dataset.folder })
@@ -4580,6 +4646,20 @@ function wireEvents(): void {
         drawSettingsTabContent()
         void persistBindings(t('Vehicle auto-center saved'))
         return
+      } else if (button.dataset.achFilter) {
+        achievementFilter = button.dataset.achFilter as AchievementFilter
+        renderPane()
+      } else if (button.dataset.achPeek) {
+        const id = Number.parseInt(button.dataset.achPeek, 10)
+        if (!Number.isNaN(id)) {
+          if (achievementPeeked.has(id)) achievementPeeked.delete(id)
+          else achievementPeeked.add(id)
+          const list = el('achievements-list')
+          if (list && achievements) {
+            list.innerHTML = renderAchievementsList(achievements, achievementViewState())
+            el('ach-peek-' + id)?.focus({ preventScroll: true })
+          }
+        }
       } else if (button.dataset.jumpSettings) {
         capturingBind = null
         settingsTab = button.dataset.jumpSettings as SettingsTab
@@ -4657,6 +4737,10 @@ function wireEvents(): void {
       const action: ModChange = JSON.parse(decodeURIComponent(target.dataset.mod))
       const checked = target.checked
       void changeMods(() => setMod(action, checked))
+    } else if (target.dataset.achSecrets && target instanceof HTMLInputElement) {
+      achievementShowSecrets = target.checked
+      if (achievementShowSecrets) achievementPeeked.clear()
+      renderPane()
     } else if (target.dataset.autoscroll && target instanceof HTMLInputElement) {
       setAutoScroll(target.checked)
     } else if (target.dataset.launcherLanguage) {
@@ -4730,6 +4814,12 @@ function wireEvents(): void {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       search = target.value
       drawSettingsTabContent()
+    } else if (target.id === 'ach-search') {
+      achievementQuery = target.value
+      const list = el('achievements-list')
+      if (list && achievements) {
+        list.innerHTML = renderAchievementsList(achievements, achievementViewState())
+      }
     } else if (target.dataset.customEnv !== undefined) {
       // Keep the text across redraws. After a rejected save, show each fix as it is typed.
       customEnvDraft = target.value
@@ -4888,6 +4978,7 @@ function wireEvents(): void {
 
   window.addEventListener('focus', () => {
     if (tab === 'Mods') void refreshMods()
+    void refreshAchievements()
     void refreshSettings()
     void refreshDisplay()
   })
@@ -4895,6 +4986,9 @@ function wireEvents(): void {
   window.setInterval(() => {
     if (!document.hidden && (tab === 'Settings' || tab === 'Play')) {
       void refreshSettings()
+    }
+    if (!document.hidden && tab === 'Achievements') {
+      void refreshAchievements()
     }
   }, 2500)
 
@@ -5031,6 +5125,7 @@ function mountShell(): void {
                 ${item.icon}
                 <span class="nav-label">${tx(item.label)}</span>
                 <span class="nav-meta">
+                  ${item.id === 'Achievements' ? '<span class="nav-pill" id="nav-badge-achievements" hidden>0</span>' : ''}
                   ${item.id === 'Runtimes' ? '<span class="nav-pill" id="nav-badge-runtimes" hidden>0</span>' : ''}
                   ${item.id === 'Setup' ? '<span class="nav-pill" id="nav-badge-setup" hidden>0</span>' : ''}
                   ${item.id === 'Console' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
@@ -5147,7 +5242,10 @@ async function main(): Promise<void> {
         } else {
           setNotice(process.message, process.failed)
         }
-        if (process.kind === 'play') void refreshSettings()
+        if (process.kind === 'play') {
+          void refreshSettings()
+          void refreshAchievements()
+        }
       }
       updateChrome()
       if (autoPlay) void launchProcess('play')
@@ -5200,6 +5298,7 @@ async function main(): Promise<void> {
 
   void refreshReady()
   void refreshSettings()
+  void refreshAchievements()
   void refreshBindings()
   if (config.paths.larpExe) {
     void refreshRuntimes(false)

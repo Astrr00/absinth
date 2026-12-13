@@ -126,6 +126,12 @@ impl Title {
     pub fn settings_file(&self) -> PathBuf {
         self.storage.with_file_name("settings.ini")
     }
+
+    /// Persistent local console achievement progress and unlock timestamps:
+    /// beside `saves` and `settings.ini`.
+    pub fn achievements_file(&self) -> PathBuf {
+        self.storage.with_file_name("achievements.json")
+    }
 }
 
 /// Each element of an XML text as its path from the root (`Game/TitleId`)

@@ -93,15 +93,17 @@ pub struct Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and the
+/// middle of its bottom ([`show_toast`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Toast = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Toast];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -110,7 +112,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -183,6 +185,17 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows `panel` centered near the bottom edge from the next present on, in
+/// place of any previous toast there.
+pub fn show_toast(panel: Panel) {
+    put(Place::Toast, panel);
+}
+
+/// Hides the bottom toast panel from the next present on.
+pub fn hide_toast() {
+    take_away(Place::Toast);
 }
 
 /// Whether a panel is to be drawn.
@@ -852,7 +865,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -983,7 +996,7 @@ mod copy {
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top => corner_look(panel, output),
+            Place::Corner | Place::Top | Place::Toast => corner_look(panel, output),
         };
         if let Some((number, panel)) = changed_panel(place, d.number) {
             // An unrenderable replacement must not freeze the old panel.
@@ -1016,6 +1029,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Toast => ((width - f.Width) / 2, height - f.Height - inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1060,11 +1074,12 @@ mod copy {
             assert_eq!(panel_scale(), 100);
             for (asked, kept) in [(50, 75), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
                 ask_panel_scale(asked);
-                let [menu, corner, banner] = PLACES.map(output);
+                let [menu, corner, banner, toast] = PLACES.map(output);
                 assert_eq!(corner.panel_percent, Some(kept));
                 assert_eq!(corner == original[1], kept == 100);
                 assert_eq!(menu, original[0]);
                 assert_eq!(banner, original[2]);
+                assert_eq!(toast, original[3]);
             }
         }
 

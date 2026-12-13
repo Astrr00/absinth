@@ -15,7 +15,12 @@ import { ShaderStats } from '../src/shaderStats.ts'
 // Resolve the extensionless imports that Vite normally handles.
 registerHooks({
   resolve(specifier, context, next) {
-    return next(specifier.startsWith('./locales/') || specifier === './i18n' || specifier === './controls' ? specifier + '.ts' : specifier, context)
+    return next(
+      specifier.startsWith('./locales/') || ['./i18n', './controls', './ui'].includes(specifier)
+        ? specifier + '.ts'
+        : specifier,
+      context,
+    )
   },
 })
 const { backendText } = await import('../src/backend-text.ts')
@@ -279,7 +284,7 @@ function requiredMessages() {
     }
   }
   const settings = read('../../crates/larp-game/src/settings.rs')
-  for (const file of ['main', 'controls', 'ui', 'palette', 'backend-text', 'mods', 'shaderStats']) {
+  for (const file of ['main', 'controls', 'ui', 'palette', 'backend-text', 'mods', 'achievements', 'shaderStats']) {
     const root = ts.createSourceFile(file + '.ts', read('../src/' + file + '.ts'), ts.ScriptTarget.Latest, true)
     if (file === 'main') for (const label of titleChoiceLabels(root, settings)) required.add(label)
     function scan(node) {
@@ -733,4 +738,67 @@ test('Absinth renames the product, but not paths, VODKA credits or other project
   await setLanguage('zh-CN', null)
   assert.equal(t('Check for updates (GitHub, mirror git.gtahub.st)'), '检查更新（GitHub）')
   await setLanguage('en', null)
+})
+
+test('Achievements tab renders Gamerscore, spoiler hiding, per-card reveal, filters and German text', async () => {
+  const { renderAchievements, renderAchievementsList } = await import('../src/achievements.ts')
+  const sample = {
+    unlockedCount: 1,
+    totalCount: 3,
+    earnedGamerscore: 20,
+    totalGamerscore: 75,
+    items: [
+      {
+        index: 2, xboxId: 2, maxProgress: 1, gamerscore: 20, tier: 'bronze', secret: true,
+        titleEn: 'Paradise Lost', descEn: 'Complete Chapter 1.',
+        titleDe: 'Paradise Lost', descDe: 'Schließe Kapitel 1 ab.',
+        progress: 1, percent: 100, unlocked: true, unlockedAt: 1_765_500_000,
+      },
+      {
+        index: 14, xboxId: 14, maxProgress: 250, gamerscore: 40, tier: 'silver', secret: false,
+        titleEn: 'Cunning Stunts', descEn: 'Complete 250 Stunts.',
+        titleDe: 'Cunning Stunts', descDe: 'Schließe 250 Stunts ab.',
+        progress: 100, percent: 40, unlocked: false, unlockedAt: null,
+      },
+      {
+        index: 21, xboxId: 21, maxProgress: 1, gamerscore: 15, tier: 'bronze', secret: true,
+        titleEn: 'Road to Rehabilitation', descEn: 'Complete the final mission for Andy.',
+        titleDe: 'Der Weg zur Besserung', descDe: 'Schließe die letzte Mission für Andy ab.',
+        progress: 0, percent: 0, unlocked: false, unlockedAt: null,
+      },
+    ],
+  }
+
+  await setLanguage('de', null)
+  const hiddenHtml = renderAchievements(sample, { filter: 'all', query: '', showSecrets: false, peeked: new Set() })
+  // Unlocked secret achievement is visible in German; locked secret stays hidden until peeked or revealed.
+  assert.ok(hiddenHtml.includes('Schließe Kapitel 1 ab.'))
+  assert.ok(hiddenHtml.includes('100 / 250 (40 %)'))
+  assert.ok(hiddenHtml.includes('Geheimer Erfolg'))
+  assert.ok(!hiddenHtml.includes('Der Weg zur Besserung'))
+  assert.ok(hiddenHtml.includes('data-ach-peek="21"'))
+
+  // Peeking reveals that single German card without revealing all secrets.
+  const peekedHtml = renderAchievementsList(sample, { filter: 'all', query: '', showSecrets: false, peeked: new Set([21]) })
+  assert.ok(peekedHtml.includes('Der Weg zur Besserung'))
+  assert.ok(peekedHtml.includes('Schließe die letzte Mission für Andy ab.'))
+  assert.ok(peekedHtml.includes('Ausblenden'))
+
+  // Progress filter shows only Cunning Stunts; unlocked filter shows only Paradise Lost.
+  const progressOnly = renderAchievementsList(sample, { filter: 'progress', query: '', showSecrets: false, peeked: new Set() })
+  assert.ok(progressOnly.includes('Cunning Stunts') && !progressOnly.includes('Paradise Lost'))
+  const unlockedOnly = renderAchievementsList(sample, { filter: 'unlocked', query: '', showSecrets: false, peeked: new Set() })
+  assert.ok(unlockedOnly.includes('Paradise Lost') && !unlockedOnly.includes('Cunning Stunts'))
+
+  // Secret search does not leak unrevealed secret titles.
+  const hiddenSearch = renderAchievementsList(sample, { filter: 'all', query: 'Andy', showSecrets: false, peeked: new Set() })
+  assert.ok(hiddenSearch.includes('Keine Erfolge entsprechen dem aktuellen Filter.'))
+  const revealedSearch = renderAchievementsList(sample, { filter: 'all', query: 'Andy', showSecrets: true, peeked: new Set() })
+  assert.ok(revealedSearch.includes('Der Weg zur Besserung'))
+
+  // English uses English titles/descriptions.
+  await setLanguage('en', null)
+  const enHtml = renderAchievements(sample, { filter: 'all', query: '', showSecrets: true, peeked: new Set() })
+  assert.ok(enHtml.includes('Road to Rehabilitation'))
+  assert.ok(enHtml.includes('Complete the final mission for Andy.'))
 })

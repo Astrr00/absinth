@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod achievements;
 mod bindings;
 mod config;
 mod cpu;
@@ -170,6 +171,16 @@ fn save_window_state(state: State<'_, Launcher>, maximized: bool) -> Reply<()> {
 fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir)))
+}
+
+#[tauri::command]
+fn achievements_status(data_dir: PathBuf) -> Reply<achievements::AchievementsPayload> {
+    let resolved = if data_dir.as_os_str().is_empty() {
+        PathBuf::new()
+    } else {
+        config::data_dir(&data_dir).unwrap_or(data_dir)
+    };
+    reply(achievements::status(&resolved))
 }
 
 #[tauri::command]
@@ -586,6 +597,7 @@ fn main() {
             save_config,
             save_window_state,
             load_settings,
+            achievements_status,
             save_settings,
             load_bindings,
             save_bindings,

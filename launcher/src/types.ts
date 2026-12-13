@@ -14,7 +14,7 @@ export type Language =
   | 'pl'
   | 'tr'
   | 'ko'
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Console'
+export type Tab = 'Play' | 'Achievements' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
@@ -240,4 +240,32 @@ export interface SaveSource {
   label: string
   slots: number
   newest: number
+}
+
+export type AchievementTier = 'platinum' | 'gold' | 'silver' | 'bronze'
+export type AchievementFilter = 'all' | 'unlocked' | 'progress' | 'locked'
+
+export interface AchievementItem {
+  index: number
+  xboxId: number
+  maxProgress: number
+  gamerscore: number
+  tier: AchievementTier
+  secret: boolean
+  titleEn: string
+  descEn: string
+  titleDe: string
+  descDe: string
+  progress: number
+  percent: number
+  unlocked: boolean
+  unlockedAt: number | null
+}
+
+export interface AchievementsPayload {
+  unlockedCount: number
+  totalCount: number
+  earnedGamerscore: number
+  totalGamerscore: number
+  items: AchievementItem[]
 }

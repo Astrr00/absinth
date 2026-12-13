@@ -31,7 +31,7 @@ function fixture({ playAfterShaders = true } = {}) {
     config: { launch: { playAfterShaders } }, started, failStart: false, failFix: false, setupChecks: [], notices: [],
     pathsReady: () => true, resetLiveMetrics() {}, updateChrome() {}, renderPane() {},
     setNotice(text, error = false) { state.notices.push([text, error]) },
-    refineFailureNotice: status => ({ text: status.message, actions: [] }), refreshSettings() {},
+    refineFailureNotice: status => ({ text: status.message, actions: [] }), refreshSettings() {}, refreshAchievements() {},
     flushPendingWrites: async () => {}, changePath: async () => true, t: String, backendText: String,
     refreshSetup: async () => {},
     async invoke(command, args) {
