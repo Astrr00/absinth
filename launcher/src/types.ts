@@ -58,6 +58,7 @@ export interface LaunchOptions {
   perfOverlayOpacity: number
   hidePipelineBanner: boolean
   autoMinimize: boolean
+  recordingAlias: boolean
   gameLanguage: string
   monitor: string
   ultrawide: boolean
@@ -224,6 +225,7 @@ export interface Bindings {
   keyboardDriving: boolean
   vehicleAutoCenter: AutoCenterMode
   nativeActions: boolean
+  aircraftBumperYaw: boolean
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
   keys: Record<string, string[]>

@@ -101,6 +101,9 @@ pub struct LaunchOptions {
     pub perf_overlay_opacity: u8,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
+    /// Start the game as `larp.exe` (a hard link to absinth.exe) so recorders
+    /// that identify games by image name, such as Medal, recognize it.
+    pub recording_alias: bool,
     pub game_language: String,
     pub monitor: String,
     pub ultrawide: bool,
@@ -166,6 +169,7 @@ impl Default for LaunchOptions {
             perf_overlay_opacity: 85,
             hide_pipeline_banner: false,
             auto_minimize: true,
+            recording_alias: false,
             game_language: "auto".into(),
             monitor: "auto".into(),
             ultrawide: false,

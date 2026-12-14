@@ -1301,9 +1301,12 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   }
 
   const readable = label ?? definitions.get(key)?.label ?? key
-  const valLabel = key === 'upscaler' && nextValue === 'off' ? t('Game Default (TAAU)')
+  // Name the option as its own control labels it: "default" is Off, Borderless or Full for some settings.
+  const option = segmentedTitleControls[key]?.find(opt => opt.matches?.includes(nextValue) ?? opt.value === nextValue)
+  const valLabel = option ? t(option.label)
+    : titleSwitchOff[key] === nextValue ? t('Off')
     : nextValue === 'default' ? t('Auto') : formatChoiceLabel(nextValue)
-  const flashMsg = `${t(readable)}: ${t(valLabel)}`
+  const flashMsg = `${t(readable)}: ${valLabel}`
 
   if (debounceMs > 0) {
     window.clearTimeout(settingFlushTimer)
@@ -3076,7 +3079,12 @@ function renderKeybindsTab(): string {
       return `
         <div class="adv-section">
           <h3 class="adv-section-title">${tx(group.title)}</h3>
-          <div class="flat-rows">${rowsHtml}</div>
+          <div class="flat-rows">
+            ${group.title === 'Vehicles & Aircraft' ? renderBindingSwitch('aircraftBumperYaw',
+              'Aircraft Bumper Yaw',
+              'Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.') : ''}
+            ${rowsHtml}
+          </div>
         </div>`
     })
     .join('')
@@ -5667,7 +5675,7 @@ function updateLocksClose(): boolean {
 function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()
-  const version = boot?.appVersion || '0.4.0'
+  const version = boot?.appVersion || '0.4.1'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -6108,6 +6116,7 @@ function wireEvents(): void {
         | 'menuMouse'
         | 'keyboardDriving'
         | 'nativeActions'
+        | 'aircraftBumperYaw'
         | 'wheelWeaponSwitch'
       bindingsState[key] = (target as HTMLInputElement).checked
       void persistBindings(t('Saved'))
@@ -6546,7 +6555,7 @@ function mountShell(): void {
           </nav>
           <div class="rail-footer">
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates (GitHub, mirror git.gtahub.st)')}">
-              <span class="rail-update-ver">v0.4.0</span>
+              <span class="rail-update-ver">v0.4.1</span>
               <span class="rail-update-label">${tx('Check updates')}</span>
             </button>
           </div>

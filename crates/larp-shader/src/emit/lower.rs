@@ -2871,6 +2871,107 @@ pub fn heap_first_lane_enabled() -> bool {
     amd_switch("LARP_HEAP_FIRST_LANE")
 }
 
+/// Which programs mark every non-constant heap handle as non-uniform (`NonUniformResourceIndex`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeapNonuniform {
+    /// No program.
+    None,
+    /// Every compute program.
+    Compute,
+    /// Every program.
+    All,
+    /// Programs matching these 64-bit BLAKE3 container hashes.
+    Programs(&'static [u64]),
+}
+
+impl HeapNonuniform {
+    /// Whether `self` marks non-constant heap handles non-uniform for a shader with
+    /// `compute` stage and 64-bit container `hash`.
+    pub(super) fn matches(self, compute: bool, hash: u64) -> bool {
+        match self {
+            Self::None => false,
+            Self::Compute => compute,
+            Self::All => true,
+            Self::Programs(list) => list.contains(&hash),
+        }
+    }
+}
+
+/// Programs an RX 6000 host marks non-uniform by default ([`heap_nonuniform`]): compute
+/// `3e28ebd6128bd351` and `3e7c51f5a390d0f0` (ported from `wizard369op/wizardslop`, GPL-3.0-or-later).
+pub(super) const RDNA2_NONUNIFORM: &[u64] = &[0x3e28_ebd6_128b_d351, 0x3e7c_51f5_a390_d0f0];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedHeapNonuniform {
+    None,
+    Compute,
+    All,
+    Programs(Vec<u64>),
+}
+
+fn parse_heap_nonuniform_value(value: &str) -> Option<ParsedHeapNonuniform> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return Some(ParsedHeapNonuniform::None);
+    }
+    if trimmed.eq_ignore_ascii_case("compute") {
+        return Some(ParsedHeapNonuniform::Compute);
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Some(ParsedHeapNonuniform::All);
+    }
+    let hashes: Vec<u64> = trimmed
+        .split(',')
+        .map(str::trim)
+        .map(|h| h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h))
+        .filter(|h| h.len() == 16)
+        .filter_map(|h| u64::from_str_radix(h, 16).ok())
+        .collect();
+    (!hashes.is_empty()).then_some(ParsedHeapNonuniform::Programs(hashes))
+}
+
+fn heap_nonuniform_for(asked: Option<HeapNonuniform>, amd: bool, rdna2: bool) -> HeapNonuniform {
+    asked.unwrap_or(if amd && rdna2 {
+        HeapNonuniform::Programs(RDNA2_NONUNIFORM)
+    } else {
+        HeapNonuniform::None
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread override of [`heap_nonuniform`] for unit tests without mutating globals.
+    pub(super) static TEST_HEAP_NONUNIFORM: std::cell::Cell<Option<HeapNonuniform>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Which programs make their heap handles with the non-uniform mark ([`HeapNonuniform`]): on an
+/// RX 6000 host ([`set_host_rdna2`]) the programs of [`RDNA2_NONUNIFORM`], none elsewhere.
+/// `LARP_HEAP_NONUNIFORM=0|off|none|compute|all|<hash>,...` overrides.
+pub fn heap_nonuniform() -> HeapNonuniform {
+    #[cfg(test)]
+    if let Some(override_mode) = TEST_HEAP_NONUNIFORM.get() {
+        return override_mode;
+    }
+    static ASKED: std::sync::OnceLock<Option<HeapNonuniform>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let value = std::env::var("LARP_HEAP_NONUNIFORM").ok()?;
+        Some(match parse_heap_nonuniform_value(&value)? {
+            ParsedHeapNonuniform::None => HeapNonuniform::None,
+            ParsedHeapNonuniform::Compute => HeapNonuniform::Compute,
+            ParsedHeapNonuniform::All => HeapNonuniform::All,
+            ParsedHeapNonuniform::Programs(hashes) => HeapNonuniform::Programs(Vec::leak(hashes)),
+        })
+    });
+    heap_nonuniform_for(asked, host_is_amd(), host_is_rdna2())
+}
+
 /// Tells the translator that the host GPU is NVIDIA (enables opt-in bit-exact NVIDIA
 /// float forms ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4 / foxhound).
 pub fn set_host_nvidia(on: bool) {
@@ -17027,5 +17128,60 @@ mod user_zero_tests {
         assert!(user_zero_for(true, HwStage::Vs));
         assert!(!user_zero_for(true, HwStage::Cs));
         assert!(!user_zero_for(false, HwStage::Ps));
+    }
+}
+
+#[cfg(test)]
+mod heap_nonuniform_tests {
+    use super::{
+        HeapNonuniform, ParsedHeapNonuniform, RDNA2_NONUNIFORM, heap_nonuniform_for,
+        parse_heap_nonuniform_value,
+    };
+
+    #[test]
+    fn defaults_to_rdna2_programs_only_and_stays_none_on_nvidia_and_rdna3() {
+        assert_eq!(heap_nonuniform_for(None, false, false), HeapNonuniform::None);
+        assert_eq!(heap_nonuniform_for(None, false, true), HeapNonuniform::None);
+        assert_eq!(heap_nonuniform_for(None, true, false), HeapNonuniform::None);
+        assert_eq!(
+            heap_nonuniform_for(None, true, true),
+            HeapNonuniform::Programs(RDNA2_NONUNIFORM)
+        );
+        assert_eq!(
+            heap_nonuniform_for(Some(HeapNonuniform::None), true, true),
+            HeapNonuniform::None
+        );
+        assert_eq!(
+            heap_nonuniform_for(Some(HeapNonuniform::Compute), false, false),
+            HeapNonuniform::Compute
+        );
+    }
+
+    #[test]
+    fn parses_keywords_and_hash_lists() {
+        assert_eq!(parse_heap_nonuniform_value(""), None);
+        assert_eq!(parse_heap_nonuniform_value("   "), None);
+        for off in ["0", "none", "NONE", " off "] {
+            assert_eq!(parse_heap_nonuniform_value(off), Some(ParsedHeapNonuniform::None), "{off:?}");
+        }
+        assert_eq!(parse_heap_nonuniform_value("Compute"), Some(ParsedHeapNonuniform::Compute));
+        assert_eq!(parse_heap_nonuniform_value(" ALL "), Some(ParsedHeapNonuniform::All));
+        assert_eq!(
+            parse_heap_nonuniform_value("3e28ebd6128bd351, 0x3E7C51F5A390D0F0, short, zzzzzzzzzzzzzzzz"),
+            Some(ParsedHeapNonuniform::Programs(vec![0x3e28_ebd6_128b_d351, 0x3e7c_51f5_a390_d0f0]))
+        );
+        assert_eq!(parse_heap_nonuniform_value("invalid,1234"), None);
+    }
+
+    #[test]
+    fn matches_expected_stages_and_hashes() {
+        let rdna2 = HeapNonuniform::Programs(RDNA2_NONUNIFORM);
+        assert!(rdna2.matches(true, 0x3e28_ebd6_128b_d351));
+        assert!(rdna2.matches(true, 0x3e7c_51f5_a390_d0f0));
+        assert!(!rdna2.matches(true, 0x1111_2222_3333_4444));
+        assert!(HeapNonuniform::Compute.matches(true, 0));
+        assert!(!HeapNonuniform::Compute.matches(false, 0));
+        assert!(HeapNonuniform::All.matches(false, 0));
+        assert!(!HeapNonuniform::None.matches(true, 0x3e28_ebd6_128b_d351));
     }
 }

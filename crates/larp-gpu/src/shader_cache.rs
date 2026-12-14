@@ -180,12 +180,28 @@ fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
 }
 
 // Shared by the translation cache and the warm pipeline manifest.
-// Include the *effective* kill policy, which varies by Radeon generation
-// even when the environment is identical (vodka-rdna 48f5910).
+// Include the *effective* kill policy and RDNA 2 family discriminator, which vary
+// by Radeon generation even when the environment is identical (vodka-rdna 48f5910,
+// RDNA2_NONUNIFORM).
 pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
     if larp_shader::emit::host_is_amd() {
+        let kills = larp_shader::emit::kills_go_on_key();
+        hash_amd_settings_for(hash, true, larp_shader::emit::host_is_rdna2(), kills.as_deref());
+    }
+}
+
+fn hash_amd_settings_for(
+    hash: &mut blake3::Hasher,
+    is_amd: bool,
+    is_rdna2: bool,
+    kills_go_on: Option<&str>,
+) {
+    if is_amd {
         hash.update(b"amd");
-        if let Some(value) = larp_shader::emit::kills_go_on_key() {
+        if is_rdna2 {
+            hash.update(b"rdna2");
+        }
+        if let Some(value) = kills_go_on {
             hash.update(b"LARP_KILLS_GO_ON=");
             hash.update(value.as_bytes());
             hash.update(&[0]);
@@ -757,5 +773,28 @@ mod tests {
             strips_of(false, false, false, false),
             Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
         );
+    }
+
+    #[test]
+    fn amd_settings_hash_distinguishes_rdna2_and_stays_noop_on_non_amd() {
+        let digest = |is_amd, is_rdna2, kills| {
+            let mut h = blake3::Hasher::new();
+            hash_amd_settings_for(&mut h, is_amd, is_rdna2, kills);
+            *h.finalize().as_bytes()
+        };
+        let empty = *blake3::Hasher::new().finalize().as_bytes();
+        // Non-AMD (NVIDIA/Intel) writes nothing regardless of flags.
+        assert_eq!(digest(false, false, None), empty);
+        assert_eq!(digest(false, true, Some("all")), empty);
+        // RDNA 2 vs RDNA 3 must differ even when kills_go_on is identical (e.g. LARP_NO_LIVE_QUADS=0).
+        let rdna3_no_kills = digest(true, false, None);
+        let rdna2_no_kills = digest(true, true, None);
+        let rdna3_all = digest(true, false, Some("all"));
+        let rdna2_all = digest(true, true, Some("all"));
+        assert_ne!(rdna3_no_kills, empty);
+        assert_ne!(rdna3_no_kills, rdna2_no_kills);
+        assert_ne!(rdna3_all, rdna2_all);
+        assert_ne!(rdna3_no_kills, rdna3_all);
+        assert_ne!(rdna2_no_kills, rdna2_all);
     }
 }

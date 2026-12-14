@@ -101,6 +101,29 @@ pub(crate) fn async_compute() -> bool {
     })
 }
 
+fn parse_dep_sched(value: Option<&str>) -> bool {
+    !value
+        .map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `LARP_ASYNC_DEP_SCHED` defaults on. Off values preserve the old whole-flight wait.
+pub(crate) fn dep_sched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_dep_sched(std::env::var("LARP_ASYNC_DEP_SCHED").ok().as_deref());
+        if !on {
+            tracing::info!("host queues: async dependency cut disabled (LARP_ASYNC_DEP_SCHED=0)");
+        }
+        on
+    })
+}
+
+/// Return the prelude split where a signal can sit behind layer sends.
+pub(crate) fn sends_boundary(wanted: bool, prelude: usize, lists: usize) -> Option<usize> {
+    (wanted && prelude > 0 && prelude < lists).then_some(prelude)
+}
+
 /// The D3D12 command queue type for host queue [`COMPUTE`].
 pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
     if async_compute() {
@@ -487,4 +510,29 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+}
+
+#[cfg(test)]
+mod dependency_schedule_tests {
+    use super::{parse_dep_sched, sends_boundary};
+
+    #[test]
+    fn cuts_only_when_title_lists_follow_sends() {
+        assert_eq!(sends_boundary(true, 3, 7), Some(3));
+        assert_eq!(sends_boundary(false, 3, 7), None);
+        assert_eq!(sends_boundary(true, 0, 7), None);
+        assert_eq!(sends_boundary(true, 7, 7), None);
+        assert_eq!(sends_boundary(true, 8, 7), None);
+    }
+
+    #[test]
+    fn dep_sched_defaults_on_and_honors_off_words_case_insensitively() {
+        assert!(parse_dep_sched(None));
+        assert!(parse_dep_sched(Some("")));
+        assert!(parse_dep_sched(Some("1")));
+        assert!(parse_dep_sched(Some("on")));
+        for off in ["0", "off", "OFF", "Off", "false", "False", "no", " NO "] {
+            assert!(!parse_dep_sched(Some(off)), "{off:?} should disable dep_sched");
+        }
+    }
 }

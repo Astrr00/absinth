@@ -746,17 +746,20 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        let index = if self.pixel
-            && !nonuniform
-            && !matches!(index, V::Const(_))
+        let compute = self.threads.is_some() && self.mesh.is_none();
+        let (index, nonuniform) = if nonuniform || matches!(index, V::Const(_)) {
+            (index, nonuniform)
+        } else if super::lower::heap_nonuniform().matches(compute, super::by_hash::current_hash()) {
+            (index, true)
+        } else if self.pixel
             && !super::lower::in_lane_pairs()
             && super::lower::heap_first_lane_enabled()
         {
             self.flags |= flags::WAVE_OPS;
             let i32t = self.t.i32;
-            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+            (self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index]), false)
         } else {
-            index
+            (index, false)
         };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
@@ -1470,5 +1473,77 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn heap_handle_applies_heap_nonuniform_only_where_configured() {
+        struct ResetOverride(Option<super::super::lower::HeapNonuniform>);
+        impl Drop for ResetOverride {
+            fn drop(&mut self) {
+                super::super::lower::TEST_HEAP_NONUNIFORM.set(self.0);
+            }
+        }
+        let with_mode = |mode| {
+            let prev = super::super::lower::TEST_HEAP_NONUNIFORM.replace(Some(mode));
+            ResetOverride(prev)
+        };
+
+        let probe = |pixel: bool, threads: Option<[u32; 3]>, mesh: bool, hash: u64, constant: bool| -> bool {
+            let mut s = Shader::new(pixel);
+            s.threads = threads;
+            if mesh {
+                s.mesh = Some(Mesh { max_vertices: 64, max_primitives: 64, topology: 2 });
+            }
+            let b = s.entry;
+            let idx = if constant {
+                s.m.i32(7)
+            } else {
+                let z = s.m.i32(0);
+                let o = s.m.i32(1);
+                s.m.bin(b, Bin::Add, z, o)
+            };
+            HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+            let _entered = super::super::by_hash::enter_hash(hash);
+            s.heap_handle(b, idx, false, false, (11, 0));
+            HEAP_HANDLES.with(|h| h.borrow().last().copied().expect("recorded handle").1)
+        };
+
+        use super::super::lower::{HeapNonuniform, RDNA2_NONUNIFORM};
+        let target_a = 0x3e28_ebd6_128b_d351;
+        let target_b = 0x3e7c_51f5_a390_d0f0;
+        let other = 0xdead_beef_cafe_babe;
+
+        // Default on NVIDIA / RDNA 3 (None): never marks non-uniform.
+        {
+            let _g = with_mode(HeapNonuniform::None);
+            assert!(!probe(false, Some([64, 1, 1]), false, target_a, false));
+            assert!(!probe(false, Some([64, 1, 1]), false, target_b, false));
+        }
+
+        // Default on RDNA 2 (Programs(RDNA2_NONUNIFORM)): only listed hashes with dynamic index.
+        {
+            let _g = with_mode(HeapNonuniform::Programs(RDNA2_NONUNIFORM));
+            assert!(probe(false, Some([64, 1, 1]), false, target_a, false));
+            assert!(probe(false, Some([64, 1, 1]), false, target_b, false));
+            assert!(!probe(false, Some([64, 1, 1]), false, target_a, true));
+            assert!(!probe(false, Some([64, 1, 1]), false, other, false));
+        }
+
+        // Compute mode: marks compute, not mesh or pixel.
+        {
+            let _g = with_mode(HeapNonuniform::Compute);
+            assert!(probe(false, Some([64, 1, 1]), false, other, false));
+            assert!(!probe(false, Some([32, 1, 1]), true, other, false));
+            assert!(!probe(true, None, false, other, false));
+        }
+
+        // All mode: marks dynamic indices across compute, mesh, and pixel, still skips constants.
+        {
+            let _g = with_mode(HeapNonuniform::All);
+            assert!(probe(false, Some([64, 1, 1]), false, other, false));
+            assert!(probe(false, Some([32, 1, 1]), true, other, false));
+            assert!(probe(true, None, false, other, false));
+            assert!(!probe(true, None, false, other, true));
+        }
     }
 }

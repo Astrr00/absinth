@@ -242,6 +242,35 @@ fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     }
 }
 
+/// Image name that recorders such as Medal already map to the game: the
+/// name of the larp builds this fork descends from.
+const RECORDING_ALIAS: &str = "larp.exe";
+
+/// Hard links `larp.exe` to `exe` in the same folder (copies it where a link
+/// is not possible) and returns its path, so the game process carries the
+/// image name recorders recognize. The alias is replaced whenever `exe` no
+/// longer matches it, so updates of absinth.exe carry over.
+fn recording_alias(exe: &Path) -> std::io::Result<PathBuf> {
+    if exe
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(RECORDING_ALIAS))
+    {
+        return Ok(exe.to_owned());
+    }
+    let alias = exe.with_file_name(RECORDING_ALIAS);
+    let source = fs::metadata(exe)?;
+    if let Ok(current) = fs::metadata(&alias) {
+        if current.len() == source.len() && current.modified().ok() == source.modified().ok() {
+            return Ok(alias);
+        }
+        fs::remove_file(&alias)?;
+    }
+    if fs::hard_link(exe, &alias).is_err() {
+        fs::copy(exe, &alias)?;
+    }
+    Ok(alias)
+}
+
 pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
     config::validate_path("larpExe", exe)?;
     Ok(exe
@@ -403,7 +432,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(reason) = crate::cpu::incompatibility(&paths.larp_exe) {
         anyhow::bail!(reason);
     }
-    let mut child = command(&paths.larp_exe);
+    let exe = if kind == Kind::Play && config.launch.recording_alias {
+        recording_alias(&paths.larp_exe).unwrap_or_else(|_| paths.larp_exe.clone())
+    } else {
+        paths.larp_exe.clone()
+    };
+    let mut child = command(&exe);
     child.current_dir(root);
     child
         .stdin(Stdio::null())
@@ -1101,7 +1135,7 @@ impl Runner {
             output.note(format!(
                 "{} • {}",
                 kind.label(),
-                config.paths.larp_exe.display()
+                Path::new(first.get_program()).display()
             ));
             let result = runner.run(first, &config, &root, nvidia, &mut output);
             if kind == Kind::Play
@@ -1231,8 +1265,24 @@ impl Runner {
                     ));
                 }
                 warn_foreign_shaders(config, root, output);
+                let program = PathBuf::from(first.get_program());
+                if config.launch.recording_alias
+                    && program == config.paths.larp_exe
+                    && !program
+                        .file_name()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(RECORDING_ALIAS))
+                {
+                    let core_name = program
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("absinth.exe");
+                    output.note(format!(
+                        "Could not create {RECORDING_ALIAS} beside {core_name}; starting {core_name} instead."
+                    ));
+                }
                 if nvidia {
-                    ensure_nvprofile(&config.paths.larp_exe, root, output);
+                    // The driver profile is per image path, so the alias needs its own.
+                    ensure_nvprofile(&program, root, output);
                 }
             }
             Kind::Shaders => {
@@ -2960,5 +3010,24 @@ mod tests {
             let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
             assert_eq!(launch_env(&shaders, "LARP_ACHIEVEMENT_SOUND"), None);
         }
+    }
+
+    #[test]
+    fn recording_alias_links_larp_exe_and_follows_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("absinth.exe");
+        fs::write(&exe, b"one").unwrap();
+        let alias = recording_alias(&exe).unwrap();
+        assert_eq!(alias, temp.path().join("larp.exe"));
+        assert_eq!(fs::read(&alias).unwrap(), b"one");
+        assert_eq!(recording_alias(&exe).unwrap(), alias);
+
+        // An update writes a new absinth.exe; the alias follows it.
+        fs::remove_file(&exe).unwrap();
+        fs::write(&exe, b"two!").unwrap();
+        assert_eq!(fs::read(recording_alias(&exe).unwrap()).unwrap(), b"two!");
+
+        // A core already named larp.exe is started as it is.
+        assert_eq!(recording_alias(&alias).unwrap(), alias);
     }
 }

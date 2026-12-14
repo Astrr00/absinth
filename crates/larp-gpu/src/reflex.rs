@@ -158,8 +158,8 @@ pub fn status() -> String {
             String::new()
         };
     }
-    if GIVEN.load(Relaxed) != wanted {
-        return "Given to the driver at the title's next frame.".to_owned();
+    if let Some(message) = mode_status(wanted, dlss_mode(wanted), GIVEN.load(Relaxed), ACTIVE.load(Relaxed)) {
+        return message.to_owned();
     }
     match API.get() {
         Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
@@ -204,11 +204,30 @@ fn wanted_now() -> u8 {
         }
         return Mode::Off as u8;
     }
+    dlss_mode(wanted)
+}
+
+// Share the effective mode between the driver and the settings menu.
+// Only Off needs to check whether DLSS-G requires Reflex.
+fn dlss_mode(wanted: u8) -> u8 {
     if wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted() {
         Mode::On as u8
     } else {
         wanted
     }
+}
+
+fn mode_status(wanted: u8, effective: u8, given: u8, active: bool) -> Option<&'static str> {
+    if wanted == effective {
+        return (given != wanted).then_some("Given to the driver at the title's next frame.");
+    }
+    Some(if given != effective {
+        "DLSS frame generation requires Reflex. Enabling it next frame."
+    } else if active {
+        "Kept on for DLSS frame generation; turn off frame generation to disable."
+    } else {
+        "DLSS frame generation requires Reflex, but the driver refused it."
+    })
 }
 
 /// The calls while the mode is on. A change of what is asked for is given
@@ -559,4 +578,30 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, NONE, mode_status};
+
+    #[test]
+    fn dlss_reflex_override_stops_reporting_a_pending_change_after_submission() {
+        let (off, on, boost) = (Mode::Off as u8, Mode::On as u8, Mode::Boost as u8);
+        for previous in [NONE, off, boost] {
+            let pending = mode_status(off, on, previous, true).unwrap();
+            assert!(pending.contains("next frame"));
+            assert!(pending.chars().count() <= 74, "F10 status line exceeds 74 cols: {pending}");
+        }
+        let applied = mode_status(off, on, on, true).unwrap();
+        assert!(applied.contains("turn off frame generation"));
+        assert!(!applied.contains("next frame"));
+        assert!(applied.chars().count() <= 74, "F10 status line exceeds 74 cols: {applied}");
+        let refused = mode_status(off, on, on, false).unwrap();
+        assert!(refused.contains("refused"));
+        assert!(refused.chars().count() <= 74, "F10 status line exceeds 74 cols: {refused}");
+        // Once DLSS-G stops, Off is pending until the next driver update.
+        assert!(mode_status(off, off, on, true).unwrap().contains("next frame"));
+        assert_eq!(mode_status(off, off, off, true), None);
+        assert_eq!(mode_status(boost, boost, boost, true), None);
+    }
 }

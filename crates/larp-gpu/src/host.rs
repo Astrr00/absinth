@@ -2487,7 +2487,7 @@ pub(crate) struct HostList {
     gpu_work: std::sync::atomic::AtomicU8,
     /// What the last depth copy made equal when `gpu_work` is
     /// GPU_TWIN_SYNCED. The list holds both sides for the recording.
-    synced_twin: Mutex<Option<TwinSync>>,
+    synced_twin: Mutex<TwinSyncTracker>,
     /// Title barriers can be replayed on a submission prelude when the
     /// list only records barriers and no depth-twin work or other commands.
     barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
@@ -7617,7 +7617,7 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
-                synced_twin: Mutex::new(None),
+                synced_twin: Mutex::new(TwinSyncTracker::default()),
                 barrier_batches: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicU16::new(0),
@@ -11286,6 +11286,7 @@ impl Host {
             self.sends_signal(&mut submitted, late);
             false
         };
+        let mut sends_cut = false;
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -11341,7 +11342,11 @@ impl Host {
                 // Prepend coalesced `GRAPHICS` helper lists into this batch and
                 // shift group end indices accordingly.
                 if let Some(ref mut prelude) = prelude_sends {
+                    let send_count = prelude.lists.len();
                     prelude.prepend_into(&mut lists, &mut ends);
+                    if defer_sends_signal && crate::queues::async_compute() && crate::queues::dep_sched() {
+                        sends_cut = insert_sends_cut(&mut ends, send_count, lists.len());
+                    }
                 }
                 // A group that would end with the submission's last list
                 // is the submission itself.
@@ -11366,7 +11371,7 @@ impl Host {
             ends.clear();
             SUBMIT_ENDS.set(ends);
             crate::submitzones::to(crate::submitzones::Place::After);
-            let (marks, fence) = match signalled {
+            let (mut marks, fence) = match signalled {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
@@ -11376,6 +11381,9 @@ impl Host {
             if defer_sends_signal {
                 let mark = marks.first().copied().unwrap_or(fence);
                 self.sends_at.store(mark, Ordering::Release);
+            }
+            if sends_cut {
+                marks.remove(0);
             }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs = Vec::new();
@@ -12190,7 +12198,7 @@ impl HostList {
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
         if dirty & DIRTY_SYNCED_TWIN != 0 {
-            *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if dirty & DIRTY_BARRIER_BATCHES != 0 {
             self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12602,12 +12610,17 @@ impl HostList {
             depth.shape(),
             twin.plane.is_some(),
         );
-        if let Some(sync) = sync
-            && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
-            && self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|old| old.covers(sync))
-        {
-            return false;
-        }
+        let was_synced = self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED;
+        let versioning = twin_versioning();
+        let (copy_sub, record_sync, extended) = if was_synced && sync.is_some() {
+            let tracker = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(planned) = tracker.plan(true, versioning, sub, sync) else {
+                return false;
+            };
+            planned
+        } else {
+            (sub, sync, false)
+        };
         self.note_gpu_work();
         self.holds_twin(twin);
         if !colour {
@@ -12617,16 +12630,15 @@ impl HostList {
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
-        let sub = if sync.is_some_and(|range| range.is_whole(depth.shape())) {
-            crate::barriers::WHOLE
-        } else {
-            sub
-        };
+        let sub = twin_copy_sub(extended, sync, copy_sub, depth.shape());
         let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
-        if copied && sync.is_some() {
+        if copied && let Some(entry) = record_sync {
             self.mark_dirty(DIRTY_SYNCED_TWIN);
-            *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = sync;
+            self.synced_twin
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_after(was_synced, versioning, entry);
             self.gpu_work.store(GPU_TWIN_SYNCED, Ordering::Relaxed);
         }
         true
@@ -17658,9 +17670,146 @@ impl TwinSync {
             && next.slices[1] <= self.slices[1]
     }
 
+    /// Extend proof by one adjacent or overlapping strip along a single axis.
+    /// Holes and L-shaped unions fall back to the caller's original copy.
+    fn extend(self, next: Self) -> Option<(Self, [u32; 6])> {
+        if self.depth != next.depth || self.colour != next.colour {
+            return None;
+        }
+        let mut union = self;
+        let mut strip = next;
+        let (old, new, span, needed) = if self.mips == next.mips {
+            (self.slices, next.slices, &mut union.slices, &mut strip.slices)
+        } else if self.slices == next.slices {
+            (self.mips, next.mips, &mut union.mips, &mut strip.mips)
+        } else {
+            return None;
+        };
+        if old[0] <= new[0] && new[0] <= old[1] && old[1] < new[1] {
+            span[1] = new[1];
+            needed[0] = old[1];
+        } else if new[0] < old[0] && old[0] <= new[1] && new[1] <= old[1] {
+            span[0] = new[0];
+            needed[1] = old[0];
+        } else {
+            return None;
+        }
+        let [m, end_m] = strip.mips;
+        let [s, end_s] = strip.slices;
+        Some((union, [m, end_m - m, s, end_s - s, 0, 1]))
+    }
+
     fn is_whole(self, [mips, slices, planes]: [u32; 3]) -> bool {
         planes == 1 && self.mips == [0, mips] && self.slices == [0, slices]
     }
+}
+
+/// `LARP_TWIN_VERSIONING` defaults on. Track up to eight independent depth/twin
+/// regions per recording and extend adjacent strips conservatively.
+fn twin_versioning() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_TWIN_VERSIONING")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if !on {
+            tracing::info!("depth twins: multi-region tracking disabled (LARP_TWIN_VERSIONING=0)");
+        }
+        on
+    })
+}
+
+/// Promote a copy subrange to `WHOLE` only when the copy itself covers the full
+/// texture (never when `extend` narrowed it to a partial strip whose union is whole).
+fn twin_copy_sub(extended: bool, sync: Option<TwinSync>, copy_sub: [u32; 6], shape: [u32; 3]) -> [u32; 6] {
+    if !extended && sync.is_some_and(|range| range.is_whole(shape)) {
+        crate::barriers::WHOLE
+    } else {
+        copy_sub
+    }
+}
+
+#[derive(Default, Debug, Clone)]
+struct TwinSyncTracker {
+    entries: Vec<TwinSync>,
+}
+
+impl TwinSyncTracker {
+    const CAP: usize = 8;
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn covers(&self, next: TwinSync) -> bool {
+        self.entries.iter().any(|entry| entry.covers(next))
+    }
+
+    fn extend(&self, next: TwinSync) -> Option<(TwinSync, [u32; 6])> {
+        self.entries.iter().find_map(|entry| entry.extend(next))
+    }
+
+    /// Decide whether a twin copy can be skipped (`None`), or return the
+    /// `(copy_sub, record_sync, extended)` range to execute.
+    fn plan(
+        &self,
+        was_synced: bool,
+        versioning: bool,
+        sub: [u32; 6],
+        sync: Option<TwinSync>,
+    ) -> Option<([u32; 6], Option<TwinSync>, bool)> {
+        if let Some(sync) = sync
+            && was_synced
+        {
+            if self.covers(sync) {
+                return None;
+            }
+            if versioning
+                && let Some((union, strip)) = self.extend(sync)
+            {
+                return Some((strip, Some(union), true));
+            }
+        }
+        Some((sub, sync, false))
+    }
+
+    /// Record a completed copy, dropping stale entries whenever the list left
+    /// `GPU_TWIN_SYNCED` or multi-entry tracking is off (`LARP_TWIN_VERSIONING=0`).
+    fn record_after(&mut self, was_synced: bool, versioning: bool, entry: TwinSync) {
+        if !was_synced || !versioning {
+            self.entries.clear();
+        }
+        self.record(entry);
+    }
+
+    fn record(&mut self, entry: TwinSync) {
+        if let Some(old) = self
+            .entries
+            .iter_mut()
+            .find(|old| old.depth == entry.depth && old.colour == entry.colour)
+        {
+            *old = entry;
+            return;
+        }
+        if self.entries.len() >= Self::CAP {
+            self.entries.remove(0);
+        }
+        self.entries.push(entry);
+    }
+}
+
+/// Inserts a fence-group boundary right behind prepended helper send lists so
+/// async compute waits only on the helper sends, not the whole graphics batch.
+/// `ends` is already sorted and shifted by `send_count`, so `cut <= ends[0]`.
+/// Duplicates are preserved for `GroupAction::ReusePreviousMark` write marks.
+fn insert_sends_cut(ends: &mut Vec<usize>, send_count: usize, total_lists: usize) -> bool {
+    let Some(cut) = crate::queues::sends_boundary(true, send_count, total_lists) else {
+        return false;
+    };
+    ends.insert(0, cut);
+    true
 }
 
 fn queue_barriers<T>(work: &mut Vec<PreludeWork<T>>, batches: Vec<crate::barriers::Batch>) {
@@ -17870,6 +18019,142 @@ mod group_plan_tests {
             ]
         );
         assert!(plan_group_actions(&[]).next().is_none());
+    }
+
+    #[test]
+    fn sends_cut_preserves_leading_and_duplicate_write_marks() {
+        // Leading empty write-ending list (`ends = [0, 2]`) plus a collapsed duplicate (`2, 2`).
+        let mut prefix = vec!["send0", "send1"];
+        let mut lists = vec!["title0", "title1", "title2"];
+        let mut ends = vec![0, 2, 2];
+        let send_count = prefix.len();
+        prepend_batch(&mut prefix, &mut lists, &mut ends);
+        assert_eq!(ends, [2, 4, 4]);
+        assert!(insert_sends_cut(&mut ends, send_count, lists.len()));
+        ends.retain(|&end| end < lists.len());
+        assert_eq!(ends, [2, 2, 4, 4]);
+
+        let actions: Vec<_> = plan_group_actions(&ends).collect();
+        assert_eq!(
+            actions,
+            vec![
+                GroupAction::ExecuteAndSignal(0, 2),
+                GroupAction::ReusePreviousMark,
+                GroupAction::ExecuteAndSignal(2, 4),
+                GroupAction::ReusePreviousMark,
+            ]
+        );
+        // Simulate `send_groups` producing one mark per `ends` entry.
+        let mut marks = Vec::with_capacity(actions.len());
+        let mut next_fence = 10u64;
+        for action in actions {
+            match action {
+                GroupAction::ExecuteAndSignal(..) | GroupAction::SignalEmpty => {
+                    next_fence += 1;
+                    marks.push(next_fence);
+                }
+                GroupAction::ReusePreviousMark => marks.push(*marks.last().unwrap()),
+            }
+        }
+        let sends_at = marks[0];
+        marks.remove(0);
+        // `sends_at` is the signal behind the 2 helper sends (11); the 3 title write
+        // boundaries still align 1:1 with `[11, 12, 12]`.
+        assert_eq!(sends_at, 11);
+        assert_eq!(marks, [11, 12, 12]);
+    }
+
+    #[test]
+    fn sends_cut_skips_when_no_title_lists_follow() {
+        let mut prefix = vec!["send0"];
+        let mut lists: Vec<&str> = Vec::new();
+        let mut ends = vec![0];
+        let send_count = prefix.len();
+        prepend_batch(&mut prefix, &mut lists, &mut ends);
+        assert!(!insert_sends_cut(&mut ends, send_count, lists.len()));
+        ends.retain(|&end| end < lists.len());
+        assert!(ends.is_empty());
+    }
+
+    #[test]
+    fn twin_tracker_keeps_pairs_separate_and_caps_history() {
+        let mut tracker = TwinSyncTracker::default();
+        let shape = [2, 2, 1];
+        for i in 0..TwinSyncTracker::CAP + 2 {
+            tracker.record(TwinSync::for_copy(i + 1, i + 100, crate::barriers::WHOLE, shape, false).unwrap());
+        }
+        assert_eq!(tracker.entries.len(), TwinSyncTracker::CAP);
+        assert!(!tracker.covers(TwinSync::for_copy(1, 100, crate::barriers::WHOLE, shape, false).unwrap()));
+        assert!(tracker.covers(TwinSync::for_copy(3, 102, crate::barriers::WHOLE, shape, false).unwrap()));
+    }
+
+    #[test]
+    fn twin_tracker_extends_adjacent_strips_without_clobbering_to_whole() {
+        let shape = [2, 4, 1];
+        let first = TwinSync::for_copy(10, 20, [0, 2, 0, 2, 0, 1], shape, false).unwrap();
+        let next_sub = [0, 2, 2, 2, 0, 1];
+        let next = TwinSync::for_copy(10, 20, next_sub, shape, false).unwrap();
+        let mut tracker = TwinSyncTracker::default();
+        tracker.record_after(false, true, first);
+
+        let (copy_sub, record_sync, extended) = tracker.plan(true, true, next_sub, Some(next)).unwrap();
+        assert!(extended);
+        assert_eq!(copy_sub, [0, 2, 2, 2, 0, 1]);
+        let union = record_sync.unwrap();
+        assert_eq!(union.slices, [0, 4]);
+        assert!(union.is_whole(shape));
+        // Union is whole, but only the missing strip may be copied (NOT WHOLE).
+        assert_eq!(twin_copy_sub(extended, Some(next), copy_sub, shape), [0, 2, 2, 2, 0, 1]);
+
+        // Overlapping request (`WHOLE`) after `0..2` also narrows to the missing `2..4` strip.
+        let whole_sync = TwinSync::for_copy(10, 20, crate::barriers::WHOLE, shape, false).unwrap();
+        let (copy_sub, _, extended) = tracker.plan(true, true, crate::barriers::WHOLE, Some(whole_sync)).unwrap();
+        assert!(extended);
+        assert_eq!(twin_copy_sub(extended, Some(whole_sync), copy_sub, shape), [0, 2, 2, 2, 0, 1]);
+
+        let hole = TwinSync::for_copy(10, 20, [0, 2, 3, 1, 0, 1], shape, false).unwrap();
+        assert!(first.extend(hole).is_none());
+    }
+
+    #[test]
+    fn twin_tracker_clears_stale_entries_after_intervening_write() {
+        let shape = [1, 1, 1];
+        let a = TwinSync::for_copy(10, 20, crate::barriers::WHOLE, shape, false).unwrap();
+        let b = TwinSync::for_copy(30, 40, crate::barriers::WHOLE, shape, false).unwrap();
+        let mut tracker = TwinSyncTracker::default();
+
+        // 1. Copy A -> gpu_work = GPU_TWIN_SYNCED.
+        tracker.record_after(false, true, a);
+        assert!(tracker.plan(true, true, crate::barriers::WHOLE, Some(a)).is_none());
+
+        // 2. Intervening GPU command mutates A -> gpu_work drops to GPU_COMMANDS (`was_synced = false`).
+        // 3. Copy B runs with `was_synced = false` -> must evict stale A before recording B.
+        assert!(tracker.plan(false, true, crate::barriers::WHOLE, Some(b)).is_some());
+        tracker.record_after(false, true, b);
+
+        // 4. Subsequent copy A with `was_synced = true` MUST NOT be skipped!
+        assert!(tracker.plan(true, true, crate::barriers::WHOLE, Some(a)).is_some());
+        assert!(tracker.plan(true, true, crate::barriers::WHOLE, Some(b)).is_none());
+    }
+
+    #[test]
+    fn twin_versioning_off_preserves_single_entry_skip_parity() {
+        let shape = [2, 4, 1];
+        let a = TwinSync::for_copy(10, 20, [0, 2, 0, 2, 0, 1], shape, false).unwrap();
+        let a_next = TwinSync::for_copy(10, 20, [0, 2, 2, 2, 0, 1], shape, false).unwrap();
+        let b = TwinSync::for_copy(30, 40, crate::barriers::WHOLE, shape, false).unwrap();
+        let mut tracker = TwinSyncTracker::default();
+
+        tracker.record_after(false, false, a);
+        // Same pair covered -> still skipped when `LARP_TWIN_VERSIONING=0`.
+        assert!(tracker.plan(true, false, [0, 2, 0, 2, 0, 1], Some(a)).is_none());
+        // Strip extension disabled when flag is off.
+        let (_, _, extended) = tracker.plan(true, false, [0, 2, 2, 2, 0, 1], Some(a_next)).unwrap();
+        assert!(!extended);
+        // Recording B replaces A (single-entry behavior).
+        tracker.record_after(true, false, b);
+        assert!(tracker.plan(true, false, [0, 2, 0, 2, 0, 1], Some(a)).is_some());
+        assert!(tracker.plan(true, false, crate::barriers::WHOLE, Some(b)).is_none());
     }
 }
 

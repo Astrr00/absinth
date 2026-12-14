@@ -102,6 +102,7 @@ Section "Uninstall"
 
   ; Remove only files/folders installed by Absinth (preserve user files if any)
   !include "${UNINSTALL_FILES}"
+  Delete "$INSTDIR\larp.exe"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR\shader-replace"
   RMDir "$INSTDIR\scripts"

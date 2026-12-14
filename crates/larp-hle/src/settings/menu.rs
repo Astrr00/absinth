@@ -66,6 +66,7 @@ enum ControlRow {
     KeyboardDriving,
     VehicleAutoCenter,
     NativeActions,
+    AircraftBumperYaw,
     WheelWeaponSwitch,
     PromptStyle,
     Bind(usize),
@@ -81,6 +82,7 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::KeyboardDriving,
         ControlRow::VehicleAutoCenter,
         ControlRow::NativeActions,
+        ControlRow::AircraftBumperYaw,
         ControlRow::WheelWeaponSwitch,
         ControlRow::PromptStyle,
     ];
@@ -327,6 +329,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         ControlRow::InvertY
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
+        | ControlRow::AircraftBumperYaw
         | ControlRow::WheelWeaponSwitch => 2,
         ControlRow::SprintMode => mnk::SprintMode::ALL.len(),
         ControlRow::VehicleAutoCenter => 3,
@@ -351,6 +354,7 @@ fn control_current_idx(row: ControlRow) -> usize {
             AutoCenterMode::On => 2,
         },
         ControlRow::NativeActions => usize::from(mnk::native_actions_enabled()),
+        ControlRow::AircraftBumperYaw => usize::from(mnk::aircraft_bumper_yaw_enabled()),
         ControlRow::WheelWeaponSwitch => usize::from(mnk::wheel_weapon_switch_enabled()),
         ControlRow::PromptStyle => mnk::PromptMode::ALL
             .iter()
@@ -371,6 +375,7 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
         ControlRow::InvertY
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
+        | ControlRow::AircraftBumperYaw
         | ControlRow::WheelWeaponSwitch => {
             if idx != 0 { "on" } else { "off" }.to_owned()
         }
@@ -442,6 +447,12 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
             let on = idx != 0;
             mnk::set_native_actions_enabled(on).map(|p| {
                 format!("NativeActions -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+            })
+        }
+        ControlRow::AircraftBumperYaw => {
+            let on = idx != 0;
+            mnk::set_aircraft_bumper_yaw_enabled(on).map(|p| {
+                format!("AircraftBumperYaw -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
             })
         }
         ControlRow::WheelWeaponSwitch => {
@@ -754,6 +765,12 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             if mnk::native_actions_enabled() { "on" } else { "off" }.to_owned(),
             "now",
             "Surgical GTA VI native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
+        ),
+        ControlRow::AircraftBumperYaw => (
+            "Aircraft bumper yaw",
+            if mnk::aircraft_bumper_yaw_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "Xbox-compatible pads: LB/RB yaw while piloting. Hold A first for normal bumper actions. Requires Native PC actions.",
         ),
         ControlRow::WheelWeaponSwitch => (
             "Wheel weapon switch",

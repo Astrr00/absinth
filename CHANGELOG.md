@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.1 - Upstream GPU, input, clip-recorder & Radeon compatibility sync
+
+### GPU and pipeline preparation
+- Kept shader stages and DXIL handles inline (`SmallVec<[_; 2]>`) during pipeline preparation to cut temporary heap allocations and retained host RAM across warm pipelines (`#1819`).
+- Added runtime opt-out `LARP_COPY_SLAB` (default ON, `RUNTIME_ONLY`) for owned-copy slab heap placement (`#1634`).
+- Ported hardened Whiskey GPU scheduling improvements (`#1818` Parts A & B, skipping unsafe Parts C & D): `LARP_ASYNC_DEP_SCHED` schedules async compute right behind coalesced helper uploads with preserved write-mark alignment, and `LARP_TWIN_VERSIONING` tracks up to 8 twin-copy ranges with stale-entry eviction and partial-strip preservation (both `RUNTIME_ONLY`).
+
+### Controls, clip recorders and launcher UX
+- Added opt-in **Run as `larp.exe` for Clip Recorders** under **Settings → Game & Paths** so recorders such as Medal recognize the game via a hardlink/copy beside `absinth.exe`, including NSIS uninstaller cleanup and all 12 locales (`#1822`).
+- Explained in F10 when DLSS Frame Generation keeps NVIDIA Reflex active, trimmed to fit within the F10 column width (`#1817`).
+- Added configurable **Aircraft Roll Left/Right** and **Aircraft Fire Override**, native flight yaw actions (preventing yaw from cancelling phone calls), and opt-in Xbox **Aircraft Bumper Yaw** (`LB`/`RB`) in F10, launcher controls, and all 12 locales (`#1603`).
+- Preserved DualSense adaptive trigger resistance (`0x21`/`0x25`) when vibration strength is set to `0` while muting vibration and rumble (`#1725`).
+- Displayed the exact visible option label in launcher setting save confirmations instead of generic `Auto` (`#1719`).
+
+### Radeon compatibility (zero NVIDIA regressions)
+- Folded negated `CondBr` shader branch conditions (`#1158`), enabled `R32_UINT` classifier tile flags by default on AMD hosts (`#1159`), excluded RDNA 2 from the glass prepass while keeping RX 7600M XT (`0x73F0`) consistently classified as RDNA 3 (`#1161`), and added `LARP_HEAP_NONUNIFORM` for RDNA 2 translucent shaders with an AMD `rdna2` cache-key discriminator (`#1797` Part 2, skipping unsafe Part 1). *(Triggers a one-time CPU shader re-translation on first shader prep.)*
+
 ## 0.4.0 - Photo gallery, session performance history, graphics profiles & pipeline speedups
 
 ### Absinth launcher features
