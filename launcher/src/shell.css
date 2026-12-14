@@ -1572,6 +1572,35 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   background: var(--raise);
 }
 
+.log-row.log-line.is-warn:hover {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+}
+
+.log-row.log-line.is-error:hover {
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+}
+
+.log-row.log-line.is-jump-target,
+.log-row.log-line.is-jump-target:hover {
+  background: color-mix(in srgb, var(--danger) 22%, var(--accent-soft));
+  box-shadow:
+    inset calc(var(--inline-sign) * 4px) 0 0 var(--accent),
+    inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+.console-error-nav .btn {
+  height: auto;
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+
+.console-search-wrap .input {
+  height: 32px;
+  font-size: 12.5px;
+  padding-inline: 32px 30px;
+}
+
 /* ---------------------------------------------------------------------------
  * Palette Studio drawer
  * ------------------------------------------------------------------------ */

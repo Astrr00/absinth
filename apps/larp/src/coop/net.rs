@@ -24,10 +24,13 @@ use super::protocol::{
 
 const SEND_INTERVAL: Duration = Duration::from_millis(40); // 25 Hz
 const WORLD_SYNC_INTERVAL: Duration = Duration::from_secs(1);
+const WAYPOINT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3);
+const WAYPOINT_RESEND_INTERVAL: Duration = Duration::from_millis(120);
 const PING_INTERVAL: Duration = Duration::from_secs(2);
 const HELLO_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const PEER_TIMEOUT: Duration = Duration::from_secs(10);
 const LOOPBACK_DELAY: Duration = Duration::from_millis(250);
+const LOOPBACK_WAYPOINT_OFFSET_M: f32 = 18.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoopMode {
@@ -105,6 +108,7 @@ pub struct RemotePeerView {
     pub peer_id: u8,
     pub name: String,
     pub state: Option<PlayerStatePacket>,
+    pub waypoint: Option<[f32; 3]>,
     pub updated_at: Instant,
 }
 
@@ -123,6 +127,8 @@ pub struct NetSnapshot {
 struct MailboxInner {
     local_state: Option<PlayerStatePacket>,
     local_world: Option<WorldSyncPacket>,
+    local_waypoint: Option<[f32; 3]>,
+    local_waypoint_rev: u64,
     snapshot: Option<NetSnapshot>,
 }
 
@@ -154,6 +160,8 @@ impl CoopMailbox {
             inner: Arc::new(Mutex::new(MailboxInner {
                 local_state: None,
                 local_world: None,
+                local_waypoint: None,
+                local_waypoint_rev: 0,
                 snapshot: Some(snap),
             })),
             world_sync_enabled: Arc::new(AtomicBool::new(sync_world)),
@@ -179,6 +187,17 @@ impl CoopMailbox {
     pub fn take_local(&self) -> (Option<PlayerStatePacket>, Option<WorldSyncPacket>) {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (g.local_state, g.local_world)
+    }
+
+    pub fn set_local_waypoint(&self, waypoint: Option<[f32; 3]>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.local_waypoint = waypoint;
+        g.local_waypoint_rev = g.local_waypoint_rev.wrapping_add(1).max(1);
+    }
+
+    pub fn local_waypoint(&self) -> (Option<[f32; 3]>, u64) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.local_waypoint, g.local_waypoint_rev)
     }
 
     pub fn publish_snapshot(&self, snap: NetSnapshot) {
@@ -267,6 +286,7 @@ struct HostClient {
     addr: SocketAddr,
     name: NameBuf,
     state: Option<PlayerStatePacket>,
+    waypoint: Option<[f32; 3]>,
     last_seen: Instant,
     updated_at: Instant,
 }
@@ -276,16 +296,20 @@ fn run_host(sock: UdpSocket, cfg: CoopConfig, mailbox: CoopMailbox, stop: Arc<At
     let mut seq = 0u32;
     let mut last_send = Instant::now() - SEND_INTERVAL;
     let mut last_world = Instant::now() - WORLD_SYNC_INTERVAL;
+    let mut last_wp_rev = 0u64;
+    let mut wp_resends = 0u8;
+    let mut last_wp_tx = Instant::now() - WAYPOINT_KEEPALIVE_INTERVAL;
     let mut buf = [0u8; MAX_PACKET_BYTES];
 
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
+        let (local_wp, wp_rev) = mailbox.local_waypoint();
         // Drain incoming packets.
         loop {
             match sock.recv_from(&mut buf) {
                 Ok((n, src)) => {
                     if let Some(pkt) = decode(&buf[..n]) {
-                        handle_host_packet(&sock, &cfg, &mut clients, src, pkt, now);
+                        handle_host_packet(&sock, &cfg, &mut clients, local_wp, src, pkt, now);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -324,6 +348,29 @@ fn run_host(sock: UdpSocket, cfg: CoopConfig, mailbox: CoopMailbox, stop: Arc<At
             }
         }
 
+        // Broadcast host waypoint changes immediately (+ 1 safety resend & 3s active keepalive).
+        let wp_changed = wp_rev != last_wp_rev;
+        if wp_changed {
+            last_wp_rev = wp_rev;
+            wp_resends = 2;
+        }
+        let wp_due = wp_changed
+            || (wp_resends > 0 && now.duration_since(last_wp_tx) >= WAYPOINT_RESEND_INTERVAL)
+            || (local_wp.is_some()
+                && now.duration_since(last_wp_tx) >= WAYPOINT_KEEPALIVE_INTERVAL);
+        if wp_due && !clients.is_empty() {
+            last_wp_tx = now;
+            wp_resends = wp_resends.saturating_sub(1);
+            let wire = encode(&Packet::Waypoint {
+                peer_id: 0,
+                active: local_wp.is_some(),
+                pos: local_wp.unwrap_or([0.0; 3]),
+            });
+            for c in clients.values() {
+                let _ = sock.send_to(&wire, c.addr);
+            }
+        }
+
         // Broadcast host weather/clock at 1 Hz when enabled.
         if mailbox.world_sync_enabled() && now.duration_since(last_world) >= WORLD_SYNC_INTERVAL {
             last_world = now;
@@ -342,6 +389,7 @@ fn run_host(sock: UdpSocket, cfg: CoopConfig, mailbox: CoopMailbox, stop: Arc<At
                 peer_id: c.peer_id,
                 name: c.name.as_str().to_owned(),
                 state: c.state,
+                waypoint: c.waypoint,
                 updated_at: c.updated_at,
             })
             .collect();
@@ -374,6 +422,7 @@ fn handle_host_packet(
     sock: &UdpSocket,
     cfg: &CoopConfig,
     clients: &mut HashMap<SocketAddr, HostClient>,
+    host_waypoint: Option<[f32; 3]>,
     src: SocketAddr,
     pkt: Packet,
     now: Instant,
@@ -398,6 +447,7 @@ fn handle_host_packet(
                         addr: src,
                         name,
                         state: None,
+                        waypoint: None,
                         last_seen: now,
                         updated_at: now,
                     },
@@ -415,10 +465,19 @@ fn handle_host_packet(
             // Tell new client about host (peer 0) and existing peers.
             let host_join = encode(&Packet::PeerJoined { peer_id: 0, name: cfg.name });
             let _ = sock.send_to(&host_join, src);
+            if let Some(pos) = host_waypoint {
+                let wp = encode(&Packet::Waypoint { peer_id: 0, active: true, pos });
+                let _ = sock.send_to(&wp, src);
+            }
             for c in clients.values() {
                 if c.peer_id != peer_id {
                     let msg = encode(&Packet::PeerJoined { peer_id: c.peer_id, name: c.name });
                     let _ = sock.send_to(&msg, src);
+                    if let Some(pos) = c.waypoint {
+                        let wp =
+                            encode(&Packet::Waypoint { peer_id: c.peer_id, active: true, pos });
+                        let _ = sock.send_to(&wp, src);
+                    }
                 }
             }
             // Broadcast new peer to everyone else.
@@ -441,6 +500,22 @@ fn handle_host_packet(
             };
             // Relay to all other clients.
             let wire = encode(&Packet::PlayerState(st));
+            for c in clients.values() {
+                if c.peer_id != sender_id {
+                    let _ = sock.send_to(&wire, c.addr);
+                }
+            }
+        }
+        Packet::Waypoint { active, pos, .. } => {
+            let Some(sender_id) = clients.get_mut(&src).map(|c| {
+                c.last_seen = now;
+                c.updated_at = now;
+                c.waypoint = active.then_some(pos);
+                c.peer_id
+            }) else {
+                return;
+            };
+            let wire = encode(&Packet::Waypoint { peer_id: sender_id, active, pos });
             for c in clients.values() {
                 if c.peer_id != sender_id {
                     let _ = sock.send_to(&wire, c.addr);
@@ -502,6 +577,9 @@ fn run_client(
     let mut last_send = Instant::now() - SEND_INTERVAL;
     let mut last_ping = Instant::now() - PING_INTERVAL;
     let mut last_server_rx = Instant::now();
+    let mut last_wp_rev = 0u64;
+    let mut wp_resends = 0u8;
+    let mut last_wp_tx = Instant::now() - WAYPOINT_KEEPALIVE_INTERVAL;
     let mut buf = [0u8; MAX_PACKET_BYTES];
 
     while !stop.load(Ordering::Acquire) {
@@ -515,11 +593,15 @@ fn run_client(
                     if let Some(pkt) = decode(&buf[..n]) {
                         match pkt {
                             Packet::Welcome { peer_id, host_name, .. } => {
+                                if self_peer_id != Some(peer_id) {
+                                    last_wp_rev = 0;
+                                }
                                 self_peer_id = Some(peer_id);
                                 peers.entry(0).or_insert_with(|| RemotePeerView {
                                     peer_id: 0,
                                     name: host_name.as_str().to_owned(),
                                     state: None,
+                                    waypoint: None,
                                     updated_at: now,
                                 });
                             }
@@ -535,6 +617,7 @@ fn run_client(
                                             peer_id,
                                             name: name.as_str().to_owned(),
                                             state: None,
+                                            waypoint: None,
                                             updated_at: now,
                                         });
                                 }
@@ -554,6 +637,25 @@ fn run_client(
                                             peer_id: st.peer_id,
                                             name: format!("Player {}", st.peer_id),
                                             state: Some(st),
+                                            waypoint: None,
+                                            updated_at: now,
+                                        });
+                                }
+                            }
+                            Packet::Waypoint { peer_id, active, pos } => {
+                                if Some(peer_id) != self_peer_id {
+                                    let wp = active.then_some(pos);
+                                    peers
+                                        .entry(peer_id)
+                                        .and_modify(|p| {
+                                            p.waypoint = wp;
+                                            p.updated_at = now;
+                                        })
+                                        .or_insert_with(|| RemotePeerView {
+                                            peer_id,
+                                            name: format!("Player {peer_id}"),
+                                            state: None,
+                                            waypoint: wp,
                                             updated_at: now,
                                         });
                                 }
@@ -605,6 +707,26 @@ fn run_client(
                     let wire = encode(&Packet::PlayerState(st));
                     let _ = sock.send_to(&wire, server_addr);
                 }
+            }
+            let (local_wp, wp_rev) = mailbox.local_waypoint();
+            let wp_changed = wp_rev != last_wp_rev;
+            if wp_changed {
+                last_wp_rev = wp_rev;
+                wp_resends = 2;
+            }
+            let wp_due = wp_changed
+                || (wp_resends > 0 && now.duration_since(last_wp_tx) >= WAYPOINT_RESEND_INTERVAL)
+                || (local_wp.is_some()
+                    && now.duration_since(last_wp_tx) >= WAYPOINT_KEEPALIVE_INTERVAL);
+            if wp_due {
+                last_wp_tx = now;
+                wp_resends = wp_resends.saturating_sub(1);
+                let wire = encode(&Packet::Waypoint {
+                    peer_id: my_id,
+                    active: local_wp.is_some(),
+                    pos: local_wp.unwrap_or([0.0; 3]),
+                });
+                let _ = sock.send_to(&wire, server_addr);
             }
             if now.duration_since(last_ping) >= PING_INTERVAL {
                 last_ping = now;
@@ -666,9 +788,11 @@ fn run_loopback(
 ) {
     let mut clients: HashMap<SocketAddr, HostClient> = HashMap::new();
     let mut ghost_queue: VecDeque<(Instant, PlayerStatePacket)> = VecDeque::new();
+    let mut ghost_wp_queue: VecDeque<(Instant, bool, [f32; 3])> = VecDeque::new();
     let mut ghost_id: Option<u8> = None;
     let mut seq = 0u32;
     let mut last_send = Instant::now() - SEND_INTERVAL;
+    let mut last_wp_rev = 0u64;
     let mut buf = [0u8; MAX_PACKET_BYTES];
 
     // Kick off real UDP Hello from the virtual Ghost client.
@@ -680,13 +804,14 @@ fn run_loopback(
 
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
+        let (local_wp, wp_rev) = mailbox.local_waypoint();
 
         // 1. Host receives from ghost client.
         loop {
             match host_sock.recv_from(&mut buf) {
                 Ok((n, src)) => {
                     if let Some(pkt) = decode(&buf[..n]) {
-                        handle_host_packet(&host_sock, &cfg, &mut clients, src, pkt, now);
+                        handle_host_packet(&host_sock, &cfg, &mut clients, local_wp, src, pkt, now);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -694,7 +819,7 @@ fn run_loopback(
             }
         }
 
-        // 2. Host sends local player's state to ghost client at 25 Hz.
+        // 2. Host sends local player's state and waypoint updates to ghost client.
         let (local_state, _) = mailbox.take_local();
         if now.duration_since(last_send) >= SEND_INTERVAL {
             last_send = now;
@@ -708,6 +833,17 @@ fn run_loopback(
                 }
             }
         }
+        if wp_rev != last_wp_rev && !clients.is_empty() {
+            last_wp_rev = wp_rev;
+            let wire = encode(&Packet::Waypoint {
+                peer_id: 0,
+                active: local_wp.is_some(),
+                pos: local_wp.unwrap_or([0.0; 3]),
+            });
+            for c in clients.values() {
+                let _ = host_sock.send_to(&wire, c.addr);
+            }
+        }
 
         // 3. Ghost client receives host's packets and queues delayed mirrored echo.
         loop {
@@ -719,6 +855,9 @@ fn run_loopback(
                             Packet::PlayerState(st) if st.peer_id == 0 => {
                                 ghost_queue.push_back((now + LOOPBACK_DELAY, st));
                             }
+                            Packet::Waypoint { peer_id: 0, active, pos } => {
+                                ghost_wp_queue.push_back((now + LOOPBACK_DELAY, active, pos));
+                            }
                             _ => {}
                         }
                     }
@@ -728,7 +867,7 @@ fn run_loopback(
             }
         }
 
-        // 4. Flush ready delayed ghost states back to host over real UDP.
+        // 4. Flush ready delayed ghost states and waypoints back to host over real UDP.
         if let Some(gid) = ghost_id {
             while let Some(&(due, _)) = ghost_queue.front() {
                 if due > now {
@@ -742,6 +881,23 @@ fn run_loopback(
                 let wire = encode(&Packet::PlayerState(mirrored));
                 let _ = ghost_sock.send_to(&wire, host_addr);
             }
+            while let Some(&(due, _, _)) = ghost_wp_queue.front() {
+                if due > now {
+                    break;
+                }
+                let (_, active, pos) = ghost_wp_queue.pop_front().unwrap();
+                let mirrored_pos = if active {
+                    [pos[0] + LOOPBACK_WAYPOINT_OFFSET_M, pos[1], pos[2]]
+                } else {
+                    [0.0; 3]
+                };
+                let wire = encode(&Packet::Waypoint {
+                    peer_id: gid,
+                    active,
+                    pos: mirrored_pos,
+                });
+                let _ = ghost_sock.send_to(&wire, host_addr);
+            }
         }
 
         // 5. Publish live snapshot.
@@ -751,6 +907,7 @@ fn run_loopback(
                 peer_id: c.peer_id,
                 name: c.name.as_str().to_owned(),
                 state: c.state,
+                waypoint: c.waypoint,
                 updated_at: c.updated_at,
             })
             .collect();
@@ -909,6 +1066,135 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         assert!(saw_ghost, "loopback ghost did not mirror player state");
+
+        // Verify loopback also mirrors map waypoints with an offset and clears them cleanly.
+        mb.set_local_waypoint(Some([200.0, -400.0, 12.0]));
+        let wp_deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_wp = false;
+        while Instant::now() < wp_deadline {
+            if let Some(snap) = mb.snapshot()
+                && let Some(ghost) = snap.peers.first()
+                && let Some(wp) = ghost.waypoint
+                && (wp[0] - (200.0 + LOOPBACK_WAYPOINT_OFFSET_M)).abs() < 0.01
+                && (wp[1] + 400.0).abs() < 0.01
+            {
+                saw_wp = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_wp, "loopback ghost did not mirror map waypoint");
+
+        mb.set_local_waypoint(None);
+        let clear_deadline = Instant::now() + Duration::from_secs(3);
+        let mut cleared_wp = false;
+        while Instant::now() < clear_deadline {
+            if let Some(snap) = mb.snapshot()
+                && let Some(ghost) = snap.peers.first()
+                && ghost.waypoint.is_none()
+            {
+                cleared_wp = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(cleared_wp, "loopback ghost did not clear mirrored map waypoint");
         worker.shutdown();
+    }
+
+    #[test]
+    fn host_relays_waypoints_between_peers_and_clears_on_deactivate() {
+        let host_box = CoopMailbox::new(CoopMode::Host, "starting".into());
+        let host = NetWorker::start(
+            CoopConfig {
+                mode: CoopMode::Host,
+                addr: "127.0.0.1".into(),
+                port: 0,
+                name: NameBuf::from_str_clean("Host"),
+                sync_world: false,
+                hud: false,
+            },
+            host_box.clone(),
+        )
+        .unwrap();
+        let port = host.bound_addr().unwrap().port();
+        host_box.set_local_waypoint(Some([50.0, 60.0, 10.0]));
+
+        let c1_box = CoopMailbox::new(CoopMode::Join, "connecting".into());
+        let c1 = NetWorker::start(
+            CoopConfig {
+                mode: CoopMode::Join,
+                addr: "127.0.0.1".into(),
+                port,
+                name: NameBuf::from_str_clean("Alice"),
+                sync_world: false,
+                hud: false,
+            },
+            c1_box.clone(),
+        )
+        .unwrap();
+
+        let c2_box = CoopMailbox::new(CoopMode::Join, "connecting".into());
+        let c2 = NetWorker::start(
+            CoopConfig {
+                mode: CoopMode::Join,
+                addr: "127.0.0.1".into(),
+                port,
+                name: NameBuf::from_str_clean("Bob"),
+                sync_world: false,
+                hud: false,
+            },
+            c2_box.clone(),
+        )
+        .unwrap();
+
+        c1_box.set_local_waypoint(Some([-120.0, 340.0, 15.0]));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut converged = false;
+        while Instant::now() < deadline {
+            let hs = host_box.snapshot().unwrap();
+            let s1 = c1_box.snapshot().unwrap();
+            let s2 = c2_box.snapshot().unwrap();
+            let c1_sees_host_wp = s1
+                .peers
+                .iter()
+                .any(|p| p.peer_id == 0 && p.waypoint == Some([50.0, 60.0, 10.0]));
+            let host_sees_alice_wp = hs
+                .peers
+                .iter()
+                .any(|p| p.name == "Alice" && p.waypoint == Some([-120.0, 340.0, 15.0]));
+            let bob_sees_alice_wp = s2
+                .peers
+                .iter()
+                .any(|p| p.name == "Alice" && p.waypoint == Some([-120.0, 340.0, 15.0]));
+            if c1_sees_host_wp && host_sees_alice_wp && bob_sees_alice_wp {
+                converged = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(converged, "host and clients did not converge on synced waypoints");
+
+        // Clearing Alice's waypoint propagates to both Host and Bob.
+        c1_box.set_local_waypoint(None);
+        let clear_deadline = Instant::now() + Duration::from_secs(3);
+        let mut cleared = false;
+        while Instant::now() < clear_deadline {
+            let hs = host_box.snapshot().unwrap();
+            let s2 = c2_box.snapshot().unwrap();
+            let host_cleared = hs.peers.iter().any(|p| p.name == "Alice" && p.waypoint.is_none());
+            let bob_cleared = s2.peers.iter().any(|p| p.name == "Alice" && p.waypoint.is_none());
+            if host_cleared && bob_cleared {
+                cleared = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(cleared, "cleared waypoint did not propagate to host and peers");
+
+        c2.shutdown();
+        c1.shutdown();
+        host.shutdown();
     }
 }

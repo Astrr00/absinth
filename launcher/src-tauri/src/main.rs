@@ -6,6 +6,7 @@ mod config;
 mod config_backup;
 mod coop_net;
 mod cpu;
+mod crash_analyzer;
 mod graphics_profiles;
 mod hardware;
 mod mods;
@@ -14,6 +15,7 @@ mod photos;
 mod playtime;
 mod process;
 mod runtimes;
+mod save_backup;
 mod save_import;
 mod save_profiles;
 mod session_history;
@@ -26,10 +28,7 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -45,23 +44,23 @@ struct Launcher {
     pc_checks: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<bool>>,
     runner: process::Runner,
-    auto_play: Arc<AtomicBool>,
+    auto_play_mode: Arc<Mutex<Option<shortcut::LaunchPreset>>>,
 }
 
 impl Launcher {
     #[cfg(test)]
     fn new(base: PathBuf) -> Self {
-        Self::with_auto_play(base, false)
+        Self::with_auto_play_mode(base, None)
     }
 
-    fn with_auto_play(base: PathBuf, auto_play: bool) -> Self {
+    fn with_auto_play_mode(base: PathBuf, auto_play_mode: Option<shortcut::LaunchPreset>) -> Self {
         Self {
             base,
             operations: Arc::default(),
             pc_checks: Arc::default(),
             settings_io: Arc::default(),
             runner: process::Runner::default(),
-            auto_play: Arc::new(AtomicBool::new(auto_play)),
+            auto_play_mode: Arc::new(Mutex::new(auto_play_mode)),
         }
     }
 }
@@ -84,16 +83,26 @@ struct Bootstrap {
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
     auto_play: bool,
+    auto_play_mode: Option<String>,
 }
 
-fn has_play_flag<I, S>(args: I) -> bool
+fn detect_play_mode<I, S>(args: I) -> Option<shortcut::LaunchPreset>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
     args.into_iter()
         .skip(1)
-        .any(|arg| arg.as_ref().eq_ignore_ascii_case(shortcut::QUICK_PLAY_ARG))
+        .find_map(|arg| shortcut::LaunchPreset::from_cli_arg(arg.as_ref()))
+}
+
+#[cfg(test)]
+fn has_play_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    detect_play_mode(args).is_some()
 }
 
 #[tauri::command]
@@ -120,6 +129,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         }
     };
     let (config, notice) = startup_config(&state.base);
+    let auto_play_preset = state.auto_play_mode.lock().unwrap().take();
     Ok(Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
         system_language: config::system_language(),
@@ -129,7 +139,8 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         single_key_actions: bindings::SINGLE_KEY_ACTIONS,
         definitions: settings::definitions(),
         notice,
-        auto_play: state.auto_play.swap(false, Ordering::SeqCst),
+        auto_play: auto_play_preset.is_some(),
+        auto_play_mode: auto_play_preset.map(|preset| preset.as_str().to_owned()),
     })
 }
 
@@ -233,10 +244,10 @@ fn playtime_status(state: State<'_, Launcher>, config: Config) -> Reply<playtime
     reply(playtime::load_for(&config.paths.data_dir, &state.base))
 }
 
-/// Creates `Absinth (Quick Play).lnk` on the user's Desktop (#77).
+/// Creates a mode-specific Desktop shortcut on the user's Desktop (#77, Paket 4).
 #[tauri::command]
-async fn create_desktop_shortcut() -> Reply<shortcut::ShortcutResult> {
-    async_runtime::spawn_blocking(|| reply(shortcut::create_desktop_shortcut()))
+async fn create_desktop_shortcut(mode: Option<String>) -> Reply<shortcut::ShortcutResult> {
+    async_runtime::spawn_blocking(move || reply(shortcut::create_desktop_shortcut(mode.as_deref())))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -751,6 +762,100 @@ fn save_profile_delete(
 }
 
 #[tauri::command]
+fn list_auto_save_backups(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<Vec<save_backup::AutoSaveBackupInfo>> {
+    reply(
+        save_backup::resolve_data_dir(&config.paths.data_dir, &state.base)
+            .and_then(|dir| save_backup::list_auto_backups(&dir)),
+    )
+}
+
+#[tauri::command]
+fn create_auto_save_backup_now(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<Option<save_backup::AutoSaveBackupInfo>> {
+    let _operation = state
+        .operations
+        .try_lock()
+        .map_err(|_| "Another launcher operation is in progress".to_owned())?;
+    let _settings = settings_write(&state.settings_io)?;
+    reply(
+        save_backup::resolve_data_dir(&config.paths.data_dir, &state.base).and_then(|dir| {
+            save_backup::create_auto_backup(&dir, config.launch.auto_save_backup_keep as usize)
+        }),
+    )
+}
+
+#[tauri::command]
+fn restore_auto_save_backup(
+    state: State<'_, Launcher>,
+    config: Config,
+    file_name: String,
+) -> Reply<usize> {
+    let _operation = state
+        .operations
+        .try_lock()
+        .map_err(|_| "Another launcher operation is in progress".to_owned())?;
+    let _settings = settings_write(&state.settings_io)?;
+    if state.runner.busy() || vram_check::is_game_process_running() {
+        return Err("Close Absinth before restoring a save backup.".into());
+    }
+    reply(
+        save_backup::resolve_data_dir(&config.paths.data_dir, &state.base)
+            .and_then(|dir| save_backup::restore_auto_backup(&dir, &file_name)),
+    )
+}
+
+#[tauri::command]
+fn delete_auto_save_backup(
+    state: State<'_, Launcher>,
+    config: Config,
+    file_name: String,
+) -> Reply<()> {
+    let _operation = state
+        .operations
+        .try_lock()
+        .map_err(|_| "Another launcher operation is in progress".to_owned())?;
+    let _settings = settings_write(&state.settings_io)?;
+    reply(
+        save_backup::resolve_data_dir(&config.paths.data_dir, &state.base)
+            .and_then(|dir| save_backup::delete_auto_backup(&dir, &file_name)),
+    )
+}
+
+#[tauri::command]
+async fn analyze_last_crash(
+    state: State<'_, Launcher>,
+    config: Config,
+) -> Reply<crash_analyzer::CrashAnalysis> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || crash_analyzer::analyze_last_crash(&base, &config))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn export_support_bundle(
+    state: State<'_, Launcher>,
+    config: Config,
+    destination: PathBuf,
+) -> Reply<crash_analyzer::SupportBundleResult> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        reply(crash_analyzer::export_support_bundle(
+            &base,
+            &config,
+            &destination,
+        ))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 fn open_link(name: String) -> Reply<()> {
     reply((|| {
         let url = COMMUNITY_LINKS
@@ -803,6 +908,52 @@ fn toggle_vise(state: State<'_, Launcher>, config: Config, enabled: bool) -> Rep
 #[tauri::command]
 fn toggle_vise_item(state: State<'_, Launcher>, config: Config, kind: String, name: String, enabled: bool) -> Reply<()> {
     change_mod(&state, || mods::set_vise_item_enabled(&config, &kind, &name, enabled))
+}
+
+#[tauri::command]
+fn install_mod_files(
+    state: State<'_, Launcher>,
+    config: Config,
+    sources: Vec<PathBuf>,
+) -> Reply<mods::ModInstallReport> {
+    change_mod(&state, || mods::install_mod_files(&config, &sources))
+}
+
+#[tauri::command]
+fn list_mod_profiles(state: State<'_, Launcher>) -> Vec<mods::ModProfile> {
+    mods::list_mod_profiles(&state.base)
+}
+
+#[tauri::command]
+fn save_mod_profile(
+    state: State<'_, Launcher>,
+    config: Config,
+    name: String,
+) -> Reply<Vec<mods::ModProfile>> {
+    let _lock = settings_write(&state.settings_io)?;
+    reply(mods::save_mod_profile(&state.base, &config, &name))
+}
+
+#[tauri::command]
+fn apply_mod_profile(
+    state: State<'_, Launcher>,
+    mut config: Config,
+    id: String,
+) -> Reply<mods::ModProfileApplyResult> {
+    change_mod(&state, || {
+        let result = mods::apply_mod_profile(&state.base, &mut config, &id)?;
+        config.save(&state.base)?;
+        Ok(result)
+    })
+}
+
+#[tauri::command]
+fn delete_mod_profile(
+    state: State<'_, Launcher>,
+    id: String,
+) -> Reply<Vec<mods::ModProfile>> {
+    let _lock = settings_write(&state.settings_io)?;
+    reply(mods::delete_mod_profile(&state.base, &id))
 }
 
 #[tauri::command]
@@ -1026,6 +1177,21 @@ fn session_history_clear(state: State<'_, Launcher>, config: Config) -> Reply<()
 }
 
 #[tauri::command]
+fn session_history_export(
+    state: State<'_, Launcher>,
+    config: Config,
+    format: String,
+    destination: PathBuf,
+) -> Reply<usize> {
+    reply(session_history::export_history_for(
+        &config.paths.data_dir,
+        &state.base,
+        &format,
+        &destination,
+    ))
+}
+
+#[tauri::command]
 fn graphics_profiles_list(
     state: State<'_, Launcher>,
     config: Config,
@@ -1132,6 +1298,39 @@ fn play_cli_flag_detection_ignores_exe_name_and_matches_play_arg() {
     assert!(has_play_flag(["absinth-launcher.exe", "--play"]));
     assert!(has_play_flag(["absinth-launcher.exe", "--PLAY"]));
     assert!(has_play_flag(["absinth-launcher.exe", "--foo", "--play"]));
+    assert!(has_play_flag(["absinth-launcher.exe", "--play-coop"]));
+    assert!(has_play_flag(["absinth-launcher.exe", "--PLAY-PHOTO"]));
+
+    assert_eq!(detect_play_mode(["absinth-launcher.exe"]), None);
+    assert_eq!(detect_play_mode(["--play-coop"]), None);
+    assert_eq!(
+        detect_play_mode(["absinth-launcher.exe", "--play"]),
+        Some(shortcut::LaunchPreset::Standard)
+    );
+    assert_eq!(
+        detect_play_mode(["absinth-launcher.exe", "--play-coop"]),
+        Some(shortcut::LaunchPreset::Coop)
+    );
+    assert_eq!(
+        detect_play_mode(["absinth-launcher.exe", "--play-photo"]),
+        Some(shortcut::LaunchPreset::Photo)
+    );
+}
+
+#[test]
+fn bootstrap_consumes_auto_play_mode_once_and_preserves_auto_play_bool() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = Launcher::with_auto_play_mode(
+        temp.path().to_owned(),
+        Some(shortcut::LaunchPreset::Photo),
+    );
+    let first = load_bootstrap(&state).unwrap();
+    assert!(first.auto_play);
+    assert_eq!(first.auto_play_mode.as_deref(), Some("photo"));
+
+    let second = load_bootstrap(&state).unwrap();
+    assert!(!second.auto_play);
+    assert_eq!(second.auto_play_mode, None);
 }
 
 #[test]
@@ -1206,8 +1405,8 @@ fn main() {
             fs::create_dir_all(&webview_data)?;
             // Read before the window exists, so a maximized window never flashes at its normal size (#1150).
             let maximized = config::saved_maximized(&base);
-            let auto_play = has_play_flag(std::env::args_os());
-            app.manage(Launcher::with_auto_play(base, auto_play));
+            let auto_play_mode = detect_play_mode(std::env::args_os());
+            app.manage(Launcher::with_auto_play_mode(base, auto_play_mode));
             let window = &app.config().app.windows[0];
             let result = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .data_directory(webview_data)
@@ -1274,6 +1473,7 @@ fn main() {
             import_config_bundle,
             session_history_list,
             session_history_clear,
+            session_history_export,
             graphics_profiles_list,
             graphics_profile_save,
             graphics_profile_apply,
@@ -1285,6 +1485,11 @@ fn main() {
             open_mods_folder,
             toggle_vise,
             toggle_vise_item,
+            install_mod_files,
+            list_mod_profiles,
+            save_mod_profile,
+            apply_mod_profile,
+            delete_mod_profile,
             open_link,
             pc_checks,
             pc_fix,
@@ -1295,6 +1500,12 @@ fn main() {
             save_profile_switch,
             save_profile_rename,
             save_profile_delete,
+            list_auto_save_backups,
+            create_auto_save_backup_now,
+            restore_auto_save_backup,
+            delete_auto_save_backup,
+            analyze_last_crash,
+            export_support_bundle,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");

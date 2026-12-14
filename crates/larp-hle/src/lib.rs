@@ -45,7 +45,7 @@ pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
 pub use larp_gpu::nvprofile;
-pub use modules::xgamesave::set_current_photo_district;
+pub use modules::xgamesave::{record_photo_district, set_current_photo_district};
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;

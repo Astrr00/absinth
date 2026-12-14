@@ -1,6 +1,6 @@
 .mods-page {
   display: grid;
-  gap: 22px;
+  gap: 18px;
   min-width: 0;
   grid-template-columns: minmax(0, 1fr);
 }
@@ -21,7 +21,7 @@
   padding: 10px 12px;
   border-bottom: 1px solid var(--line);
 }
-.mod-folder { background: var(--surface); border-radius: var(--r); }
+.mod-folder { background: var(--raise); border-radius: var(--r); }
 .mod-row { cursor: pointer; }
 .mod-row:has(input:disabled) { cursor: default; }
 .mod-row:has(input:enabled):hover, .mod-row:focus-within { background: var(--surface-hover); }
@@ -32,7 +32,296 @@
 .mod-warning { padding: 10px 12px; border-inline-start: 3px solid var(--warn); }
 .mod-warning summary { cursor: pointer; }
 .mod-buttons { flex-wrap: wrap; }
+
+/* Mod Manager v2: Dropzone, Profiles bar, Conflict warning card */
+.mod-section-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--fg);
+  line-height: 1.35;
+}
+
+.mods-page .card.mod-dropzone {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  border-radius: var(--r);
+  background: var(--raise);
+  border: 1.5px dashed color-mix(in srgb, var(--accent) 44%, var(--line));
+  transition:
+    border-color var(--dur) var(--ease),
+    background var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease);
+}
+
+.mods-page .card.mod-dropzone:hover {
+  border-color: color-mix(in srgb, var(--accent) 72%, var(--line));
+}
+
+.mods-page .card.mod-dropzone.is-drag-over {
+  border-style: solid;
+  border-color: var(--accent, #9d4edd);
+  background: color-mix(in srgb, var(--accent, #9d4edd) 16%, var(--raise));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent, #9d4edd) 32%, transparent);
+}
+
+.mod-dropzone-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.mod-dropzone-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--r);
+  background: color-mix(in srgb, var(--accent) 16%, var(--well));
+  color: var(--accent);
+}
+
+.mod-dropzone-icon svg {
+  width: 17px;
+  height: 17px;
+}
+
+.mod-dropzone-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mod-dropzone-copy .setting-desc,
+.mod-profiles-copy .setting-desc,
+.mod-conflicts-head .setting-desc {
+  margin: 0;
+  color: var(--fg-muted);
+}
+
+.mods-page .card.mod-profiles-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--r);
+  background: var(--raise);
+  border: 1px solid var(--line);
+}
+
+.mod-profiles-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.mod-profiles-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.mod-profile-list {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mod-profile-pill,
+.mod-profile-custom {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--well);
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 600;
+  transition:
+    border-color var(--dur) var(--ease),
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+
+.mod-profile-pill {
+  gap: 6px;
+  padding: 0 12px;
+}
+
+.mod-profile-pill svg,
+.mod-profile-apply svg {
+  width: 13px;
+  height: 13px;
+}
+
+.mod-profile-pill:hover:not(:disabled),
+.mod-profile-custom:hover {
+  border-color: color-mix(in srgb, var(--accent) 52%, var(--line));
+  background: var(--surface-hover);
+  color: var(--fg);
+}
+
+.mod-profile-pill.is-active,
+.mod-profile-custom.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, var(--well));
+  color: var(--fg);
+}
+
+.mod-profile-pill.is-active svg,
+.mod-profile-custom.is-active .mod-profile-apply svg {
+  color: var(--accent);
+}
+
+.mod-profile-custom {
+  overflow: hidden;
+  padding-inline-end: 3px;
+}
+
+.mod-profile-apply {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+  padding: 0 9px 0 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.mod-profile-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--fg-muted);
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+
+.mod-profile-del svg {
+  width: 12px;
+  height: 12px;
+}
+
+.mod-profile-del:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+
+.mods-page .card.mod-conflicts-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--r);
+  background: color-mix(in srgb, var(--warn) 9%, var(--raise));
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--line));
+  border-inline-start: 3px solid var(--warn);
+}
+
+.mod-conflicts-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mod-conflicts-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin-top: 1px;
+  border-radius: var(--r);
+  background: color-mix(in srgb, var(--warn) 18%, var(--well));
+  color: var(--warn);
+}
+
+.mod-conflicts-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.mod-conflict-item {
+  padding: 9px 11px;
+  border-radius: var(--r);
+  background: var(--well);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+
+.mod-conflict-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mod-conflict-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.mod-conflict-kind {
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+  color: var(--warn);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.mod-conflict-locs {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+}
+
+.mod-conflict-locs .mod-path {
+  margin-block-start: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
 @media (max-width: 580px) {
   .mod-head, .mod-folder { align-items: flex-start; gap: 8px; }
   .mod-row, .mod-folder { padding-inline: 6px; }
+  .mods-page .card.mod-dropzone,
+  .mods-page .card.mod-profiles-card,
+  .mods-page .card.mod-conflicts-card {
+    padding: 12px;
+  }
 }

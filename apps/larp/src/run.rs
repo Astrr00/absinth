@@ -93,6 +93,12 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
+    larp_gpu::screenshot::configure(
+        larp_hle::runtime::title().photos_dir(),
+        Some(|photos_dir, filename| {
+            let _ = larp_hle::record_photo_district(photos_dir, filename);
+        }),
+    );
     larp_hle::console::set(match console {
         Console::SeriesX => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,

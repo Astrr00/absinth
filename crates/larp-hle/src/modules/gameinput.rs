@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -46,6 +46,102 @@ pub(crate) use mnk::aim_settings;
 /// The F10 settings menu has the input.
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
+}
+
+static FREECAM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FREECAM_MOUSE_ANCHORED: AtomicBool = AtomicBool::new(false);
+static FREECAM_MOUSE_DX: AtomicI32 = AtomicI32::new(0);
+static FREECAM_MOUSE_DY: AtomicI32 = AtomicI32::new(0);
+
+/// Enables or disables Free-Cam input ownership. While Free-Cam is active, the
+/// game window is focused, and the F10 menu is closed, gameplay pad/keyboard
+/// delivery to the title is suppressed and mouse deltas are accumulated for
+/// Free-Cam look without competing with `mnk`.
+pub fn set_freecam_active(active: bool) {
+    FREECAM_ACTIVE.store(active, Ordering::Release);
+    FREECAM_MOUSE_ANCHORED.store(false, Ordering::Release);
+    FREECAM_MOUSE_DX.store(0, Ordering::Release);
+    FREECAM_MOUSE_DY.store(0, Ordering::Release);
+}
+
+/// Returns whether Free-Cam currently owns camera controls.
+pub fn freecam_active() -> bool {
+    FREECAM_ACTIVE.load(Ordering::Acquire)
+}
+
+/// True only when Free-Cam is active, the F10 menu is closed, and our game
+/// window holds foreground focus.
+pub fn freecam_can_steer() -> bool {
+    FREECAM_ACTIVE.load(Ordering::Acquire) && !f10_open() && host::focused()
+}
+
+/// Consumes accumulated mouse movement `(dx, dy)` in screen pixels since the
+/// previous Free-Cam tick.
+pub fn take_freecam_mouse_delta() -> (i32, i32) {
+    (
+        FREECAM_MOUSE_DX.swap(0, Ordering::AcqRel),
+        FREECAM_MOUSE_DY.swap(0, Ordering::AcqRel),
+    )
+}
+
+/// Returns the user's configured vertical mouse inversion setting for Free-Cam look.
+pub fn freecam_invert_y() -> bool {
+    mnk::invert_y()
+}
+
+fn reset_freecam_mouse() {
+    if FREECAM_MOUSE_ANCHORED.swap(false, Ordering::AcqRel) {
+        FREECAM_MOUSE_DX.store(0, Ordering::Relaxed);
+        FREECAM_MOUSE_DY.store(0, Ordering::Relaxed);
+    }
+}
+
+fn sample_freecam_mouse() {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetCursorPos, GetForegroundWindow, SetCursorPos,
+    };
+
+    // SAFETY: Win32 window/cursor queries on our verified foreground window.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            reset_freecam_mouse();
+            return;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetClientRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        let mut center = POINT {
+            x: rect.left + (rect.right - rect.left) / 2,
+            y: rect.top + (rect.bottom - rect.top) / 2,
+        };
+        if ClientToScreen(hwnd, &mut center) == 0 {
+            return;
+        }
+        if !FREECAM_MOUSE_ANCHORED.swap(true, Ordering::AcqRel) {
+            let _ = SetCursorPos(center.x, center.y);
+            return;
+        }
+        let mut cur = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut cur) == 0 {
+            return;
+        }
+        let dx = cur.x.saturating_sub(center.x);
+        let dy = cur.y.saturating_sub(center.y);
+        if (dx != 0 || dy != 0) && dx.abs() < 2000 && dy.abs() < 2000 {
+            FREECAM_MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
+            FREECAM_MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
+            let _ = SetCursorPos(center.x, center.y);
+        }
+    }
 }
 mod script;
 mod sdl;
@@ -404,6 +500,20 @@ fn clean_hud_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         crate::settings::toggle_clean_hud_hotkey();
     }
     keys.retain(|k| k.virtual_key != F11);
+    keys
+}
+
+/// Lossless full-resolution screenshot hotkey, F12 (`VK_F12 = 0x7B`, verified
+/// conflict-free). Captures the swap-chain back buffer before Absinth's own
+/// overlays are drawn. The title is not given the key.
+fn screenshot_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const F12: u8 = 0x7B;
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == F12);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        crate::settings::trigger_screenshot_hotkey();
+    }
+    keys.retain(|k| k.virtual_key != F12);
     keys
 }
 
@@ -1788,7 +1898,7 @@ impl Hub {
         } else {
             Default::default()
         };
-        let (mut pad, keys) = menu_input(host_pad, clean_hud_key(perf_key(keys)), back);
+        let (mut pad, keys) = menu_input(host_pad, screenshot_key(clean_hud_key(perf_key(keys))), back);
         // F10 sees the original host pad. Remap selected host slots before
         // merging mouse/keyboard or a directly connected PlayStation pad.
         let yaw = if pads.iter().zip(ps_slots).any(|(pad, ps)| {
@@ -1851,16 +1961,27 @@ impl State {
         // track releases, but a menu click must not start the world while
         // the layer compiles pipelines, even on the last poll of the hold.
         let holding = larp_gpu::pipeline::holding_input();
-        let (pad, keys) = if holding { (PadState::default(), Vec::new()) } else { (pad, keys) };
+        let freecam_steers = freecam_can_steer();
+        if freecam_steers {
+            sample_freecam_mouse();
+        } else {
+            reset_freecam_mouse();
+        }
+        let suppress = holding || freecam_steers;
+        let (pad, keys) = if suppress { (PadState::default(), Vec::new()) } else { (pad, keys) };
         // The keyboard's and mouse's presses on the pad: from bindings.ini
         // when it is on (`mnk`), with a host pad or without; else the fixed
         // table's keys until a host pad has pressed something (with a pad
         // in the user's hands the keyboard is a keyboard).
-        let (typed, retain_taps) = match mnk::sample(&keys, &mut self.taps) {
-            _ if holding => (PadState::default(), false),
-            Some(sample) => (sample.pad, sample.retain_taps),
-            None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
-            None => (fallback(&keys), false),
+        let (typed, retain_taps) = if freecam_steers {
+            (PadState::default(), false)
+        } else {
+            match mnk::sample(&keys, &mut self.taps) {
+                _ if holding => (PadState::default(), false),
+                Some(sample) => (sample.pad, sample.retain_taps),
+                None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
+                None => (fallback(&keys), false),
+            }
         };
         if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
@@ -2739,7 +2860,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

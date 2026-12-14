@@ -3,14 +3,43 @@ import { getLanguage, t } from './i18n'
 import type { SessionRecord, SessionSettingsSnapshot } from './types'
 import { esc } from './ui'
 
+export interface SessionSample {
+  tSec: number
+  fps: number
+  frameMs: number
+  vramMb: number | null
+}
+
+export type SessionChartMetric = 'fps' | 'frameMs' | 'vramMb'
+
+export type SessionRecordWithTimeline = SessionRecord & {
+  timeline?: SessionSample[]
+}
+
 export interface SessionHistoryViewState {
-  records: SessionRecord[]
+  records: SessionRecordWithTimeline[]
   compareOpen: boolean
   baseId: string | null
   targetId: string | null
   confirmClear: boolean
   busy: boolean
+  chartMetric?: SessionChartMetric
+  selectedSessionId?: string | null
 }
+
+interface ChartPoint {
+  x: number
+  y: number
+  axisTag: string
+  tooltip: string
+}
+
+const SVG_W = 600
+const SVG_H = 152
+const PAD_LEFT = 54
+const PAD_RIGHT = 14
+const PAD_TOP = 14
+const PAD_BOTTOM = 24
 
 function tx(source: string, ...args: (string | number)[]): string {
   return esc(t(source, ...args))
@@ -24,6 +53,14 @@ function formatDurationSecs(totalSecs: number): string {
   if (hours > 0) return t('{0}h {1}m', hours, mins)
   if (mins > 0) return `${mins}m ${secs}s`
   return t('{0}s', secs)
+}
+
+function formatElapsedAxis(totalSecs: number): string {
+  const s = Math.max(0, Math.floor(totalSecs))
+  const mins = Math.floor(s / 60)
+  const secs = s % 60
+  if (mins === 0) return `${secs}s`
+  return `${mins}:${String(secs).padStart(2, '0')}`
 }
 
 function formatSessionDate(unixSecs: number, lang: string): string {
@@ -91,6 +128,257 @@ function sessionOptionLabel(rec: SessionRecord, idx: number, lang: string): stri
   const prefix = idx === 0 ? t('Latest') : `#${idx + 1}`
   const tag = rec.settings.profileName || formatSettingChoice(rec.settings.console)
   return `${prefix} · ${when} · ${fps} (${tag})`
+}
+
+function normalizeChartMetric(metric: SessionChartMetric | undefined): SessionChartMetric {
+  if (metric === 'frameMs' || metric === 'vramMb') return metric
+  return 'fps'
+}
+
+function formatChartValue(metric: SessionChartMetric, val: number): string {
+  if (!Number.isFinite(val)) return '—'
+  if (metric === 'vramMb') return `${Math.round(val)} MB`
+  if (metric === 'frameMs') return `${val.toFixed(1)} ms`
+  return `${val.toFixed(1)} FPS`
+}
+
+function formatAxisTick(metric: SessionChartMetric, val: number): string {
+  if (!Number.isFinite(val)) return ''
+  if (metric === 'vramMb') return `${Math.round(val)}`
+  return val.toFixed(1)
+}
+
+function sampleMetricValue(sample: SessionSample, metric: SessionChartMetric): number | null {
+  if (metric === 'fps') return Number.isFinite(sample.fps) && sample.fps > 0 ? sample.fps : null
+  if (metric === 'frameMs') return Number.isFinite(sample.frameMs) && sample.frameMs > 0 ? sample.frameMs : null
+  return sample.vramMb != null && Number.isFinite(sample.vramMb) && sample.vramMb > 0 ? sample.vramMb : null
+}
+
+function recordMetricValue(rec: SessionRecordWithTimeline, metric: SessionChartMetric): number | null {
+  if (metric === 'fps') return Number.isFinite(rec.avgFps) && rec.avgFps > 0 ? rec.avgFps : null
+  if (metric === 'frameMs') {
+    if (rec.avgFrameMs != null && Number.isFinite(rec.avgFrameMs) && rec.avgFrameMs > 0) return rec.avgFrameMs
+    return Number.isFinite(rec.avgFps) && rec.avgFps > 0 ? 1000 / rec.avgFps : null
+  }
+  return rec.vramPeakMb != null && Number.isFinite(rec.vramPeakMb) && rec.vramPeakMb > 0 ? rec.vramPeakMb : null
+}
+
+function renderSessionGraph(records: SessionRecordWithTimeline[], state: SessionHistoryViewState): string {
+  const metric = normalizeChartMetric(state.chartMetric)
+  const selected =
+    records.find(r => r.id === state.selectedSessionId) ??
+    (state.compareOpen ? records.find(r => r.id === state.targetId) : undefined) ??
+    records[0]
+
+  const timelinePoints: ChartPoint[] = []
+  if (Array.isArray(selected.timeline)) {
+    for (const sample of selected.timeline) {
+      const y = sampleMetricValue(sample, metric)
+      if (y == null) continue
+      const x = Number.isFinite(sample.tSec) && sample.tSec >= 0 ? sample.tSec : timelinePoints.length
+      timelinePoints.push({
+        x,
+        y,
+        axisTag: formatElapsedAxis(x),
+        tooltip: `${formatElapsedAxis(x)} · ${formatChartValue(metric, y)}`,
+      })
+    }
+  }
+
+  let mode: 'timeline' | 'trend' | 'single' | 'empty' = 'empty'
+  let points: ChartPoint[] = []
+
+  if (timelinePoints.length >= 2) {
+    mode = 'timeline'
+    points = timelinePoints
+  } else {
+    const recentChrono = records.slice(0, 20).reverse()
+    const trendPoints: ChartPoint[] = []
+    recentChrono.forEach((rec, idx) => {
+      const y = recordMetricValue(rec, metric)
+      if (y == null) return
+      const isLast = idx === recentChrono.length - 1
+      const label = isLast ? t('Latest') : `#${recentChrono.length - idx}`
+      trendPoints.push({
+        x: idx,
+        y,
+        axisTag: label,
+        tooltip: `${label} · ${formatChartValue(metric, y)}`,
+      })
+    })
+    if (trendPoints.length >= 2) {
+      mode = 'trend'
+      points = trendPoints
+    } else if (trendPoints.length === 1) {
+      mode = 'single'
+      points = trendPoints
+    }
+  }
+
+  const metricTabs: { id: SessionChartMetric; text: string }[] = [
+    { id: 'fps', text: t('FPS') },
+    { id: 'frameMs', text: t('Frame time') },
+    { id: 'vramMb', text: t('VRAM') },
+  ]
+
+  const heading = mode === 'timeline' ? tx('Session timeline') : tx('Recent sessions trend')
+
+  let statsHtml = ''
+  let chartInner = ''
+
+  if (mode === 'empty') {
+    chartInner = `<div class="sh-graph-empty">${tx('No samples recorded for this metric.')}</div>`
+  } else {
+    const ys = points.map(p => p.y)
+    const minVal = Math.min(...ys)
+    const maxVal = Math.max(...ys)
+    const avgVal = ys.reduce((acc, v) => acc + v, 0) / ys.length
+
+    statsHtml = `
+      <div class="sh-graph-stats" dir="ltr">
+        <span><em>${tx('Min')}</em> ${esc(formatChartValue(metric, minVal))}</span>
+        <span><em>${tx('Avg')}</em> ${esc(formatChartValue(metric, avgVal))}</span>
+        <span><em>${tx('Max')}</em> ${esc(formatChartValue(metric, maxVal))}</span>
+      </div>`
+
+    const spanY = maxVal - minVal
+    const padY = spanY > 0.001 ? spanY * 0.14 : Math.max(Math.abs(maxVal) * 0.15, 1)
+    const domainMin = Math.max(0, minVal - padY)
+    const domainMax = maxVal + padY
+    const domainRange = Math.max(domainMax - domainMin, 0.001)
+
+    const plotW = SVG_W - PAD_LEFT - PAD_RIGHT
+    const plotH = SVG_H - PAD_TOP - PAD_BOTTOM
+    const baseY = PAD_TOP + plotH
+
+    const minX = points[0].x
+    const maxX = points[points.length - 1].x
+    const rangeX = maxX - minX
+
+    const coords = points.map((pt, idx) => {
+      let sx: number
+      if (points.length === 1) {
+        sx = PAD_LEFT + plotW / 2
+      } else if (rangeX > 0) {
+        sx = PAD_LEFT + ((pt.x - minX) / rangeX) * plotW
+      } else {
+        sx = PAD_LEFT + (idx / (points.length - 1)) * plotW
+      }
+      const sy = PAD_TOP + ((domainMax - pt.y) / domainRange) * plotH
+      return { sx, sy, pt }
+    })
+
+    const gridValues = [
+      { val: domainMax, y: PAD_TOP },
+      { val: (domainMax + domainMin) / 2, y: PAD_TOP + plotH / 2 },
+      { val: domainMin, y: baseY },
+    ]
+
+    const gridSvg = gridValues
+      .map(
+        g => `
+        <line class="sh-graph-grid" x1="${PAD_LEFT}" y1="${g.y.toFixed(1)}" x2="${SVG_W - PAD_RIGHT}" y2="${g.y.toFixed(1)}" />
+        <text class="sh-graph-axis" x="${PAD_LEFT - 7}" y="${(g.y + 3.5).toFixed(1)}" text-anchor="end">${esc(formatAxisTick(metric, g.val))}</text>`,
+      )
+      .join('')
+
+    let seriesSvg = ''
+    let xAxisSvg = ''
+    const gradId = `sh-area-grad-${metric}`
+
+    if (mode === 'single') {
+      const only = coords[0]
+      const yStr = only.sy.toFixed(1)
+      const areaD = `M ${PAD_LEFT} ${yStr} L ${SVG_W - PAD_RIGHT} ${yStr} L ${SVG_W - PAD_RIGHT} ${baseY} L ${PAD_LEFT} ${baseY} Z`
+      seriesSvg = `
+        <path class="sh-graph-area" d="${areaD}" fill="url(#${gradId})" />
+        <polyline class="sh-graph-line" points="${PAD_LEFT},${yStr} ${SVG_W - PAD_RIGHT},${yStr}" />
+        <circle class="sh-graph-dot" cx="${only.sx.toFixed(1)}" cy="${yStr}" r="4"><title>${esc(only.pt.tooltip)}</title></circle>`
+      xAxisSvg = `<text class="sh-graph-axis" x="${only.sx.toFixed(1)}" y="${SVG_H - 6}" text-anchor="middle">${esc(only.pt.axisTag)}</text>`
+    } else {
+      const polyPoints = coords.map(c => `${c.sx.toFixed(1)},${c.sy.toFixed(1)}`).join(' ')
+      const first = coords[0]
+      const last = coords[coords.length - 1]
+      const areaD =
+        `M ${first.sx.toFixed(1)} ${first.sy.toFixed(1)} ` +
+        coords.slice(1).map(c => `L ${c.sx.toFixed(1)} ${c.sy.toFixed(1)}`).join(' ') +
+        ` L ${last.sx.toFixed(1)} ${baseY} L ${first.sx.toFixed(1)} ${baseY} Z`
+
+      const dotIndices = new Set<number>()
+      if (coords.length <= 20) {
+        coords.forEach((_, idx) => dotIndices.add(idx))
+      } else {
+        dotIndices.add(0)
+        dotIndices.add(coords.length - 1)
+        let minIdx = 0
+        let maxIdx = 0
+        coords.forEach((c, idx) => {
+          if (c.pt.y < coords[minIdx].pt.y) minIdx = idx
+          if (c.pt.y > coords[maxIdx].pt.y) maxIdx = idx
+        })
+        dotIndices.add(minIdx)
+        dotIndices.add(maxIdx)
+      }
+
+      const dotsSvg = [...dotIndices]
+        .sort((a, b) => a - b)
+        .map(idx => {
+          const c = coords[idx]
+          return `<circle class="sh-graph-dot" cx="${c.sx.toFixed(1)}" cy="${c.sy.toFixed(1)}" r="${coords.length <= 20 ? '3.4' : '3.8'}"><title>${esc(c.pt.tooltip)}</title></circle>`
+        })
+        .join('')
+
+      seriesSvg = `
+        <path class="sh-graph-area" d="${areaD}" fill="url(#${gradId})" />
+        <polyline class="sh-graph-line" points="${polyPoints}" />
+        ${dotsSvg}`
+
+      const mid = coords[Math.floor(coords.length / 2)]
+      xAxisSvg = `
+        <text class="sh-graph-axis" x="${PAD_LEFT}" y="${SVG_H - 6}" text-anchor="start">${esc(first.pt.axisTag)}</text>
+        ${coords.length >= 3 ? `<text class="sh-graph-axis" x="${mid.sx.toFixed(1)}" y="${SVG_H - 6}" text-anchor="middle">${esc(mid.pt.axisTag)}</text>` : ''}
+        <text class="sh-graph-axis" x="${SVG_W - PAD_RIGHT}" y="${SVG_H - 6}" text-anchor="end">${esc(last.pt.axisTag)}</text>`
+    }
+
+    const fallbackNote =
+      mode === 'single'
+        ? `<div class="sh-graph-note">${tx('Timeline sampling starts on your next session.')}</div>`
+        : ''
+
+    chartInner = `
+      <svg class="sh-graph-svg" viewBox="0 0 ${SVG_W} ${SVG_H}" role="img" aria-label="${tx('Performance graph')}">
+        <defs>
+          <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.30" />
+            <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02" />
+          </linearGradient>
+        </defs>
+        ${gridSvg}
+        ${seriesSvg}
+        ${xAxisSvg}
+      </svg>
+      ${fallbackNote}`
+  }
+
+  return `
+    <div class="sh-graph-card" id="session-graph-panel" data-chart-mode="${mode}" data-active-metric="${metric}">
+      <div class="sh-graph-head">
+        <div class="sh-graph-title-row">
+          <span class="sh-graph-title">${heading}</span>
+          ${statsHtml}
+        </div>
+        <div class="sh-metric-tabs" role="group" aria-label="${tx('Performance graph')}">
+          ${metricTabs
+            .map(
+              tab => `<button type="button" class="sh-metric-tab${tab.id === metric ? ' is-active' : ''}" data-session-metric="${tab.id}" aria-pressed="${tab.id === metric}">${esc(tab.text)}</button>`,
+            )
+            .join('')}
+        </div>
+      </div>
+      <div class="sh-graph-well" dir="ltr">
+        ${chartInner}
+      </div>
+    </div>`
 }
 
 interface CompareRow {
@@ -231,6 +519,14 @@ export function renderSessionHistoryCard(state: SessionHistoryViewState): string
           <span class="sh-meta-inline" dir="ltr">${esc(when ? `${when} · ${duration}` : duration)}</span>
         </div>
         <div class="sh-actions">
+          <button type="button" class="btn sm" id="session-export-csv" data-action="session-export-csv"${state.busy ? ' disabled' : ''}>
+            ${icons.download}
+            <span>${tx('Export CSV')}</span>
+          </button>
+          <button type="button" class="btn sm" id="session-export-json" data-action="session-export-json"${state.busy ? ' disabled' : ''}>
+            ${icons.download}
+            <span>${tx('Export JSON')}</span>
+          </button>
           ${
             records.length >= 2
               ? `<button type="button" class="btn sm${state.compareOpen ? ' primary' : ''}" id="session-compare-btn" data-action="session-toggle-compare" aria-expanded="${state.compareOpen}">
@@ -285,6 +581,8 @@ export function renderSessionHistoryCard(state: SessionHistoryViewState): string
           <dd dir="ltr">${esc(latest.vramPeakMb != null ? `${latest.vramPeakMb.toLocaleString(lang)} MB` : '—')}</dd>
         </div>
       </dl>
+
+      ${renderSessionGraph(records, state)}
 
       ${renderComparison(records, state, lang)}
     </section>`

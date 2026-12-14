@@ -3,9 +3,18 @@ import { updateFrameMetrics } from './frameMetrics'
 import { playAchievementChime, renderAchievements, renderAchievementsList, type AchievementsViewState } from './achievements'
 import { clearAllPhotoUrls, copyPhotoToClipboard, filterPhotos, getPhotoDistricts, photoCacheKey, photoMimeType, renderPhotos, revokeStalePhotoUrls, type PhotoCacheEntry, type PhotosViewState } from './photos'
 import { coopModeBadge, renderCoop, renderCoopPlayBanner, sanitizeCoopPort, type CoopViewState } from './coop'
-import { renderSessionHistoryCard, type SessionHistoryViewState } from './sessionHistory'
+import { renderSessionHistoryCard, type SessionChartMetric, type SessionHistoryViewState } from './sessionHistory'
+import { renderCrashAnalyzerCard, type CrashAnalyzerViewState } from './crashAnalyzer'
 import { graphicsProfileDisplayName, renderGraphicsProfilesSection, renderQuickGraphicsProfiles } from './graphicsProfiles'
-import { renderMods, type ModChange, type ModList } from './mods'
+import {
+  modProfileDisplayName,
+  renderMods,
+  type ModChange,
+  type ModInstallReport,
+  type ModList,
+  type ModProfile,
+  type ModProfileApplyResult,
+} from './mods'
 import { refreshHint, vramHint, vramTight, type HintSettings } from './settingsHints'
 import { parseCustomEnv, type CustomEnvProblem } from './customEnv'
 import { ShaderStats } from './shaderStats'
@@ -13,6 +22,7 @@ import './achievements.css'
 import './photos.css'
 import './coop.css'
 import './sessionHistory.css'
+import './crashAnalyzer.css'
 import './mods.css'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -79,6 +89,7 @@ import type {
   AchievementsPayload,
   AppliedGraphicsProfile,
   AutoCenterMode,
+  AutoSaveBackupInfo,
   Bindings,
   BindingsPayload,
   Bootstrap,
@@ -89,14 +100,17 @@ import type {
   CoopFirewallResult,
   CoopMode,
   CoopPingResult,
+  CrashAnalysis,
   Definition,
   DisplayInfo,
   GraphicsProfile,
   Hardware,
   LaunchOptions,
+  LaunchPreset,
   LiveTelemetry,
   LogFilter,
   LogLine,
+  LogSeverity,
   MonitorInfo,
   Package,
   PathCheckState,
@@ -119,6 +133,7 @@ import type {
   ShortcutResult,
   SprintMode,
   StoredLogLine,
+  SupportBundleResult,
   Tab,
   UpdateInfo,
   UpdateProgress,
@@ -227,6 +242,8 @@ type NoticeAction = { label: string; action: string; primary?: boolean }
 let notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
 let logLines: StoredLogLine[] = []
 let logFilter: LogFilter = 'all'
+let consoleSearch = ''
+let consoleErrorJumpIndex = -1
 let autoScroll = true
 let search = ''
 let settingsTab: SettingsTab = 'graphics'
@@ -269,7 +286,13 @@ let saveProfiles: SaveProfilesList | null = null
 let saveProfilesLoading = false
 let saveProfilesBusy = false
 let saveProfilesRequest = 0
+let autoSaveBackups: AutoSaveBackupInfo[] = []
+let autoSaveBackupsLoading = false
+let autoSaveBackupsBusy = false
+let autoSaveBackupsRequest = 0
 let startupAutoPlayPending = false
+let startupAutoPlayMode: LaunchPreset | null = null
+let quickLaunchMode: LaunchPreset = 'standard'
 let optionRangeSaveTimer: number | undefined
 
 /* ============================================================================
@@ -358,6 +381,11 @@ function larpRootDir(): string {
 let mods: ModList | undefined
 let modsBusy = false
 let modsRequest = 0
+let modProfiles: ModProfile[] = []
+let modProfilesRequest = 0
+let activeModProfileId: string | null = null
+let modsDragOver = false
+let modsInstalling = false
 let achievements: AchievementsPayload | undefined
 let achievementsRequest = 0
 let achievementFilter: AchievementFilter = 'all'
@@ -390,6 +418,13 @@ let sessionHistoryBaseId: string | null = null
 let sessionHistoryTargetId: string | null = null
 let sessionHistoryConfirmClear = false
 let sessionHistoryBusy = false
+let sessionHistoryChartMetric: SessionChartMetric = 'fps'
+
+let crashAnalysis: CrashAnalysis | null = null
+let crashAnalyzing = false
+let crashExporting = false
+let crashAnalyzerError: string | null = null
+let crashLastBundle: SupportBundleResult | null = null
 
 let graphicsProfiles: GraphicsProfile[] = []
 let graphicsProfilesRequest = 0
@@ -571,6 +606,10 @@ function sessionHistoryViewState(): SessionHistoryViewState {
     targetId: sessionHistoryTargetId,
     confirmClear: sessionHistoryConfirmClear,
     busy: sessionHistoryBusy,
+    chartMetric: sessionHistoryChartMetric,
+    selectedSessionId: sessionHistoryCompareOpen
+      ? sessionHistoryTargetId
+      : (sessionHistory[0]?.id ?? null),
   }
 }
 
@@ -621,6 +660,84 @@ async function clearSessionHistory(): Promise<void> {
   } finally {
     sessionHistoryBusy = false
     if (tab === 'Play') updateSessionHistoryCard()
+  }
+}
+
+async function exportSessionHistory(format: 'csv' | 'json'): Promise<void> {
+  if (sessionHistoryBusy || updateInstalling || sessionHistory.length === 0) return
+  const isCsv = format === 'csv'
+  const destination = await save({
+    title: isCsv ? t('Export session history (CSV)') : t('Export session history (JSON)'),
+    defaultPath: isCsv ? 'absinth-sessions.csv' : 'absinth-sessions.json',
+    filters: [{ name: isCsv ? t('CSV files') : t('JSON files'), extensions: [format] }],
+  })
+  if (typeof destination !== 'string' || !destination) return
+  sessionHistoryBusy = true
+  updateSessionHistoryCard()
+  try {
+    const count = await invoke<number>('session_history_export', { config, format, destination })
+    setNotice(t('Exported {0} sessions to {1}.', count, destination))
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    sessionHistoryBusy = false
+    if (tab === 'Play') updateSessionHistoryCard()
+  }
+}
+
+function crashAnalyzerViewState(): CrashAnalyzerViewState {
+  return {
+    analysis: crashAnalysis,
+    analyzing: crashAnalyzing,
+    exporting: crashExporting,
+    error: crashAnalyzerError,
+    lastBundle: crashLastBundle,
+  }
+}
+
+function updateCrashAnalyzerCard(): void {
+  const host = el('console-crash-analyzer')
+  if (host) replaceContent(host, renderCrashAnalyzerCard(crashAnalyzerViewState()))
+}
+
+async function runCrashAnalysis(): Promise<void> {
+  if (crashAnalyzing || crashExporting) return
+  crashAnalyzing = true
+  crashAnalyzerError = null
+  updateCrashAnalyzerCard()
+  try {
+    crashAnalysis = await invoke<CrashAnalysis>('analyze_last_crash', { config })
+  } catch (error) {
+    crashAnalyzerError = error instanceof Error ? error.message : String(error)
+    setNotice(error, true)
+  } finally {
+    crashAnalyzing = false
+    updateCrashAnalyzerCard()
+  }
+}
+
+async function exportSupportBundle(): Promise<void> {
+  if (crashAnalyzing || crashExporting || updateInstalling) return
+  const destination = await save({
+    title: t('Export Support Bundle'),
+    defaultPath: 'absinth-support-bundle.zip',
+    filters: [{ name: t('ZIP archives'), extensions: ['zip'] }],
+  })
+  if (typeof destination !== 'string' || !destination) return
+  crashExporting = true
+  crashAnalyzerError = null
+  updateCrashAnalyzerCard()
+  try {
+    await flushPendingWrites()
+    const result = await invoke<SupportBundleResult>('export_support_bundle', { config, destination })
+    crashLastBundle = result
+    setNotice(t('Support bundle saved to {0}.', result.destination))
+  } catch (error) {
+    crashAnalyzerError = error instanceof Error ? error.message : String(error)
+    setNotice(error, true)
+  } finally {
+    crashExporting = false
+    updateCrashAnalyzerCard()
   }
 }
 
@@ -1246,7 +1363,172 @@ async function refreshAchievements(): Promise<void> {
 }
 
 function modsLocked(): boolean {
-  return modsBusy || isBusyProcess() || stopping || runtimeBusy || updateInstalling
+  return modsBusy || modsInstalling || isBusyProcess() || stopping || runtimeBusy || updateInstalling
+}
+
+function setModsDragOver(next: boolean): void {
+  if (modsDragOver === next) return
+  modsDragOver = next
+  el('mods-dropzone')?.classList.toggle('is-drag-over', next)
+}
+
+async function refreshModProfiles(): Promise<void> {
+  const id = ++modProfilesRequest
+  try {
+    const list = await invoke<ModProfile[]>('list_mod_profiles')
+    if (id !== modProfilesRequest) return
+    modProfiles = list
+    if (activeModProfileId && !modProfiles.some(p => p.id === activeModProfileId)) {
+      activeModProfileId = null
+    }
+    if (tab === 'Mods') renderPane()
+  } catch {
+    // Non-fatal: built-in presets remain available.
+  }
+}
+
+async function installModFilesFromPaths(sources: string[]): Promise<void> {
+  const clean = sources.map(s => s.trim()).filter(Boolean)
+  if (!clean.length || modsLocked()) return
+  modsInstalling = true
+  setModsDragOver(false)
+  ++modsRequest
+  if (tab === 'Mods') renderPane()
+  try {
+    const report = await invoke<ModInstallReport>('install_mod_files', { config, sources: clean })
+    activeModProfileId = null
+    const totalInstalled = report.installed.length + report.overwritten.length
+    const skippedCount = report.skipped.length
+    if (totalInstalled > 0) {
+      setNotice(
+        skippedCount > 0
+          ? t('Installed {0} mod file(s) ({1} skipped).', totalInstalled, skippedCount)
+          : t('Installed {0} mod file(s).', totalInstalled),
+      )
+    } else if (skippedCount > 0) {
+      setNotice(t('No mod files were installed ({0} skipped).', skippedCount), true)
+    } else {
+      setNotice(t('No supported mod files were found to install.'), true)
+    }
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    modsInstalling = false
+    await refreshMods()
+  }
+}
+
+async function pickAndInstallModFiles(): Promise<void> {
+  if (modsLocked()) return
+  const selected = await open({
+    title: t('Install mods'),
+    multiple: true,
+    filters: [{ name: t('Mod files'), extensions: ['zip', 'asi', 'dll', 'luau'] }],
+  })
+  const paths = typeof selected === 'string' ? [selected] : Array.isArray(selected) ? selected : []
+  if (paths.length) await installModFilesFromPaths(paths)
+}
+
+async function applyModProfile(id: string): Promise<void> {
+  if (!id || modsLocked()) return
+  await changeMods(async () => {
+    const result = await invoke<ModProfileApplyResult>('apply_mod_profile', { config, id })
+    config.launch.disableNativeMods = result.disableNativeMods
+    activeModProfileId = id
+    const profile = modProfiles.find(p => p.id === id)
+    const label = profile ? modProfileDisplayName(profile) : result.profileName
+    setNotice(t('Applied mod profile “{0}”.', label))
+  })
+}
+
+function showSaveModProfileDialog(): void {
+  if (modsLocked() || document.querySelector('dialog.version-picker')) return
+  const dialog = document.createElement('dialog')
+  dialog.className = 'version-picker profile-dialog'
+  dialog.setAttribute('aria-labelledby', 'mod-profile-dialog-title')
+  dialog.innerHTML = `
+    <h2 id="mod-profile-dialog-title">${tx('Save Mod Profile')}</h2>
+    <p>${tx('Save your current native mods and VISE switches as a reusable profile.')}</p>
+    <div class="profile-dialog-fields">
+      <label class="profile-dialog-label" for="mod-profile-name-input">${tx('Profile name')}</label>
+      <input type="text" class="input" id="mod-profile-name-input" maxlength="64" autocomplete="off" placeholder="${tx('e.g. Graphics Mods')}">
+    </div>
+    <div class="version-actions">
+      <button class="btn" type="button" data-dialog-cancel>${tx('Cancel')}</button>
+      <button class="btn primary" type="button" data-dialog-submit disabled>${tx('Save Profile')}</button>
+    </div>`
+  const input = dialog.querySelector<HTMLInputElement>('#mod-profile-name-input')!
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-dialog-cancel]')!
+  const submit = dialog.querySelector<HTMLButtonElement>('[data-dialog-submit]')!
+  const sync = () => { submit.disabled = !input.value.trim() }
+  input.oninput = sync
+  input.onkeydown = event => {
+    if (event.key === 'Enter' && !submit.disabled) {
+      event.preventDefault()
+      submit.click()
+    }
+  }
+  cancel.onclick = () => dialog.close()
+  submit.onclick = async () => {
+    const name = input.value.trim()
+    if (!name) return
+    dialog.close()
+    if (modsLocked()) return
+    modsBusy = true
+    if (tab === 'Mods') renderPane()
+    try {
+      modProfiles = await invoke<ModProfile[]>('save_mod_profile', { config, name })
+      const created = modProfiles.find(p => !p.builtin && p.name === name)
+      if (created) activeModProfileId = created.id
+      setNotice(t('Saved mod profile “{0}”.', name))
+    } catch (error) {
+      setNotice(error, true)
+    } finally {
+      modsBusy = false
+      if (tab === 'Mods') renderPane()
+    }
+  }
+  dialog.onclose = () => dialog.remove()
+  app.append(dialog)
+  dialog.showModal()
+  input.focus()
+}
+
+function showDeleteModProfileDialog(profile: ModProfile): void {
+  if (profile.builtin || modsLocked() || document.querySelector('dialog.version-picker')) return
+  const dialog = document.createElement('dialog')
+  dialog.className = 'version-picker profile-dialog'
+  dialog.setAttribute('aria-labelledby', 'mod-profile-dialog-title')
+  dialog.innerHTML = `
+    <h2 id="mod-profile-dialog-title">${tx('Delete Mod Profile')}</h2>
+    <p>${tx('Delete mod profile “{0}”? Your mod files on disk will not be deleted.', profile.name)}</p>
+    <div class="version-actions">
+      <button class="btn" type="button" data-dialog-cancel autofocus>${tx('Cancel')}</button>
+      <button class="btn danger" type="button" data-dialog-submit>${tx('Delete')}</button>
+    </div>`
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-dialog-cancel]')!
+  const submit = dialog.querySelector<HTMLButtonElement>('[data-dialog-submit]')!
+  cancel.onclick = () => dialog.close()
+  submit.onclick = async () => {
+    dialog.close()
+    if (profile.builtin || modsLocked()) return
+    modsBusy = true
+    if (tab === 'Mods') renderPane()
+    try {
+      modProfiles = await invoke<ModProfile[]>('delete_mod_profile', { id: profile.id })
+      if (activeModProfileId === profile.id) activeModProfileId = null
+      setNotice(t('Deleted mod profile “{0}”.', profile.name))
+    } catch (error) {
+      setNotice(error, true)
+    } finally {
+      modsBusy = false
+      if (tab === 'Mods') renderPane()
+    }
+  }
+  dialog.onclose = () => dialog.remove()
+  app.append(dialog)
+  dialog.showModal()
+  cancel.focus()
 }
 
 async function refreshMods(): Promise<void> {
@@ -1287,17 +1569,21 @@ async function setMod(change: ModChange, enabled: boolean): Promise<void> {
       config.launch.disableNativeMods = !enabled
       try { await saveConfig('Native mods') }
       catch (error) { config.launch.disableNativeMods = previous; throw error }
+      activeModProfileId = null
       break
     }
     case 'file':
       await invoke('toggle_mod', { config, path: change.path, enabled })
+      activeModProfileId = null
       break
     case 'vise':
       await invoke('toggle_vise', { config, enabled })
+      activeModProfileId = null
       break
     case 'plugin':
     case 'script':
       await invoke('toggle_vise_item', { config, kind: change.kind, name: change.name, enabled })
+      activeModProfileId = null
   }
 }
 
@@ -1927,7 +2213,11 @@ function updateChrome(): void {
         : process?.kind === 'play' ? t('Stop') : t('Cancel')
       : starting
         ? t('Starting…')
-        : t('Play')
+        : quickLaunchMode === 'coop'
+          ? t('Play Co-op')
+          : quickLaunchMode === 'photo'
+            ? t('Play Photo Studio')
+            : t('Play')
     quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
     quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
@@ -2501,6 +2791,65 @@ function updatePlayStatusStrip(): void {
   if (host) replaceContent(host, renderPlayStatusStripInner())
 }
 
+function quickLaunchShortcutFile(mode: LaunchPreset): string {
+  switch (mode) {
+    case 'coop':
+      return 'Absinth (Co-op).lnk'
+    case 'photo':
+      return 'Absinth (Photo Studio).lnk'
+    default:
+      return 'Absinth.lnk'
+  }
+}
+
+function renderQuickLaunchBarInner(): string {
+  const locked = isBusyProcess() || updateInstalling
+  const modes: { id: LaunchPreset; label: string }[] = [
+    { id: 'standard', label: 'Standard' },
+    { id: 'coop', label: 'Co-op' },
+    { id: 'photo', label: 'Photo Studio' },
+  ]
+  const hint =
+    quickLaunchMode === 'photo'
+      ? t('Enables Photo Export and hides the F9 overlay for clean shoots.')
+      : quickLaunchMode === 'coop'
+        ? config.launch.coopMode !== 'off'
+          ? t('Uses your configured Co-op session.')
+          : t('Opens Co-op setup when Co-op is turned off.')
+        : t('Launches with your current settings.')
+
+  return `
+    <div class="quick-launch-main">
+      <div class="quick-launch-top">
+        <span class="play-status-label">${tx('Quick-Launch Mode')}</span>
+        <div class="segmented quick-launch-pills" role="radiogroup" aria-label="${tx('Quick-Launch Mode')}">
+          ${modes
+            .map(m => {
+              const selected = quickLaunchMode === m.id
+              return `<button type="button" class="seg-btn" role="radio" id="quick-mode-${m.id}" data-quick-launch-mode="${m.id}" aria-checked="${selected}" tabindex="${!locked && selected ? 0 : -1}"${locked ? ' disabled' : ''}>${tx(m.label)}</button>`
+            })
+            .join('')}
+        </div>
+      </div>
+      <span class="quick-launch-hint" id="quick-launch-hint">${esc(hint)}</span>
+    </div>
+    <button type="button" class="btn sm quick-launch-shortcut-btn" id="quick-launch-shortcut-btn" data-action="create-desktop-shortcut" data-launch-mode="${esc(quickLaunchMode)}" title="${tx('Create Desktop shortcut ({0})', quickLaunchShortcutFile(quickLaunchMode))}"${updateInstalling ? ' disabled' : ''}>
+      ${icons.play}<span>${tx('Create Shortcut')}</span>
+    </button>`
+}
+
+function renderQuickLaunchBar(): string {
+  return `
+      <section class="quick-launch-bar" id="play-quick-launch" aria-label="${tx('Quick-Launch Mode')}">
+        ${renderQuickLaunchBarInner()}
+      </section>`
+}
+
+function updateQuickLaunchBar(): void {
+  const host = el('play-quick-launch')
+  if (host) replaceContent(host, renderQuickLaunchBarInner())
+}
+
 function renderVramCardInner(): string {
   const apps = vramUsage?.apps ?? []
   const hasApps = apps.length > 0
@@ -2564,6 +2913,7 @@ function renderPlay(): string {
       <section class="play-status-strip" id="play-status-strip" aria-label="${tx('Total playtime')}">
         ${renderPlayStatusStripInner()}
       </section>
+      ${typeof renderQuickLaunchBar === 'function' ? renderQuickLaunchBar() : ''}
       ${renderCoopPlayBanner(config.launch, coopLocalIp, starting || stopping || runtimeBusy || updateInstalling || !!process?.active)}
       <section class="live-panel" id="hero-telemetry" aria-label="${tx('Live game stats')}" hidden>
         <div class="live-stat">
@@ -3786,6 +4136,60 @@ function renderSaveProfilesSection(): string {
     </div>`
 }
 
+function renderAutoSaveBackupsSection(): string {
+  const createLocked = autoSaveBackupsBusy || updateInstalling
+  const restoreLocked = autoSaveBackupsBusy || isBusyProcess() || updateInstalling
+  const lang = getLanguage()
+  const listHtml = autoSaveBackupsLoading && autoSaveBackups.length === 0
+    ? `<div class="empty-state">${tx('Loading auto-save backups…')}</div>`
+    : autoSaveBackups.length
+      ? autoSaveBackups
+          .map(backup => {
+            let when = ''
+            if (backup.createdAt) {
+              try {
+                when = new Intl.DateTimeFormat(lang, { dateStyle: 'medium', timeStyle: 'short' }).format(
+                  new Date(backup.createdAt * 1000),
+                )
+              } catch {
+                when = new Date(backup.createdAt * 1000).toLocaleString()
+              }
+            }
+            return `
+              <div class="setting-row profile-row" data-auto-backup-row="${esc(backup.fileName)}">
+                <div class="setting-info">
+                  <div class="setting-label-row">
+                    <span class="setting-label"><bdi dir="ltr">${esc(backup.fileName)}</bdi></span>
+                    <span class="runtime-tag" dir="ltr">${esc(formatBytes(backup.sizeBytes))}</span>
+                    <span class="runtime-tag">${tx('{0} files', backup.fileCount)}</span>
+                  </div>
+                  ${when ? `<p class="setting-desc">${esc(when)}</p>` : ''}
+                </div>
+                <div class="setting-control-cell profile-actions">
+                  <button type="button" class="btn sm primary" data-action="auto-backup-restore" data-backup-file="${esc(backup.fileName)}"${restoreLocked ? ' disabled' : ''}>${tx('Restore')}</button>
+                  <button type="button" class="btn sm ghost" data-action="auto-backup-delete" data-backup-file="${esc(backup.fileName)}"${createLocked ? ' disabled' : ''}>${tx('Delete')}</button>
+                </div>
+              </div>`
+          })
+          .join('')
+      : `<div class="empty-state">${tx('No auto-save backups yet. Backups are created automatically before launching the game.')}</div>`
+
+  return `
+    <div class="adv-section" id="auto-save-backups-section">
+      <div class="section-head profiles-head">
+        <h3 class="adv-section-title">${tx('Auto-Save Backups')}</h3>
+        <button type="button" class="btn sm" id="auto-backup-create-now" data-action="auto-backup-create"${createLocked ? ' disabled' : ''}>
+          ${icons.plus}<span>${tx('Create backup now')}</span>
+        </button>
+      </div>
+      ${isBusyProcess() ? `<p class="setting-desc profiles-lock-note">${tx('Close Absinth before restoring a save backup.')}</p>` : ''}
+      <div class="flat-rows">
+        ${renderFieldByKey('autoSaveBackup')}
+        ${listHtml}
+      </div>
+    </div>`
+}
+
 function renderConfigBackupSection(): string {
   const exportDisabled = configBackupBusy || updateInstalling
   const importDisabled = configBackupBusy || isBusyProcess() || updateInstalling
@@ -3901,6 +4305,7 @@ function drawSettingsTabContent(): void {
         </div>
       </div>
       ${renderSaveProfilesSection()}
+      ${renderAutoSaveBackupsSection()}
       ${renderConfigBackupSection()}
       <div class="adv-section">
         <h3 class="adv-section-title">${esc(t('Paths & Driver Profile'))}</h3>
@@ -4254,9 +4659,29 @@ function drawRuntimeProgress(): void {
  * CONSOLE VIEW
  * ============================================================================ */
 
+function classifyLogSeverity(line: Pick<StoredLogLine, 'source' | 'text' | 'level'>): LogSeverity {
+  if (line.level === 'error') return 'error'
+  if (line.level === 'warn') return 'warn'
+  const text = line.text ?? ''
+  const errorCase = /(?:^|[\s[(|:])(?:ERROR|FATAL)(?=$|[\s\])|:;,])|\bDXGI_ERROR_[A-Z0-9_]+\b/
+  const errorICase = /(?:^|[\s[(|])error:|\bunhandled exception\b|\bpanicked at\b|\bfailed:|\bhost gpu failure:/i
+  if (errorCase.test(text) || errorICase.test(text)) return 'error'
+  const warnCase = /(?:^|[\s[(|:])WARN(?:ING)?(?=$|[\s\])|:;,])/
+  const warnICase = /(?:^|[\s[(|])warn(?:ing)?:/i
+  if (warnCase.test(text) || warnICase.test(text)) return 'warn'
+  return 'info'
+}
+
+function lineMatchesConsoleQuery(line: StoredLogLine, query: string): boolean {
+  if (logFilter !== 'all' && line.category !== logFilter) return false
+  if (!query) return true
+  return line.text.toLowerCase().includes(query)
+}
+
 function filteredLogs(): StoredLogLine[] {
-  if (logFilter === 'all') return logLines
-  return logLines.filter(line => line.category === logFilter)
+  const query = consoleSearch.trim().toLowerCase()
+  if (logFilter === 'all' && !query) return logLines
+  return logLines.filter(line => lineMatchesConsoleQuery(line, query))
 }
 
 function logFilterCounts(): { all: number; game: number; shaders: number } {
@@ -4274,9 +4699,16 @@ function formatPlainLog(line: StoredLogLine): string {
 }
 
 function createLogRowElement(line: StoredLogLine): HTMLDivElement {
+  const severity: LogSeverity = typeof classifyLogSeverity === 'function' ? classifyLogSeverity(line) : 'info'
   const row = document.createElement('div')
-  row.className = 'log-row'
+  row.className =
+    severity === 'error'
+      ? 'log-row log-line is-error'
+      : severity === 'warn'
+        ? 'log-row log-line is-warn'
+        : 'log-row log-line'
   row.dataset.source = line.source
+  if (severity !== 'info') row.dataset.severity = severity
 
   const time = document.createElement('span')
   time.className = 'log-time'
@@ -4292,6 +4724,72 @@ function createLogRowElement(line: StoredLogLine): HTMLDivElement {
 
   row.append(time, src, msg)
   return row
+}
+
+function updateConsoleToolbarMeta(): void {
+  const query = consoleSearch.trim()
+  const clearBtn = el('console-search-clear')
+  if (clearBtn) clearBtn.hidden = !consoleSearch
+
+  const output = el('log-console')
+  const matchCount = output ? output.querySelectorAll('.log-line').length : filteredLogs().length
+  const errorCount = output
+    ? output.querySelectorAll('.log-line.is-error').length
+    : filteredLogs().filter(line => classifyLogSeverity(line) === 'error').length
+
+  const matchEl = el('console-match-count')
+  if (matchEl) {
+    matchEl.hidden = !query
+    matchEl.textContent = query ? (matchCount === 1 ? t('1 match') : t('{0} matches', matchCount)) : ''
+  }
+
+  const errPill = el('console-error-count')
+  if (errPill) {
+    errPill.hidden = errorCount === 0
+    if (errorCount > 0) {
+      const base = errorCount === 1 ? t('1 error') : t('{0} errors', errorCount)
+      errPill.textContent =
+        consoleErrorJumpIndex >= 0 && consoleErrorJumpIndex < errorCount && errorCount > 1
+          ? `${base} (${consoleErrorJumpIndex + 1}/${errorCount})`
+          : base
+    } else {
+      errPill.textContent = ''
+    }
+  }
+
+  const prevBtn = el<HTMLButtonElement>('console-prev-error')
+  const nextBtn = el<HTMLButtonElement>('console-next-error')
+  if (prevBtn) prevBtn.disabled = errorCount === 0
+  if (nextBtn) nextBtn.disabled = errorCount === 0
+}
+
+function jumpConsoleError(direction: -1 | 1): number {
+  const output = el('log-console')
+  if (!output) return -1
+  const errorRows = [...output.querySelectorAll<HTMLElement>('.log-line.is-error')]
+  if (!errorRows.length) {
+    consoleErrorJumpIndex = -1
+    updateConsoleToolbarMeta()
+    return -1
+  }
+  for (const prev of output.querySelectorAll<HTMLElement>('.is-jump-target')) {
+    prev.classList.remove('is-jump-target')
+  }
+  if (consoleErrorJumpIndex < 0 || consoleErrorJumpIndex >= errorRows.length) {
+    consoleErrorJumpIndex = direction > 0 ? 0 : errorRows.length - 1
+  } else {
+    consoleErrorJumpIndex = (consoleErrorJumpIndex + direction + errorRows.length) % errorRows.length
+  }
+  const target = errorRows[consoleErrorJumpIndex]
+  target.classList.add('is-jump-target')
+  if (autoScroll && typeof setAutoScroll === 'function') {
+    setAutoScroll(false)
+    const jump = el('jump-latest')
+    if (jump) jump.hidden = false
+  }
+  target.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+  updateConsoleToolbarMeta()
+  return consoleErrorJumpIndex
 }
 
 function updateConsoleFilterCounts(): void {
@@ -4328,6 +4826,28 @@ function renderConsole(): string {
           <button type="button" class="btn sm" data-action="open-logs">${icons.folder}<span>${tx('Open Logs Folder')}</span></button>
         </div>
       </div>
+      <div class="console-find-bar">
+        <div class="search-wrap console-search-wrap">
+          <span class="search-icon">${icons.search}</span>
+          <input type="search" class="input" id="console-search" placeholder="${tx('Search console output…')}"
+            aria-label="${tx('Search console output')}" value="${esc(consoleSearch)}" autocomplete="off" spellcheck="false">
+          <button type="button" class="search-clear" id="console-search-clear" data-action="console-clear-search"
+            aria-label="${tx('Clear console search')}" title="${tx('Clear')}"${consoleSearch ? '' : ' hidden'}>${icons.close}</button>
+        </div>
+        <span class="console-match-count" id="console-match-count" role="status"${consoleSearch.trim() ? '' : ' hidden'}></span>
+        <div class="console-error-nav">
+          <span class="console-error-pill" id="console-error-count" role="status" hidden></span>
+          <button type="button" class="btn sm ghost" id="console-prev-error" data-action="console-prev-error"
+            title="${tx('Previous error')}" aria-label="${tx('Previous error')}" disabled>
+            ${icons.chevronUp}<span>${tx('Previous error')}</span>
+          </button>
+          <button type="button" class="btn sm ghost" id="console-next-error" data-action="console-next-error"
+            title="${tx('Next error')}" aria-label="${tx('Next error')}" disabled>
+            ${icons.chevron}<span>${tx('Next error')}</span>
+          </button>
+        </div>
+      </div>
+      <div id="console-crash-analyzer" style="flex:none">${renderCrashAnalyzerCard(crashAnalyzerViewState())}</div>
       <div class="console-surface">
         <div class="console-output" id="log-console" role="log" aria-label="${tx('Process output')}" tabindex="0"></div>
         <button type="button" class="btn sm primary jump-latest" id="jump-latest" data-action="jump-latest" hidden>${tx('Jump to latest')}</button>
@@ -4339,12 +4859,20 @@ function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
   const output = el('log-console')
   if (!output) return
 
-  const matching = logFilter === 'all' ? lines : lines.filter(l => l.category === logFilter)
+  const query = consoleSearch.trim().toLowerCase()
+  const matching = lines.filter(l => lineMatchesConsoleQuery(l, query))
 
   if (reset) {
+    consoleErrorJumpIndex = -1
     output.replaceChildren()
     if (!matching.length) {
-      output.innerHTML = `<div class="console-empty">${tx('No logs yet. Start the game or prepare shaders.')}</div>`
+      const emptyMsg = query
+        ? tx('No log lines match “{0}”.', consoleSearch.trim())
+        : logLines.length > 0 && logFilter !== 'all'
+          ? tx('No logs in this filter yet.')
+          : tx('No logs yet. Start the game or prepare shaders.')
+      output.innerHTML = `<div class="console-empty">${emptyMsg}</div>`
+      updateConsoleToolbarMeta()
       return
     }
   } else {
@@ -4357,9 +4885,17 @@ function appendConsoleLines(lines: StoredLogLine[], reset = false): void {
   for (const line of matching) fragment.append(createLogRowElement(line))
   output.append(fragment)
 
+  let trimmedErrors = 0
   while (output.childElementCount > MAX_LOG_LINES) {
-    output.firstElementChild?.remove()
+    const first = output.firstElementChild
+    if (first?.classList.contains('is-error')) trimmedErrors++
+    first?.remove()
   }
+  if (trimmedErrors > 0 && consoleErrorJumpIndex >= 0) {
+    consoleErrorJumpIndex = Math.max(-1, consoleErrorJumpIndex - trimmedErrors)
+  }
+
+  updateConsoleToolbarMeta()
 
   if (autoScroll) {
     output.scrollTop = output.scrollHeight
@@ -4548,7 +5084,15 @@ function renderPane(): void {
       drawSettingsTabContent()
       break
     case 'Mods':
-      replaceContent(pane, renderMods(mods, config.paths.modsDir, config.launch.disableNativeMods, modsLocked()))
+      replaceContent(
+        pane,
+        renderMods(mods, config.paths.modsDir, config.launch.disableNativeMods, modsLocked(), {
+          profiles: modProfiles,
+          activeProfileId: activeModProfileId,
+          dragOver: modsDragOver,
+          installing: modsInstalling,
+        }),
+      )
       break
     case 'Runtimes':
       replaceContent(pane, renderRuntimes())
@@ -4732,6 +5276,99 @@ async function closeVramApp(pid: number, expectedName?: string): Promise<void> {
   } finally {
     vramClosingPid = null
     await refreshVramUsage()
+  }
+}
+
+async function refreshAutoSaveBackups(): Promise<void> {
+  const request = ++autoSaveBackupsRequest
+  autoSaveBackupsLoading = true
+  try {
+    const list = await invoke<AutoSaveBackupInfo[]>('list_auto_save_backups', { config })
+    if (request !== autoSaveBackupsRequest) return
+    autoSaveBackups = list
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  } catch {
+    // Non-fatal: keep last backup list.
+  } finally {
+    if (request === autoSaveBackupsRequest) {
+      autoSaveBackupsLoading = false
+    }
+  }
+}
+
+async function createAutoSaveBackupNow(): Promise<void> {
+  if (autoSaveBackupsBusy || updateInstalling) return
+  autoSaveBackupsBusy = true
+  if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  try {
+    const created = await invoke<AutoSaveBackupInfo | null>('create_auto_save_backup_now', { config })
+    if (created) {
+      setNotice(t('Created auto-save backup “{0}”.', created.fileName))
+    } else {
+      setNotice(t('No active save files found to back up yet.'))
+    }
+    await refreshAutoSaveBackups()
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    autoSaveBackupsBusy = false
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  }
+}
+
+function showRestoreAutoSaveBackupDialog(backup: AutoSaveBackupInfo): void {
+  if (autoSaveBackupsBusy || isBusyProcess() || updateInstalling || document.querySelector('dialog.version-picker')) return
+  const dialog = document.createElement('dialog')
+  dialog.className = 'version-picker profile-dialog'
+  dialog.setAttribute('aria-labelledby', 'auto-backup-dialog-title')
+  dialog.innerHTML = `
+    <h2 id="auto-backup-dialog-title">${tx('Restore Auto-Save Backup')}</h2>
+    <p>${tx('Restore auto-save backup “{0}”? Your current active saves will be backed up first before restoring.', backup.fileName)}</p>
+    <div class="version-actions">
+      <button class="btn" type="button" data-dialog-cancel autofocus>${tx('Cancel')}</button>
+      <button class="btn primary" type="button" data-dialog-submit>${tx('Restore')}</button>
+    </div>`
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-dialog-cancel]')!
+  const submit = dialog.querySelector<HTMLButtonElement>('[data-dialog-submit]')!
+  cancel.onclick = () => dialog.close()
+  submit.onclick = async () => {
+    dialog.close()
+    if (autoSaveBackupsBusy || isBusyProcess() || updateInstalling) return
+    autoSaveBackupsBusy = true
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+    try {
+      const count = await invoke<number>('restore_auto_save_backup', { config, fileName: backup.fileName })
+      setNotice(t('Restored {0} save files from “{1}”.', count, backup.fileName))
+      await refreshAutoSaveBackups()
+      void refreshSaveProfiles()
+      void refreshSettings()
+      void refreshAchievements()
+    } catch (error) {
+      setNotice(error, true)
+    } finally {
+      autoSaveBackupsBusy = false
+      if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+    }
+  }
+  dialog.onclose = () => dialog.remove()
+  app.append(dialog)
+  dialog.showModal()
+  cancel.focus()
+}
+
+async function deleteAutoSaveBackup(fileName: string): Promise<void> {
+  if (!fileName || autoSaveBackupsBusy || updateInstalling) return
+  autoSaveBackupsBusy = true
+  if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  try {
+    await invoke<void>('delete_auto_save_backup', { config, fileName })
+    setNotice(t('Deleted auto-save backup “{0}”.', fileName))
+    await refreshAutoSaveBackups()
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    autoSaveBackupsBusy = false
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
   }
 }
 
@@ -5038,6 +5675,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       void refreshAchievements()
       void refreshPlaytime()
       void refreshSaveProfiles()
+      if (typeof refreshAutoSaveBackups === 'function') void refreshAutoSaveBackups()
       if (typeof refreshPhotos === 'function') void refreshPhotos()
       if (typeof refreshSessionHistory === 'function') void refreshSessionHistory()
       if (typeof refreshGraphicsProfiles === 'function') void refreshGraphicsProfiles()
@@ -5109,7 +5747,30 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (revision === updateRevision && typeof chosen === 'string') await changePath(key, chosen)
 }
 
-async function launchProcess(kind: ProcessKind): Promise<void> {
+function effectiveConfigForLaunchMode(mode: LaunchPreset): Config {
+  if (mode === 'photo') {
+    return {
+      ...config,
+      launch: {
+        ...config.launch,
+        photoExport: true,
+        perfOverlay: false,
+      },
+    }
+  }
+  return config
+}
+
+async function launchForMode(mode: LaunchPreset = quickLaunchMode): Promise<void> {
+  if (mode === 'coop' && config.launch.coopMode === 'off') {
+    selectTab('Coop')
+    setNotice(t('Choose a Co-op mode (Host, Join, or Loopback) before launching in Co-op mode.'))
+    return
+  }
+  await launchProcess('play', effectiveConfigForLaunchMode(mode))
+}
+
+async function launchProcess(kind: ProcessKind, configOverride?: Config): Promise<void> {
   if (isBusyProcess() || runtimeBusy || modsBusy || saveProfilesBusy || updateInstalling) return
   if (!pathsReady(kind, pathStates)) return
   starting = true
@@ -5135,7 +5796,7 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     // previous run's counters until launch passes validation. The first active
     // status resets the counters for the new child.
     setNotice()
-    await invoke<void>('start_process', { config, kind, changes: {} })
+    await invoke<void>('start_process', { config: configOverride ?? config, kind, changes: {} })
   } catch (error) {
     autoPlayPending = false
     telemetry.startedAt = null
@@ -5754,6 +6415,7 @@ function flashCopied(button: HTMLButtonElement, ms: number): void {
 
 function selectTab(next: Tab, focus = false): void {
   if (tab !== next) {
+    if (tab === 'Mods' && typeof setModsDragOver === 'function') setModsDragOver(false)
     tab = next
     if (tab === 'Mods') mods = undefined
     if (notice && !notice.error) setNotice()
@@ -5772,11 +6434,15 @@ function selectTab(next: Tab, focus = false): void {
     if (tab === 'Settings') {
       void refreshMonitors()
       void refreshSaveProfiles()
+      if (typeof refreshAutoSaveBackups === 'function') void refreshAutoSaveBackups()
       void refreshGraphicsProfiles()
     }
     if (tab === 'Runtimes' && !runtimeBusy) void refreshRuntimes()
     if (tab === 'Setup') void refreshSetup()
-    if (tab === 'Mods') void refreshMods()
+    if (tab === 'Mods') {
+      void refreshMods()
+      if (typeof refreshModProfiles === 'function') void refreshModProfiles()
+    }
     if (tab === 'Achievements') void refreshAchievements()
     if (tab === 'Photos') void refreshPhotos()
     if (tab === 'Coop') void refreshCoopLocalIp()
@@ -5791,7 +6457,13 @@ function selectTab(next: Tab, focus = false): void {
 async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
   switch (name) {
     case 'mods-refresh':
-      await refreshMods()
+      await Promise.all([refreshMods(), refreshModProfiles()])
+      break
+    case 'mods-install':
+      await pickAndInstallModFiles()
+      break
+    case 'mods-profile-save':
+      showSaveModProfileDialog()
       break
     case 'ach-refresh':
       await refreshAchievements()
@@ -5909,6 +6581,22 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'session-clear-confirm':
       await clearSessionHistory()
       break
+    case 'session-export-csv':
+      await exportSessionHistory('csv')
+      break
+    case 'session-export-json':
+      await exportSessionHistory('json')
+      break
+    case 'crash-analyze':
+      await runCrashAnalysis()
+      break
+    case 'crash-export-bundle':
+      await exportSupportBundle()
+      break
+    case 'open-mods':
+      capturingBind = null
+      selectTab('Mods', true)
+      break
     case 'gfx-profile-save':
       showSaveGraphicsProfileDialog()
       break
@@ -5950,8 +6638,17 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       el('category-graphics')?.focus()
       break
     case 'hero-play':
+      if (process?.active) await stopProcess()
+      else if (typeof launchForMode === 'function') {
+        const mode: LaunchPreset = tab === 'Coop'
+          ? (config.launch.coopMode !== 'off' ? 'coop' : 'standard')
+          : quickLaunchMode
+        await launchForMode(mode)
+      } else await launchProcess('play')
+      break
     case 'topbar-launch':
       if (process?.active) await stopProcess()
+      else if (typeof launchForMode === 'function') await launchForMode(quickLaunchMode)
       else await launchProcess('play')
       break
     case 'stop-process':
@@ -6050,9 +6747,27 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     }
     case 'clear-logs':
       logLines = []
+      consoleErrorJumpIndex = -1
       updateConsoleFilterCounts()
       appendConsoleLines([], true)
       setNotice()
+      break
+    case 'console-clear-search': {
+      consoleSearch = ''
+      consoleErrorJumpIndex = -1
+      const inp = el<HTMLInputElement>('console-search')
+      if (inp) {
+        inp.value = ''
+        inp.focus()
+      }
+      appendConsoleLines(logLines, true)
+      break
+    }
+    case 'console-prev-error':
+      jumpConsoleError(-1)
+      break
+    case 'console-next-error':
+      jumpConsoleError(1)
       break
     case 'open-cache': {
       if (updateInstalling) return
@@ -6089,7 +6804,10 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'create-desktop-shortcut': {
-      const res = await invoke<ShortcutResult>('create_desktop_shortcut')
+      const mode = triggerBtn?.dataset.launchMode
+      const res = mode
+        ? await invoke<ShortcutResult>('create_desktop_shortcut', { mode })
+        : await invoke<ShortcutResult>('create_desktop_shortcut')
       setNotice(t('Desktop shortcut created: {0}', res.path))
       break
     }
@@ -6120,6 +6838,20 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       const id = triggerBtn?.dataset.profileId ?? ''
       const profile = saveProfiles?.profiles.find(p => p.id === id)
       if (profile) showDeleteProfileDialog(profile)
+      break
+    }
+    case 'auto-backup-create':
+      await createAutoSaveBackupNow()
+      break
+    case 'auto-backup-restore': {
+      const fileName = triggerBtn?.dataset.backupFile ?? ''
+      const backup = autoSaveBackups.find(b => b.fileName === fileName)
+      if (backup) showRestoreAutoSaveBackupDialog(backup)
+      break
+    }
+    case 'auto-backup-delete': {
+      const fileName = triggerBtn?.dataset.backupFile ?? ''
+      if (fileName) await deleteAutoSaveBackup(fileName)
       break
     }
     case 'open-link':
@@ -6227,7 +6959,7 @@ function updateLocksClose(): boolean {
 function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()
-  const version = boot?.appVersion || '0.4.2'
+  const version = boot?.appVersion || '0.5.0'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -6536,6 +7268,18 @@ function wireEvents(): void {
         const id = button.dataset.gfxDelete
         const profile = graphicsProfiles.find(p => p.id === id)
         if (profile) showDeleteGraphicsProfileDialog(profile)
+      } else if (button.dataset.sessionMetric) {
+        const nextMetric = button.dataset.sessionMetric as SessionChartMetric
+        if (nextMetric === 'fps' || nextMetric === 'frameMs' || nextMetric === 'vramMb') {
+          sessionHistoryChartMetric = nextMetric
+          updateSessionHistoryCard()
+        }
+      } else if (button.dataset.modProfileApply) {
+        await applyModProfile(button.dataset.modProfileApply)
+      } else if (button.dataset.modProfileDelete) {
+        const id = button.dataset.modProfileDelete
+        const profile = modProfiles.find(p => p.id === id)
+        if (profile) showDeleteModProfileDialog(profile)
       } else if (button.dataset.achPeek) {
         const id = Number.parseInt(button.dataset.achPeek, 10)
         if (!Number.isNaN(id)) {
@@ -6562,6 +7306,7 @@ function wireEvents(): void {
         if (settingsTab === 'game') {
           void refreshMonitors()
           void refreshSaveProfiles()
+          if (typeof refreshAutoSaveBackups === 'function') void refreshAutoSaveBackups()
         }
         drawSettingsTabContent()
         const canvas = el('canvas')
@@ -6600,8 +7345,17 @@ function wireEvents(): void {
           const defVal = boot.defaultLaunch[key as keyof LaunchOptions]
           setLaunchOptionValue(key as keyof LaunchOptions, defVal)
         }
+      } else if (button.dataset.quickLaunchMode) {
+        const nextMode = button.dataset.quickLaunchMode as LaunchPreset
+        if (nextMode === 'standard' || nextMode === 'coop' || nextMode === 'photo') {
+          quickLaunchMode = nextMode
+          updateQuickLaunchBar()
+          updateChrome()
+          el('quick-mode-' + nextMode)?.focus({ preventScroll: true })
+        }
       } else if (button.dataset.logFilter) {
         logFilter = button.dataset.logFilter as LogFilter
+        consoleErrorJumpIndex = -1
         for (const b of document.querySelectorAll<HTMLButtonElement>('[data-log-filter]')) {
           const selected = b.dataset.logFilter === logFilter
           b.setAttribute('aria-checked', String(selected))
@@ -6790,6 +7544,10 @@ function wireEvents(): void {
       if (list && achievements) {
         list.innerHTML = renderAchievementsList(achievements, achievementViewState())
       }
+    } else if (target.id === 'console-search') {
+      consoleSearch = target.value
+      consoleErrorJumpIndex = -1
+      appendConsoleLines(logLines, true)
     } else if (target.dataset.customEnv !== undefined) {
       // Keep the text across redraws. After a rejected save, show each fix as it is typed.
       customEnvDraft = target.value
@@ -6943,6 +7701,31 @@ function wireEvents(): void {
         if (event.key === 'ArrowRight') {
           event.preventDefault()
           stepPhotoLightbox(document.documentElement.dir === 'rtl' ? -1 : 1)
+          return
+        }
+      }
+
+      if (tab === 'Console' && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+        event.preventDefault()
+        const inp = el<HTMLInputElement>('console-search')
+        if (inp) {
+          inp.focus()
+          inp.select()
+        }
+        return
+      }
+      if (tab === 'Console' && event.target instanceof Element && event.target.id === 'console-search') {
+        if (event.key === 'Escape' && consoleSearch) {
+          event.preventDefault()
+          consoleSearch = ''
+          consoleErrorJumpIndex = -1
+          ;(event.target as HTMLInputElement).value = ''
+          appendConsoleLines(logLines, true)
+          return
+        }
+        if (event.key === 'Enter') {
+          event.preventDefault()
+          jumpConsoleError(event.shiftKey ? -1 : 1)
           return
         }
       }
@@ -7177,7 +7960,7 @@ function mountShell(): void {
           </nav>
           <div class="rail-footer">
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates (GitHub, mirror git.gtahub.st)')}">
-              <span class="rail-update-ver">v0.4.2</span>
+              <span class="rail-update-ver">v0.5.0</span>
               <span class="rail-update-label">${tx('Check updates')}</span>
             </button>
           </div>
@@ -7264,8 +8047,10 @@ async function main(): Promise<void> {
       const autoPlay = takeAutoPlay(payload)
       if (tab === 'Mods' && wasActive !== process.active) renderPane()
       if (wasActive !== process.active) {
-        if (tab === 'Play') updatePlayStatusStrip()
-        else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+        if (tab === 'Play') {
+          updatePlayStatusStrip()
+          if (typeof updateQuickLaunchBar === 'function') updateQuickLaunchBar()
+        } else if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
       }
       if (process.active && !wasActive) resetLiveMetrics(process.kind)
       if (!process.active) {
@@ -7286,6 +8071,7 @@ async function main(): Promise<void> {
           void refreshAchievements()
           void refreshPlaytime()
           void refreshSaveProfiles()
+          if (typeof refreshAutoSaveBackups === 'function') void refreshAutoSaveBackups()
           void refreshVramUsage()
           if (typeof refreshSessionHistory === 'function') void refreshSessionHistory()
           if (typeof refreshPhotos === 'function') void refreshPhotos()
@@ -7293,7 +8079,10 @@ async function main(): Promise<void> {
         }
       }
       updateChrome()
-      if (autoPlay) void launchProcess('play')
+      if (autoPlay) {
+        if (typeof launchForMode === 'function') void launchForMode(quickLaunchMode)
+        else void launchProcess('play')
+      }
     }),
     listen<LogLine[]>('process-log', ({ payload }) => {
       const ts = formatTimestamp()
@@ -7351,6 +8140,26 @@ async function main(): Promise<void> {
     clearAllPhotoUrls(photoCache)
   })
 
+  void getCurrentWebview()
+    .onDragDropEvent(event => {
+      if (tab !== 'Mods') {
+        setModsDragOver(false)
+        return
+      }
+      const payload = event.payload
+      if (payload.type === 'enter' || payload.type === 'over') {
+        setModsDragOver(!modsLocked())
+      } else if (payload.type === 'leave') {
+        setModsDragOver(false)
+      } else if (payload.type === 'drop') {
+        setModsDragOver(false)
+        if (payload.paths.length > 0 && !modsLocked()) {
+          void installModFilesFromPaths(payload.paths)
+        }
+      }
+    })
+    .catch(() => undefined)
+
   applyThemeToDocument(config.theme)
   wireEvents()
   renderPane()
@@ -7365,12 +8174,26 @@ async function main(): Promise<void> {
     setNotice(boot.notice + '\n' + boot.configPath, true)
   }
 
-  startupAutoPlayPending = Boolean(boot.autoPlay)
+  const initialMode: LaunchPreset | null =
+    boot.autoPlayMode === 'standard' || boot.autoPlayMode === 'coop' || boot.autoPlayMode === 'photo'
+      ? boot.autoPlayMode
+      : boot.autoPlay
+        ? 'standard'
+        : null
+  if (initialMode) {
+    quickLaunchMode = initialMode
+    updateQuickLaunchBar()
+    updateChrome()
+  }
+  startupAutoPlayMode = initialMode
+  startupAutoPlayPending = initialMode !== null
   void refreshReady().then(() => {
     if (!startupAutoPlayPending) return
+    const mode = startupAutoPlayMode ?? 'standard'
     startupAutoPlayPending = false
+    startupAutoPlayMode = null
     if (ready && !isBusyProcess() && !updateInstalling) {
-      void launchProcess('play')
+      void launchForMode(mode)
     } else if (!ready) {
       setNotice(t('Quick Play could not start automatically because required paths are not ready yet.'), true)
     }
@@ -7382,8 +8205,10 @@ async function main(): Promise<void> {
   void refreshVramUsage()
   void refreshMonitors()
   void refreshSaveProfiles()
+  void refreshAutoSaveBackups()
   void refreshSessionHistory()
   void refreshGraphicsProfiles()
+  void refreshModProfiles()
   void refreshPhotos()
   if (config.launch.coopMode === 'host') {
     void refreshCoopLocalIp()

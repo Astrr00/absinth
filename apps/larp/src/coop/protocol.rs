@@ -18,6 +18,17 @@ pub const FLAG_SPRINTING: u16 = 1 << 2;
 pub const FLAG_SWIMMING: u16 = 1 << 3;
 pub const FLAG_DEAD: u16 = 1 << 4;
 
+/// Vehicle seat index constants inside [`PlayerStatePacket::seat_index`].
+pub const SEAT_ON_FOOT: i8 = -2;
+pub const SEAT_DRIVER: i8 = -1;
+pub const MAX_PASSENGER_SEAT: i8 = 6;
+
+/// Weapon / aiming status bitflags inside [`PlayerStatePacket::aim_flags`].
+pub const AIM_FLAG_AIMING: u8 = 1 << 0;
+pub const AIM_FLAG_SHOOTING: u8 = 1 << 1;
+pub const AIM_FLAG_RELOADING: u8 = 1 << 2;
+const AIM_FLAG_MASK: u8 = AIM_FLAG_AIMING | AIM_FLAG_SHOOTING | AIM_FLAG_RELOADING;
+
 const TAG_HELLO: u8 = 1;
 const TAG_WELCOME: u8 = 2;
 const TAG_PEER_JOINED: u8 = 3;
@@ -27,6 +38,8 @@ const TAG_WORLD_SYNC: u8 = 6;
 const TAG_PING: u8 = 7;
 const TAG_PONG: u8 = 8;
 const TAG_DISCONNECT: u8 = 9;
+/// Stage-2 synced map waypoint packet (uses tag 10 so ABCP v1 `TAG_DISCONNECT = 9` stays intact).
+const TAG_WAYPOINT: u8 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NameBuf {
@@ -88,6 +101,12 @@ pub struct PlayerStatePacket {
     /// World-space linear velocity (m/s) of the active entity (vehicle if driving, else ped).
     /// Encoded at the tail of `TAG_PLAYER_STATE` for full backwards compatibility with v1 peers.
     pub vel: [f32; 3],
+    /// Stage-2 trailing vehicle seat index (`-2` = on foot, `-1` = driver, `0..=6` = passenger).
+    pub seat_index: i8,
+    /// Stage-2 trailing active weapon JOAAT hash (`0` = unarmed / holstered).
+    pub weapon_hash: u32,
+    /// Stage-2 trailing combat bitflags (`AIM_FLAG_*`).
+    pub aim_flags: u8,
 }
 
 impl Default for PlayerStatePacket {
@@ -106,6 +125,9 @@ impl Default for PlayerStatePacket {
             veh_heading: 0.0,
             flags: 0,
             vel: [0.0; 3],
+            seat_index: SEAT_ON_FOOT,
+            weapon_hash: 0,
+            aim_flags: 0,
         }
     }
 }
@@ -113,6 +135,10 @@ impl Default for PlayerStatePacket {
 impl PlayerStatePacket {
     pub fn in_vehicle(&self) -> bool {
         (self.flags & FLAG_IN_VEHICLE) != 0 && self.veh_model != 0
+    }
+
+    pub fn is_passenger(&self) -> bool {
+        self.in_vehicle() && self.seat_index >= 0
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -128,6 +154,12 @@ impl PlayerStatePacket {
             sanitize_f32(self.vel[1]).clamp(-250.0, 250.0),
             sanitize_f32(self.vel[2]).clamp(-250.0, 250.0),
         ];
+        self.seat_index = if self.in_vehicle() {
+            self.seat_index.clamp(SEAT_DRIVER, MAX_PASSENGER_SEAT)
+        } else {
+            SEAT_ON_FOOT
+        };
+        self.aim_flags &= AIM_FLAG_MASK;
         self
     }
 }
@@ -182,6 +214,11 @@ pub enum Packet {
     Disconnect {
         peer_id: u8,
     },
+    Waypoint {
+        peer_id: u8,
+        active: bool,
+        pos: [f32; 3],
+    },
 }
 
 #[inline]
@@ -209,6 +246,10 @@ impl Writer {
 
     fn u8(&mut self, v: u8) {
         self.buf.push(v);
+    }
+
+    fn i8(&mut self, v: i8) {
+        self.buf.push(v as u8);
     }
 
     fn u16(&mut self, v: u16) {
@@ -263,6 +304,10 @@ impl<'a> Reader<'a> {
 
     fn u8(&mut self) -> Option<u8> {
         Some(self.take(1)?[0])
+    }
+
+    fn i8(&mut self) -> Option<i8> {
+        Some(self.u8()? as i8)
     }
 
     fn u16(&mut self) -> Option<u16> {
@@ -342,6 +387,9 @@ pub fn encode(packet: &Packet) -> Vec<u8> {
             w.f32(st.veh_heading);
             w.u16(st.flags);
             w.vec3(st.vel);
+            w.i8(st.seat_index);
+            w.u32(st.weapon_hash);
+            w.u8(st.aim_flags);
             w.buf
         }
         Packet::WorldSync(ws) => {
@@ -369,6 +417,13 @@ pub fn encode(packet: &Packet) -> Vec<u8> {
             w.u8(peer_id);
             w.buf
         }
+        Packet::Waypoint { peer_id, active, pos } => {
+            let mut w = Writer::new(TAG_WAYPOINT);
+            w.u8(peer_id);
+            w.u8(u8::from(active));
+            w.vec3(if active { sanitize_vec3(pos) } else { [0.0; 3] });
+            w.buf
+        }
     }
 }
 
@@ -394,24 +449,48 @@ pub fn decode(bytes: &[u8]) -> Option<Packet> {
         },
         TAG_PEER_JOINED => Packet::PeerJoined { peer_id: r.u8()?, name: r.name()? },
         TAG_PEER_LEFT => Packet::PeerLeft { peer_id: r.u8()? },
-        TAG_PLAYER_STATE => Packet::PlayerState(
-            PlayerStatePacket {
-                peer_id: r.u8()?,
-                seq: r.u32()?,
-                pos: r.vec3()?,
-                rot: r.vec3()?,
-                heading: r.f32()?,
-                speed: r.f32()?,
-                ped_model: r.u64()?,
-                veh_model: r.u64()?,
-                veh_pos: r.vec3()?,
-                veh_rot: r.vec3()?,
-                veh_heading: r.f32()?,
-                flags: r.u16()?,
-                vel: if r.remaining() >= 12 { r.vec3()? } else { [0.0; 3] },
-            }
-            .sanitized(),
-        ),
+        TAG_PLAYER_STATE => {
+            let peer_id = r.u8()?;
+            let seq = r.u32()?;
+            let pos = r.vec3()?;
+            let rot = r.vec3()?;
+            let heading = r.f32()?;
+            let speed = r.f32()?;
+            let ped_model = r.u64()?;
+            let veh_model = r.u64()?;
+            let veh_pos = r.vec3()?;
+            let veh_rot = r.vec3()?;
+            let veh_heading = r.f32()?;
+            let flags = r.u16()?;
+            let vel = if r.remaining() >= 12 { r.vec3()? } else { [0.0; 3] };
+            let in_veh = (flags & FLAG_IN_VEHICLE) != 0 && veh_model != 0;
+            let (seat_index, weapon_hash, aim_flags) = if r.remaining() >= 6 {
+                (r.i8()?, r.u32()?, r.u8()?)
+            } else {
+                (if in_veh { SEAT_DRIVER } else { SEAT_ON_FOOT }, 0, 0)
+            };
+            Packet::PlayerState(
+                PlayerStatePacket {
+                    peer_id,
+                    seq,
+                    pos,
+                    rot,
+                    heading,
+                    speed,
+                    ped_model,
+                    veh_model,
+                    veh_pos,
+                    veh_rot,
+                    veh_heading,
+                    flags,
+                    vel,
+                    seat_index,
+                    weapon_hash,
+                    aim_flags,
+                }
+                .sanitized(),
+            )
+        }
         TAG_WORLD_SYNC => Packet::WorldSync(
             WorldSyncPacket {
                 hour: r.u8()?,
@@ -425,6 +504,16 @@ pub fn decode(bytes: &[u8]) -> Option<Packet> {
         TAG_PING => Packet::Ping { token: r.u32()? },
         TAG_PONG => Packet::Pong { token: r.u32()? },
         TAG_DISCONNECT => Packet::Disconnect { peer_id: r.u8()? },
+        TAG_WAYPOINT => {
+            let peer_id = r.u8()?;
+            let active = r.u8()? != 0;
+            let raw_pos = r.vec3()?;
+            Packet::Waypoint {
+                peer_id,
+                active,
+                pos: if active { sanitize_vec3(raw_pos) } else { [0.0; 3] },
+            }
+        }
         _ => return None,
     };
     Some(pkt)
@@ -459,6 +548,9 @@ mod tests {
                 veh_heading: 87.5,
                 flags: FLAG_IN_VEHICLE | FLAG_RUNNING,
                 vel: [12.5, -4.25, 0.5],
+                seat_index: 1,
+                weapon_hash: 0x1B06_D571,
+                aim_flags: AIM_FLAG_AIMING | AIM_FLAG_SHOOTING,
             }),
             Packet::WorldSync(WorldSyncPacket {
                 hour: 18,
@@ -470,6 +562,8 @@ mod tests {
             Packet::Ping { token: 0xDEAD_BEEF },
             Packet::Pong { token: 0xDEAD_BEEF },
             Packet::Disconnect { peer_id: 4 },
+            Packet::Waypoint { peer_id: 2, active: true, pos: [412.5, -918.25, 22.0] },
+            Packet::Waypoint { peer_id: 2, active: false, pos: [0.0, 0.0, 0.0] },
         ];
         for pkt in samples {
             let encoded = encode(&pkt);
@@ -494,6 +588,9 @@ mod tests {
             heading: f32::NEG_INFINITY,
             speed: 9999.0,
             vel: [f32::NAN, 999.0, -999.0],
+            seat_index: 42,
+            weapon_hash: 0xABCD_1234,
+            aim_flags: 0xFF,
             ..PlayerStatePacket::default()
         };
         let Packet::PlayerState(clean) = decode(&encode(&Packet::PlayerState(dirty))).unwrap() else {
@@ -503,32 +600,95 @@ mod tests {
         assert_eq!(clean.heading, 0.0);
         assert_eq!(clean.speed, 250.0);
         assert_eq!(clean.vel, [0.0, 250.0, -250.0]);
+        assert_eq!(clean.seat_index, SEAT_ON_FOOT);
+        assert_eq!(clean.weapon_hash, 0xABCD_1234);
+        assert_eq!(clean.aim_flags, AIM_FLAG_AIMING | AIM_FLAG_SHOOTING | AIM_FLAG_RELOADING);
+
+        let dirty_wp = Packet::Waypoint {
+            peer_id: 3,
+            active: true,
+            pos: [f32::NAN, f32::INFINITY, -42.5],
+        };
+        assert_eq!(
+            decode(&encode(&dirty_wp)),
+            Some(Packet::Waypoint { peer_id: 3, active: true, pos: [0.0, 0.0, -42.5] })
+        );
+        let cleared_wp = Packet::Waypoint {
+            peer_id: 3,
+            active: false,
+            pos: [100.0, 200.0, 300.0],
+        };
+        assert_eq!(
+            decode(&encode(&cleared_wp)),
+            Some(Packet::Waypoint { peer_id: 3, active: false, pos: [0.0, 0.0, 0.0] })
+        );
     }
 
     #[test]
-    fn legacy_v1_player_state_without_velocity_decodes_cleanly_and_ping_wire_format_is_stable() {
-        let pkt = PlayerStatePacket {
+    fn legacy_v1_player_state_without_velocity_or_stage2_decodes_cleanly_and_ping_wire_format_is_stable() {
+        let on_foot = PlayerStatePacket {
             peer_id: 2,
             seq: 9,
             pos: [1.0, 2.0, 3.0],
             vel: [5.0, 6.0, 7.0],
+            weapon_hash: 0x9999,
+            aim_flags: AIM_FLAG_AIMING,
             ..Default::default()
         };
-        let mut wire = encode(&Packet::PlayerState(pkt));
-        // Strip the 12-byte trailing velocity field to simulate a Stage-1 v0.4.1 sender.
-        wire.truncate(wire.len() - 12);
-        let Packet::PlayerState(decoded) = decode(&wire).expect("legacy PlayerState must decode") else {
+        let full_wire = encode(&Packet::PlayerState(on_foot));
+
+        // 1. Strip Stage-2 trailing 6 bytes to simulate a Stage-1 v0.4.2 sender (with velocity).
+        let stage1_with_vel = &full_wire[..full_wire.len() - 6];
+        let Packet::PlayerState(dec_s1) =
+            decode(stage1_with_vel).expect("Stage-1 PlayerState with vel must decode")
+        else {
             panic!("expected PlayerState");
         };
-        assert_eq!(decoded.peer_id, 2);
-        assert_eq!(decoded.pos, [1.0, 2.0, 3.0]);
-        assert_eq!(decoded.vel, [0.0, 0.0, 0.0]);
+        assert_eq!(dec_s1.peer_id, 2);
+        assert_eq!(dec_s1.vel, [5.0, 6.0, 7.0]);
+        assert_eq!(dec_s1.seat_index, SEAT_ON_FOOT);
+        assert_eq!(dec_s1.weapon_hash, 0);
+        assert_eq!(dec_s1.aim_flags, 0);
 
-        // Verify Ping/Pong wire contract used by Launcher connection test.
+        // 2. Strip both velocity (12B) + Stage-2 (6B) to simulate a legacy v0.4.1 sender.
+        let legacy_no_vel = &full_wire[..full_wire.len() - 18];
+        let Packet::PlayerState(dec_legacy) =
+            decode(legacy_no_vel).expect("legacy PlayerState without vel must decode")
+        else {
+            panic!("expected PlayerState");
+        };
+        assert_eq!(dec_legacy.peer_id, 2);
+        assert_eq!(dec_legacy.pos, [1.0, 2.0, 3.0]);
+        assert_eq!(dec_legacy.vel, [0.0, 0.0, 0.0]);
+        assert_eq!(dec_legacy.seat_index, SEAT_ON_FOOT);
+        assert_eq!(dec_legacy.weapon_hash, 0);
+        assert_eq!(dec_legacy.aim_flags, 0);
+
+        // 3. Legacy in-vehicle payload defaults seat_index to driver (-1).
+        let in_veh = PlayerStatePacket {
+            peer_id: 4,
+            veh_model: 0xDEAD_BEEF,
+            flags: FLAG_IN_VEHICLE,
+            seat_index: 2,
+            ..Default::default()
+        };
+        let in_veh_wire = encode(&Packet::PlayerState(in_veh));
+        let Packet::PlayerState(dec_veh_legacy) =
+            decode(&in_veh_wire[..in_veh_wire.len() - 6]).expect("legacy in-veh must decode")
+        else {
+            panic!("expected PlayerState");
+        };
+        assert_eq!(dec_veh_legacy.seat_index, SEAT_DRIVER);
+        assert_eq!(dec_veh_legacy.weapon_hash, 0);
+        assert_eq!(dec_veh_legacy.aim_flags, 0);
+
+        // Verify Ping/Pong/Disconnect wire contract used by Launcher and v1 peers.
         let ping = encode(&Packet::Ping { token: 0x0102_0304 });
         assert_eq!(ping, [b'A', b'B', b'C', b'P', 1, 0, 7, 4, 3, 2, 1]);
         let pong = encode(&Packet::Pong { token: 0x0102_0304 });
         assert_eq!(pong, [b'A', b'B', b'C', b'P', 1, 0, 8, 4, 3, 2, 1]);
+        let disc = encode(&Packet::Disconnect { peer_id: 3 });
+        assert_eq!(disc, [b'A', b'B', b'C', b'P', 1, 0, 9, 3]);
     }
 
     #[test]

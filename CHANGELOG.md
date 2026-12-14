@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.0 - Photo-Studio Pro (Free-Cam & F12 PNG), F10 World v2, Co-op Stage 2, Analytics, Backups & Mod Manager v2
+
+### In-Game Photo-Studio Pro & F10 World v2 (Retail 1.0.2.1, 0 Shader Cache Impact)
+- **6-DoF Free-Cam (`F10 → World`):** Verified against retail `1.0.2.1` (`CREATE_CAMERA_WITH_PARAMS`, `SET_CAM_COORD/ROT/FOV`, `RENDER_SCRIPT_CAMS`) with `W/A/S/D`, `Space`/`Ctrl`, `Shift` (`3×`), `Alt` (`0.25×`), `Q`/`E` roll + `R` reset, Arrows/Mouse look (`±89°` clamp), configurable **Free-Cam speed** (`0.5x`–`4.0x`) and **Free-Cam FOV** (`35`–`95°`), cleanly freezing the player/vehicle while steering and restoring the gameplay camera on exit.
+- **Lossless Full-Resolution `F12` PNG Screenshots (`Take screenshot (F12)`):** Captures the D3D12 backbuffer cleanly *before* Absinth overlays (compatible with `F11` Clean HUD for spotless 3440×1440 / 4K shots), handles SDR (`RGBA8`/`BGRA8`/`RGB10A2`) and HDR10 PQ→sRGB tone-mapping asynchronously via `zlib-rs`, saves atomically into `<data_dir>\7952987A\Photos\absinth-YYYYMMDD-HHMMSS-mmm.png`, and auto-tags the live district in `photos-meta.json`.
+- **F10 `World` v2 Tools:** Added **Freeze time** (`PAUSE_CLOCK`), **Teleport to waypoint** (streams collision safely and brings your current vehicle along), **Location preset** teleports (8 verified retail `1.0.2.1` Leonida/Vice City spots), **Repair & clean vehicle**, and **Clear wanted level** with zero idle overhead.
+
+### Co-op Stage 2 (Free-Roam Multiplayer)
+- **Map Waypoint Sync:** Backwards-compatible `Packet::Waypoint` (tag 10) broadcasts pause-map waypoints across Host/Clients (and mirrors `+18 m` in Loopback mode) with per-peer map/minimap waypoint blips.
+- **Shared-Vehicle Passenger Seats (`seat_index`):** Detects driver (`-1`) and passenger seats (`0..=6`) and seats nearby remote peers (`< 4.5 m`, matching vehicle model) directly into free seats in the same vehicle instead of spawning colliding duplicate cars, cleanly detaching on exit or `> 8 m` separation.
+- **Weapon/Aim Status & Live HUD Event Feed:** Adds retail-verified weapon/aim/reload/shoot flags (`drv`/`pax`/`foot`, `aim`/`aim!`/`rld`/`wpn`) and a rolling 3-event feed in the 34-column Co-op HUD (joins, leaves, synced waypoints, teleports; dims at 5 s, fades at 8 s).
+
+### Launcher Analytics, Rolling Auto-Save Backups & Crash Analyzer
+- **Rolling Auto-Save Backups:** Automatically archives the active save folder into `<data_dir>\auto-backups\` before every Play launch (configurable 1–10 kept, default 5) with **Create backup now**, confirmed **Restore** (with pre-restore safety snapshot & atomic rollback), and **Delete** under **Settings → Game & Paths**.
+- **Session History Graphs & Export:** Records up to 120 bounded timeline samples (`tSec`, `fps`, `frameMs`, `vramMb` < 4 KB) per session in `session-latest.json`, renders an interactive **FPS / Frame time / VRAM** SVG graph on **Play** (with multi-session trend fallback), and adds **Export CSV** / **Export JSON**.
+- **One-Click Crash Analyzer & Anonymized Support Bundle:** Adds **Analyze Last Crash** in **Console** (detects VRAM OOM/`0x887A0005-7`, Pagefile `1455`, `nvwgf2umx.dll`, missing DLL imports, corrupt archives, D3D12 barriers, or mod/shader faults with direct quick-fix buttons) and **Export Support Bundle** (`absinth-support-bundle.zip` with Windows usernames/paths scrubbed to `<redacted>`).
+
+### Mod Manager v2, Quick-Launch Modes & Console Search
+- **Mod Manager v2:** Drag-and-drop or picker installation of `.zip`, `.asi`, `.dll`, and VISE scripts (with strict path-traversal and `.exe`/script rejection), explicit **file-conflict warnings**, and one-click **Mod Profiles** (**Vanilla**, **Co-op Safe**, plus custom saved profiles).
+- **Quick-Launch Modes & Per-Mode Desktop Shortcuts:** **Standard**, **Co-op**, and **Photo Studio** quick-launch modes on **Play** with dedicated Desktop Shortcuts (`--play`, `--play-coop`, `--play-photo`).
+- **Console Live Search & Error Jump:** Real-time substring search (`Ctrl+F`, match counter, `Esc`), `WARN`/`ERROR` row highlighting, and **Previous error** / **Next error** jump navigation (`Enter` / `Shift+Enter`).
+- All new UI strings translated across all 12 launcher locales with zero `"VODKA"` regressions and zero new external dependencies.
+
 ## 0.4.2 - Upstream VODKA v0.7.1, Free-Roam Co-op (Beta), Photos v2, Config Backup & In-Game World/HUD Tools
 
 ### Upstream VODKA v0.7.1 sync

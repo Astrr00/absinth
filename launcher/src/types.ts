@@ -45,6 +45,8 @@ export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
 export type LogFilter = 'all' | 'game' | 'shaders'
+export type LogSeverity = 'info' | 'warn' | 'error'
+export type LaunchPreset = 'standard' | 'coop' | 'photo'
 export type PresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
 export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
 
@@ -110,6 +112,8 @@ export interface LaunchOptions {
   coopName: string
   coopSyncWorld: boolean
   coopHud: boolean
+  autoSaveBackup: boolean
+  autoSaveBackupKeep: number
   activeGraphicsProfile?: string | null
   /** Settings -> Advanced -> Environment variables, one KEY=VALUE line each, comments kept. */
   customEnv: string[]
@@ -152,6 +156,7 @@ export interface Bootstrap {
   definitions: Definition[]
   notice: string | null
   autoPlay: boolean
+  autoPlayMode?: LaunchPreset | null
 }
 
 export interface UpdateInfo {
@@ -208,6 +213,7 @@ export interface ProcessStatus {
 export interface LogLine {
   source: string
   text: string
+  level?: LogSeverity
 }
 
 export interface StoredLogLine extends LogLine {
@@ -415,6 +421,13 @@ export interface SessionSettingsSnapshot {
   profileName: string | null
 }
 
+export interface SessionSample {
+  tSec: number
+  fps: number
+  frameMs: number
+  vramMb: number | null
+}
+
 export interface SessionRecord {
   id: string
   pid: number
@@ -433,6 +446,64 @@ export interface SessionRecord {
   hitchCount: number
   vramPeakMb: number | null
   settings: SessionSettingsSnapshot
+  timeline?: SessionSample[]
+}
+
+export interface AutoSaveBackupInfo {
+  fileName: string
+  createdAt: number
+  sizeBytes: number
+  fileCount: number
+}
+
+export type CrashSeverity = 'ok' | 'warn' | 'error'
+
+export interface CrashAnalysis {
+  severity: CrashSeverity
+  code: string
+  title: string
+  summary: string
+  evidence: string[]
+  recommendations: string[]
+  quickAction: string | null
+  logPath: string | null
+}
+
+export interface SupportBundleResult {
+  destination: string
+  sizeBytes: number
+  includedFiles: string[]
+  diagnosisCode: string
+}
+
+export interface ModConflict {
+  fileName: string
+  kind: string
+  locations: string[]
+}
+
+export interface ModInstallReport {
+  installed: string[]
+  overwritten: string[]
+  skipped: string[]
+  targetDir: string
+}
+
+export interface ModProfile {
+  id: string
+  name: string
+  builtin: boolean
+  disableNativeMods: boolean
+  viseEnabled: boolean
+  disabledMods: string[]
+  disabledVisePlugins: string[]
+  disabledViseScripts: string[]
+}
+
+export interface ModProfileApplyResult {
+  profileName: string
+  disableNativeMods: boolean
+  changedCount: number
 }
 
 export interface ProfileLaunchOverrides {

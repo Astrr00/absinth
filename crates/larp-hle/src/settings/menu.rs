@@ -16,8 +16,8 @@ use crate::modules::gameinput::mnk;
 use crate::vehicle::AutoCenterMode;
 
 use super::{
-    Pick, QUEUED, State, WorldTimeOverride, WorldWeatherOverride, file, save_choice, save_key,
-    state,
+    Pick, QUEUED, State, WorldFreeCamFov, WorldFreeCamSpeed, WorldLocationPreset,
+    WorldTimeOverride, WorldWeatherOverride, file, save_choice, save_key, state,
 };
 
 /// The menu's actions, as bits of what is held.
@@ -113,13 +113,31 @@ enum SettingRow {
 enum WorldRow {
     Weather,
     Time,
+    FreezeTime,
     CleanHud,
+    FreeCam,
+    FreeCamSpeed,
+    FreeCamFov,
+    TakeScreenshot,
+    TeleportWaypoint,
+    LocationPreset,
+    RepairVehicle,
+    ClearWanted,
 }
 
-const WORLD_ROWS: [WorldRow; 3] = [
+const WORLD_ROWS: [WorldRow; 12] = [
     WorldRow::Weather,
     WorldRow::Time,
+    WorldRow::FreezeTime,
     WorldRow::CleanHud,
+    WorldRow::FreeCam,
+    WorldRow::FreeCamSpeed,
+    WorldRow::FreeCamFov,
+    WorldRow::TakeScreenshot,
+    WorldRow::TeleportWaypoint,
+    WorldRow::LocationPreset,
+    WorldRow::RepairVehicle,
+    WorldRow::ClearWanted,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -719,7 +737,14 @@ fn act_on_world(s: &mut State, act: u32) {
         let n = match row {
             WorldRow::Weather => WorldWeatherOverride::ALL.len(),
             WorldRow::Time => WorldTimeOverride::ALL.len(),
-            WorldRow::CleanHud => 2,
+            WorldRow::FreezeTime | WorldRow::CleanHud | WorldRow::FreeCam => 2,
+            WorldRow::FreeCamSpeed => WorldFreeCamSpeed::ALL.len(),
+            WorldRow::FreeCamFov => WorldFreeCamFov::ALL.len(),
+            WorldRow::LocationPreset => WorldLocationPreset::ALL.len(),
+            WorldRow::TakeScreenshot
+            | WorldRow::TeleportWaypoint
+            | WorldRow::RepairVehicle
+            | WorldRow::ClearWanted => 1,
         };
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
@@ -730,7 +755,18 @@ fn act_on_world(s: &mut State, act: u32) {
             let msg = match row {
                 WorldRow::Weather => (hooks.set_weather)(WorldWeatherOverride::from_index(e)),
                 WorldRow::Time => (hooks.set_time)(WorldTimeOverride::from_index(e)),
+                WorldRow::FreezeTime => (hooks.set_freeze_time)(e != 0),
                 WorldRow::CleanHud => (hooks.set_clean_hud)(e != 0),
+                WorldRow::FreeCam => (hooks.set_freecam)(e != 0),
+                WorldRow::FreeCamSpeed => (hooks.set_freecam_speed)(WorldFreeCamSpeed::from_index(e)),
+                WorldRow::FreeCamFov => (hooks.set_freecam_fov)(WorldFreeCamFov::from_index(e)),
+                WorldRow::TakeScreenshot => (hooks.take_screenshot)(),
+                WorldRow::LocationPreset => {
+                    (hooks.teleport_location)(WorldLocationPreset::from_index(e))
+                }
+                WorldRow::TeleportWaypoint => (hooks.teleport_waypoint)(),
+                WorldRow::RepairVehicle => (hooks.repair_vehicle)(),
+                WorldRow::ClearWanted => (hooks.clear_wanted)(),
             };
             s.menu.note = Some(msg);
         } else if act & BACK != 0 {
@@ -754,7 +790,16 @@ fn act_on_world(s: &mut State, act: u32) {
         match row {
             WorldRow::Weather => s.menu.edit = Some(snap.weather as usize),
             WorldRow::Time => s.menu.edit = Some(snap.time as usize),
+            WorldRow::FreezeTime => s.menu.edit = Some(usize::from(snap.freeze_time)),
             WorldRow::CleanHud => s.menu.edit = Some(usize::from(snap.clean_hud)),
+            WorldRow::FreeCam => s.menu.edit = Some(usize::from(snap.freecam)),
+            WorldRow::FreeCamSpeed => s.menu.edit = Some(snap.freecam_speed as usize),
+            WorldRow::FreeCamFov => s.menu.edit = Some(snap.freecam_fov as usize),
+            WorldRow::TakeScreenshot => s.menu.note = Some((hooks.take_screenshot)()),
+            WorldRow::LocationPreset => s.menu.edit = Some(snap.location as usize),
+            WorldRow::TeleportWaypoint => s.menu.note = Some((hooks.teleport_waypoint)()),
+            WorldRow::RepairVehicle => s.menu.note = Some((hooks.repair_vehicle)()),
+            WorldRow::ClearWanted => s.menu.note = Some((hooks.clear_wanted)()),
         }
     } else if act & BACK != 0 {
         close(s);
@@ -1264,24 +1309,136 @@ fn world_row() -> Vec<Row> {
 }
 
 fn world_row_view(r: WorldRow, snap: &super::WorldMenuSnapshot) -> (&'static str, &'static str, &'static str, &'static str) {
+    let vm_when = if snap.script_vm_ready { "now" } else { "1.0.2.1" };
     match r {
         WorldRow::Weather => (
             "Weather override",
             snap.weather.label(),
-            if snap.script_vm_ready { "now" } else { "1.0.2.1" },
+            vm_when,
             "Override live weather on the script thread (Auto returns control to the game).",
         ),
         WorldRow::Time => (
             "Time of day",
             snap.time.label(),
-            if snap.script_vm_ready { "now" } else { "1.0.2.1" },
+            vm_when,
             "Jump and hold in-game clock time (Auto returns normal time progression).",
+        ),
+        WorldRow::FreezeTime => (
+            "Freeze time",
+            if snap.freeze_time { "On" } else { "Off" },
+            vm_when,
+            "Pause or resume the in-game world clock for Golden Hour or Night photography.",
         ),
         WorldRow::CleanHud => (
             "Clean HUD (F11)",
             if snap.clean_hud { "On" } else { "Off" },
             "now",
             "Hide HUD and radar during gameplay for clean screenshots (Pause/Map auto-show). F11 toggles.",
+        ),
+        WorldRow::FreeCam => (
+            "Free-Cam",
+            if snap.freecam { "On" } else { "Off" },
+            vm_when,
+            "6-DoF Photo-Studio camera: WASD move, Space/Ctrl up/down, Arrows/mouse look, Q/E roll, R reset.",
+        ),
+        WorldRow::FreeCamSpeed => (
+            "Free-Cam speed",
+            snap.freecam_speed.label(),
+            vm_when,
+            "Base Free-Cam movement speed (hold Shift for 3x fast, Alt for 0.25x slow).",
+        ),
+        WorldRow::FreeCamFov => (
+            "Free-Cam FOV",
+            snap.freecam_fov.label(),
+            vm_when,
+            "Vertical field of view (degrees) for Free-Cam framing (35 telephoto to 95 wide).",
+        ),
+        WorldRow::TakeScreenshot => (
+            "Take screenshot (F12)",
+            "press Enter",
+            "now",
+            "Save a lossless full-resolution PNG to Photos without F9/F10 overlays (auto district tag).",
+        ),
+        WorldRow::TeleportWaypoint => (
+            "Teleport to waypoint",
+            "press Enter",
+            vm_when,
+            "Teleport to your active pause-map waypoint (brings your current vehicle along).",
+        ),
+        WorldRow::LocationPreset => (
+            "Location preset",
+            snap.location.label(),
+            vm_when,
+            "Choose one of 8 verified Leonida spots (Left/Right) and press Enter to teleport.",
+        ),
+        WorldRow::RepairVehicle => (
+            "Repair & clean vehicle",
+            "press Enter",
+            vm_when,
+            "Fully repair damage, engine health, and wash dirt off your current vehicle.",
+        ),
+        WorldRow::ClearWanted => (
+            "Clear wanted level",
+            "press Enter",
+            vm_when,
+            "Immediately clear your active police wanted level (Singleplayer & Co-op).",
+        ),
+    }
+}
+
+fn world_row_effect(row: WorldRow, script_vm_ready: bool) -> (&'static str, Tone) {
+    match row {
+        WorldRow::CleanHud => (
+            "Takes effect immediately. Press F11 anytime in-game to toggle with a 1.5s toast.",
+            Tone::Now,
+        ),
+        WorldRow::TakeScreenshot => (
+            "Saves atomically to Photos with live district tag; F11 + F12 gives a 100% spotless shot.",
+            Tone::Now,
+        ),
+        _ if !script_vm_ready => (
+            "Requires retail GTA VI 1.0.2.1 script VM; Clean HUD & F12 screenshots work on every build.",
+            Tone::Later,
+        ),
+        WorldRow::Weather => (
+            "Purely user-triggered live override in Singleplayer & Co-op (zero idle overhead).",
+            Tone::Now,
+        ),
+        WorldRow::Time => (
+            "Applies via SET_CLOCK_TIME; pairs cleanly with Freeze time and F11 Clean HUD.",
+            Tone::Now,
+        ),
+        WorldRow::FreezeTime => (
+            "Uses retail 1.0.2.1 PAUSE_CLOCK; purely user-triggered with zero overhead when Off.",
+            Tone::Now,
+        ),
+        WorldRow::FreeCam => (
+            "Freezes player ped while flying; toggles Off cleanly and destroys script camera on exit.",
+            Tone::Now,
+        ),
+        WorldRow::FreeCamSpeed => (
+            "Applies live while Free-Cam is active; zero runtime overhead when Free-Cam is Off.",
+            Tone::Now,
+        ),
+        WorldRow::FreeCamFov => (
+            "Applies live via verified retail 1.0.2.1 SET_CAM_FOV (vertical degrees).",
+            Tone::Now,
+        ),
+        WorldRow::TeleportWaypoint => (
+            "Purely user-triggered: streams destination collision safely before landing.",
+            Tone::Now,
+        ),
+        WorldRow::LocationPreset => (
+            "Purely user-triggered: brings your vehicle along and probes safe ground height.",
+            Tone::Now,
+        ),
+        WorldRow::RepairVehicle => (
+            "Purely user-triggered one-shot repair and wash; zero runtime cost when idle.",
+            Tone::Now,
+        ),
+        WorldRow::ClearWanted => (
+            "Purely user-triggered one-shot action via CLEAR_PLAYER_WANTED_LEVEL.",
+            Tone::Now,
         ),
     }
 }
@@ -1322,7 +1479,16 @@ fn show_world(s: &State) {
             let txt = match item {
                 WorldRow::Weather => WorldWeatherOverride::from_index(e).label(),
                 WorldRow::Time => WorldTimeOverride::from_index(e).label(),
-                WorldRow::CleanHud => if e != 0 { "On" } else { "Off" },
+                WorldRow::FreezeTime | WorldRow::CleanHud | WorldRow::FreeCam => {
+                    if e != 0 { "On" } else { "Off" }
+                }
+                WorldRow::FreeCamSpeed => WorldFreeCamSpeed::from_index(e).label(),
+                WorldRow::FreeCamFov => WorldFreeCamFov::from_index(e).label(),
+                WorldRow::LocationPreset => WorldLocationPreset::from_index(e).label(),
+                WorldRow::TakeScreenshot
+                | WorldRow::TeleportWaypoint
+                | WorldRow::RepairVehicle
+                | WorldRow::ClearWanted => value,
             };
             spans.push(span(VALUE_AT, format!("< {txt} >"), Tone::Value));
         } else {
@@ -1333,31 +1499,15 @@ fn show_world(s: &State) {
     }
 
     rows.push(rule());
-    let about_text = world_row_view(WORLD_ROWS[at], &snap).3;
+    let active_row = WORLD_ROWS[at];
+    let about_text = world_row_view(active_row, &snap).3;
     let mut about = wrap(about_text, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
 
-    let (effect_text, effect_tone) = match WORLD_ROWS[at] {
-        WorldRow::Weather | WorldRow::Time if !snap.script_vm_ready => (
-            "Requires retail GTA VI 1.0.2.1 script VM hook; Clean HUD still works on every build.",
-            Tone::Later,
-        ),
-        WorldRow::Weather => (
-            "Takes effect immediately on the elected script thread in Singleplayer and Co-op.",
-            Tone::Now,
-        ),
-        WorldRow::Time => (
-            "Applies live via SET_CLOCK_TIME; select Auto to resume the game's normal clock.",
-            Tone::Now,
-        ),
-        WorldRow::CleanHud => (
-            "Takes effect immediately. Press F11 anytime in-game to toggle with a 1.5s toast.",
-            Tone::Now,
-        ),
-    };
+    let (effect_text, effect_tone) = world_row_effect(active_row, snap.script_vm_ready);
     let mut effect = wrap(effect_text, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {
@@ -1366,19 +1516,24 @@ fn show_world(s: &State) {
 
     let status = s.menu.note.clone().unwrap_or_else(|| {
         format!(
-            "Weather: {} | Time: {} | Clean HUD: {}",
+            "Weather: {} | Time: {} | Cam: {} | HUD: {}",
             snap.weather.label(),
             snap.time.label(),
-            if snap.clean_hud { "On" } else { "Off" }
+            if snap.freecam { "Free" } else { "Game" },
+            if snap.clean_hud { "Clean" } else { "Normal" }
         )
     });
     let status: String = status.chars().take((COLUMNS - 2) as usize).collect();
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+        if active_row == WorldRow::LocationPreset {
+            "Left/Right choose spot   A/Enter teleport   B/Esc cancel"
+        } else {
+            "Left/Right choose   A/Enter set   B/Esc cancel"
+        }
     } else {
-        "Up/Down move  Left/Right tab  Enter change  Esc close  F10 hide"
+        "Up/Down move  Left/Right tab  Enter change/run  Esc close  F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel { columns: COLUMNS, rows });
@@ -2211,23 +2366,53 @@ mod tests {
     #[test]
     fn world_tab_and_f9_location_row_fit_panel_and_dispatch_live() {
         let _lock = TAB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
         use crate::settings::{
-            CoopMenuHooks, CoopMenuSnapshot, WorldMenuHooks, WorldMenuSnapshot,
-            WorldTimeOverride, WorldWeatherOverride, register_coop_menu, register_world_menu,
-            unregister_coop_menu, unregister_world_menu,
+            CoopMenuHooks, CoopMenuSnapshot, WorldFreeCamFov, WorldFreeCamSpeed,
+            WorldLocationPreset, WorldMenuHooks, WorldMenuSnapshot, WorldTimeOverride,
+            WorldWeatherOverride, register_coop_menu, register_world_menu, unregister_coop_menu,
+            unregister_world_menu,
         };
 
         static W_WEATHER: AtomicUsize = AtomicUsize::new(0);
         static W_TIME: AtomicUsize = AtomicUsize::new(0);
+        static W_FREEZE: AtomicBool = AtomicBool::new(false);
         static W_CLEAN_HUD: AtomicBool = AtomicBool::new(false);
+        static W_FREECAM: AtomicBool = AtomicBool::new(false);
+        static W_FREECAM_SPEED: AtomicUsize = AtomicUsize::new(1);
+        static W_FREECAM_FOV: AtomicUsize = AtomicUsize::new(1);
+        static W_SHOT_CALLS: AtomicU32 = AtomicU32::new(0);
+        static W_LOC: AtomicUsize = AtomicUsize::new(0);
+        static W_WP_CALLS: AtomicU32 = AtomicU32::new(0);
+        static W_LOC_CALLS: AtomicU32 = AtomicU32::new(0);
+        static W_REPAIR_CALLS: AtomicU32 = AtomicU32::new(0);
+        static W_WANTED_CALLS: AtomicU32 = AtomicU32::new(0);
+
+        W_WEATHER.store(0, Ordering::Relaxed);
+        W_TIME.store(0, Ordering::Relaxed);
+        W_FREEZE.store(false, Ordering::Relaxed);
+        W_CLEAN_HUD.store(false, Ordering::Relaxed);
+        W_FREECAM.store(false, Ordering::Relaxed);
+        W_FREECAM_SPEED.store(WorldFreeCamSpeed::Normal as usize, Ordering::Relaxed);
+        W_FREECAM_FOV.store(WorldFreeCamFov::Fov50 as usize, Ordering::Relaxed);
+        W_SHOT_CALLS.store(0, Ordering::Relaxed);
+        W_LOC.store(0, Ordering::Relaxed);
+        W_WP_CALLS.store(0, Ordering::Relaxed);
+        W_LOC_CALLS.store(0, Ordering::Relaxed);
+        W_REPAIR_CALLS.store(0, Ordering::Relaxed);
+        W_WANTED_CALLS.store(0, Ordering::Relaxed);
 
         fn mock_world_snap() -> WorldMenuSnapshot {
             WorldMenuSnapshot {
-                status_line: "Live world overrides (Singleplayer & Co-op)".into(),
+                status_line: "Photo-Studio & World | HUD: F11 | Shot: F12".into(),
                 weather: WorldWeatherOverride::from_index(W_WEATHER.load(Ordering::Relaxed)),
                 time: WorldTimeOverride::from_index(W_TIME.load(Ordering::Relaxed)),
+                freeze_time: W_FREEZE.load(Ordering::Relaxed),
                 clean_hud: W_CLEAN_HUD.load(Ordering::Relaxed),
+                freecam: W_FREECAM.load(Ordering::Relaxed),
+                freecam_speed: WorldFreeCamSpeed::from_index(W_FREECAM_SPEED.load(Ordering::Relaxed)),
+                freecam_fov: WorldFreeCamFov::from_index(W_FREECAM_FOV.load(Ordering::Relaxed)),
+                location: WorldLocationPreset::from_index(W_LOC.load(Ordering::Relaxed)),
                 script_vm_ready: true,
             }
         }
@@ -2239,9 +2424,46 @@ mod tests {
             W_TIME.store(t as usize, Ordering::Relaxed);
             format!("Time -> {}", t.label())
         }
+        fn mock_set_freeze_time(on: bool) -> String {
+            W_FREEZE.store(on, Ordering::Relaxed);
+            format!("Freeze time -> {}", if on { "On" } else { "Off" })
+        }
         fn mock_set_clean_hud(on: bool) -> String {
             W_CLEAN_HUD.store(on, Ordering::Relaxed);
             format!("Clean HUD -> {}", if on { "On" } else { "Off" })
+        }
+        fn mock_set_freecam(on: bool) -> String {
+            W_FREECAM.store(on, Ordering::Relaxed);
+            format!("Free-Cam -> {}", if on { "On" } else { "Off" })
+        }
+        fn mock_set_freecam_speed(speed: WorldFreeCamSpeed) -> String {
+            W_FREECAM_SPEED.store(speed as usize, Ordering::Relaxed);
+            format!("Free-Cam speed -> {}", speed.label())
+        }
+        fn mock_set_freecam_fov(fov: WorldFreeCamFov) -> String {
+            W_FREECAM_FOV.store(fov as usize, Ordering::Relaxed);
+            format!("Free-Cam FOV -> {}", fov.label())
+        }
+        fn mock_take_screenshot() -> String {
+            W_SHOT_CALLS.fetch_add(1, Ordering::Relaxed);
+            "Capturing lossless PNG screenshot (F12)...".into()
+        }
+        fn mock_tp_waypoint() -> String {
+            W_WP_CALLS.fetch_add(1, Ordering::Relaxed);
+            "Teleporting to waypoint...".into()
+        }
+        fn mock_tp_location(loc: WorldLocationPreset) -> String {
+            W_LOC.store(loc as usize, Ordering::Relaxed);
+            W_LOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            format!("Teleporting: {}", loc.label())
+        }
+        fn mock_repair() -> String {
+            W_REPAIR_CALLS.fetch_add(1, Ordering::Relaxed);
+            "Repairing vehicle...".into()
+        }
+        fn mock_clear_wanted() -> String {
+            W_WANTED_CALLS.fetch_add(1, Ordering::Relaxed);
+            "Clearing wanted level...".into()
         }
         fn dummy_coop_snap() -> CoopMenuSnapshot {
             CoopMenuSnapshot {
@@ -2257,7 +2479,16 @@ mod tests {
             snapshot: mock_world_snap,
             set_weather: mock_set_weather,
             set_time: mock_set_time,
+            set_freeze_time: mock_set_freeze_time,
             set_clean_hud: mock_set_clean_hud,
+            set_freecam: mock_set_freecam,
+            set_freecam_speed: mock_set_freecam_speed,
+            set_freecam_fov: mock_set_freecam_fov,
+            take_screenshot: mock_take_screenshot,
+            teleport_waypoint: mock_tp_waypoint,
+            teleport_location: mock_tp_location,
+            repair_vehicle: mock_repair,
+            clear_wanted: mock_clear_wanted,
         });
         register_coop_menu(CoopMenuHooks {
             snapshot: dummy_coop_snap,
@@ -2279,33 +2510,122 @@ mod tests {
             assert!(usize::from(sp.column) + sp.text.chars().count() <= usize::from(COLUMNS));
         }
 
+        assert_eq!(WORLD_ROWS.len(), 12);
+        assert!(WORLD_ROWS.len() <= VISIBLE, "World + Photo-Studio rows should fit without scrolling");
         let snap = mock_world_snap();
         for item in WORLD_ROWS {
-            let (label, _, _, about_text) = world_row_view(item, &snap);
-            assert!(label.chars().count() < usize::from(VALUE_AT - LABEL_AT));
-            assert!(wrap(about_text, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
+            let (label, value, _, about_text) = world_row_view(item, &snap);
+            assert!(label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{item:?}");
+            assert!(value.chars().count() < usize::from(WHEN_AT - VALUE_AT), "{item:?}");
+            assert!(wrap(about_text, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS, "{item:?}");
+            for ready in [true, false] {
+                let (effect_text, _) = world_row_effect(item, ready);
+                assert!(wrap(effect_text, (COLUMNS - 2) as usize).len() <= EFFECT_ROWS, "{item:?} ready={ready}");
+            }
+        }
+        // Every preset label inside "< ... >" must fit between VALUE_AT and WHEN_AT.
+        for loc in WorldLocationPreset::ALL {
+            let edit_text = format!("< {} >", loc.label());
+            assert!(
+                usize::from(VALUE_AT) + edit_text.chars().count() < usize::from(WHEN_AT),
+                "location edit text {edit_text:?} overflows WHEN_AT"
+            );
+        }
+        for speed in WorldFreeCamSpeed::ALL {
+            let edit_text = format!("< {} >", speed.label());
+            assert!(usize::from(VALUE_AT) + edit_text.chars().count() < usize::from(WHEN_AT));
+        }
+        for fov in WorldFreeCamFov::ALL {
+            let edit_text = format!("< {} >", fov.label());
+            assert!(usize::from(VALUE_AT) + edit_text.chars().count() < usize::from(WHEN_AT));
         }
 
-        // Exercise interactive World tab controls: Weather -> Sunny, Time -> Dawn, Clean HUD -> On.
+        // Exercise interactive World + Photo-Studio controls across all 12 rows!
         let world_idx = tabs.iter().position(|&t| t == Tab::World).unwrap();
         let mut s = open_menu();
         s.menu.page = world_idx;
+
+        // 1. Weather -> Sunny
         act_on(&mut s, CONFIRM);
         act_on(&mut s, RIGHT);
         act_on(&mut s, CONFIRM);
         assert_eq!(W_WEATHER.load(Ordering::Relaxed), WorldWeatherOverride::Sunny as usize);
 
+        // 2. Time -> Dawn
         act_on(&mut s, DOWN);
         act_on(&mut s, CONFIRM);
         act_on(&mut s, RIGHT);
         act_on(&mut s, CONFIRM);
         assert_eq!(W_TIME.load(Ordering::Relaxed), WorldTimeOverride::Dawn as usize);
 
+        // 3. Freeze time -> On
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert!(W_FREEZE.load(Ordering::Relaxed));
+
+        // 4. Clean HUD -> On
         act_on(&mut s, DOWN);
         act_on(&mut s, CONFIRM);
         act_on(&mut s, RIGHT);
         act_on(&mut s, CONFIRM);
         assert!(W_CLEAN_HUD.load(Ordering::Relaxed));
+
+        // 5. Free-Cam -> On
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert!(W_FREECAM.load(Ordering::Relaxed));
+
+        // 6. Free-Cam speed -> 2.0x (Fast)
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(W_FREECAM_SPEED.load(Ordering::Relaxed), WorldFreeCamSpeed::Fast as usize);
+
+        // 7. Free-Cam FOV -> 65
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(W_FREECAM_FOV.load(Ordering::Relaxed), WorldFreeCamFov::Fov65 as usize);
+
+        // 8. Take screenshot (F12) (immediate one-shot action)
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(W_SHOT_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(s.menu.note.as_deref(), Some("Capturing lossless PNG screenshot (F12)..."));
+
+        // 9. Teleport to waypoint (immediate one-shot action)
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(W_WP_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(s.menu.note.as_deref(), Some("Teleporting to waypoint..."));
+
+        // 10. Location preset (selector -> Downtown Vice City -> Enter teleports)
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(W_LOC.load(Ordering::Relaxed), WorldLocationPreset::DowntownViceCity as usize);
+        assert_eq!(W_LOC_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(s.menu.note.as_deref(), Some("Teleporting: Downtown Vice City"));
+
+        // 11. Repair & clean vehicle (immediate one-shot action)
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(W_REPAIR_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(s.menu.note.as_deref(), Some("Repairing vehicle..."));
+
+        // 12. Clear wanted level (immediate one-shot action)
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(W_WANTED_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(s.menu.note.as_deref(), Some("Clearing wanted level..."));
 
         // Exercise Picture -> F9 location row (off -> district -> coords) + persistence!
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();

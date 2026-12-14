@@ -9,10 +9,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zip::ZipArchive;
 
-use crate::config::Config;
+use crate::{config::Config, settings::atomic_write};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,7 +23,59 @@ pub struct ModList {
     pub vise: Option<Vise>,
     pub no_mods: bool,
     pub warnings: Vec<String>,
+    pub conflicts: Vec<ModConflict>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModConflict {
+    pub file_name: String,
+    pub kind: String,
+    pub locations: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModInstallReport {
+    pub installed: Vec<String>,
+    pub overwritten: Vec<String>,
+    pub skipped: Vec<String>,
+    pub target_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModProfile {
+    pub id: String,
+    pub name: String,
+    pub builtin: bool,
+    pub disable_native_mods: bool,
+    pub vise_enabled: bool,
+    pub disabled_mods: Vec<String>,
+    pub disabled_vise_plugins: Vec<String>,
+    pub disabled_vise_scripts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModProfileApplyResult {
+    pub profile_name: String,
+    pub disable_native_mods: bool,
+    pub changed_count: usize,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct StoredModProfiles {
+    profiles: Vec<ModProfile>,
+}
+
+pub const VANILLA_PROFILE_ID: &str = "vanilla";
+pub const COOP_SAFE_PROFILE_ID: &str = "coop-safe";
+const MAX_MOD_PROFILE_NAME_CHARS: usize = 64;
+const MAX_MOD_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_MOD_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_MOD_ARCHIVE_ENTRIES: usize = 512;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -673,13 +726,117 @@ pub fn list(config: &Config) -> ModList {
     } else {
         None
     };
+    let conflicts = collect_conflicts(&mods, vise.as_ref());
     ModList {
         folders,
         mods,
         vise,
         warnings,
+        conflicts,
         no_mods: env::var("LARP_NO_MODS").is_ok_and(|s| s.trim() == "1"),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConflictSource {
+    Native,
+    VisePlugin,
+    ViseScript,
+}
+
+struct ConflictEntry {
+    name: String,
+    source: ConflictSource,
+    enabled: bool,
+    same_folder_conflict: bool,
+    location: String,
+}
+
+fn collect_conflicts(mods: &[ModEntry], vise: Option<&Vise>) -> Vec<ModConflict> {
+    let mut grouped: HashMap<String, Vec<ConflictEntry>> = HashMap::new();
+    for entry in mods {
+        grouped
+            .entry(entry.name.to_ascii_lowercase())
+            .or_default()
+            .push(ConflictEntry {
+                name: entry.name.clone(),
+                source: ConflictSource::Native,
+                enabled: entry.enabled,
+                same_folder_conflict: entry.conflict,
+                location: entry.path.display().to_string(),
+            });
+    }
+    if let Some(vise) = vise {
+        for plugin in &vise.plugins {
+            grouped
+                .entry(plugin.name.to_ascii_lowercase())
+                .or_default()
+                .push(ConflictEntry {
+                    name: plugin.name.clone(),
+                    source: ConflictSource::VisePlugin,
+                    enabled: plugin.enabled,
+                    same_folder_conflict: plugin.conflict,
+                    location: plugin.path.display().to_string(),
+                });
+        }
+        for script in &vise.scripts {
+            grouped
+                .entry(script.name.to_ascii_lowercase())
+                .or_default()
+                .push(ConflictEntry {
+                    name: script.name.clone(),
+                    source: ConflictSource::ViseScript,
+                    enabled: script.enabled,
+                    same_folder_conflict: script.conflict,
+                    location: script.path.display().to_string(),
+                });
+        }
+    }
+
+    let mut conflicts = Vec::new();
+    for entries in grouped.into_values() {
+        let enabled_count = entries.iter().filter(|e| e.enabled).count();
+        let active: Vec<&ConflictEntry> = entries
+            .iter()
+            .filter(|e| e.same_folder_conflict || (enabled_count >= 2 && e.enabled))
+            .collect();
+        if active.len() < 2 {
+            continue;
+        }
+        let has_native = active.iter().any(|e| e.source == ConflictSource::Native);
+        let has_vise_plugin = active
+            .iter()
+            .any(|e| e.source == ConflictSource::VisePlugin);
+        let has_vise_script = active
+            .iter()
+            .any(|e| e.source == ConflictSource::ViseScript);
+        let kind = match (has_native, has_vise_plugin, has_vise_script) {
+            (true, true, _) => "native+vise",
+            (true, false, _) => "native",
+            (false, true, _) => "vise-plugin",
+            (false, false, true) => "vise-script",
+            (false, false, false) => continue,
+        };
+        let mut seen_locs = HashSet::new();
+        let mut locations = Vec::new();
+        for item in &active {
+            if seen_locs.insert(item.location.to_ascii_lowercase()) {
+                locations.push(item.location.clone());
+            }
+        }
+        conflicts.push(ModConflict {
+            file_name: active[0].name.clone(),
+            kind: kind.into(),
+            locations,
+        });
+    }
+    conflicts.sort_by(|a, b| {
+        a.file_name
+            .to_ascii_lowercase()
+            .cmp(&b.file_name.to_ascii_lowercase())
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
+    conflicts
 }
 
 fn create_dir(dir: &Path) -> Result<()> {
@@ -850,6 +1007,581 @@ pub fn set_vise_item_enabled(config: &Config, kind: &str, name: &str, enabled: b
         disabled.join(name)
     };
     move_file(&item.path, &target)
+}
+
+fn is_dangerous_executable(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "exe"
+                    | "bat"
+                    | "cmd"
+                    | "ps1"
+                    | "vbs"
+                    | "vbe"
+                    | "msi"
+                    | "msp"
+                    | "com"
+                    | "scr"
+                    | "pif"
+                    | "reg"
+                    | "wsf"
+                    | "wsh"
+                    | "hta"
+                    | "lnk"
+            )
+        })
+}
+
+fn validate_zip_entry_path(raw: &str, enclosed_ok: bool) -> Result<Vec<&str>> {
+    ensure!(
+        !raw.is_empty() && !raw.contains('\0'),
+        "ZIP archive contains an invalid entry name"
+    );
+    ensure!(
+        !raw.starts_with(['/', '\\']),
+        "ZIP archive contains an absolute path: {raw}"
+    );
+    ensure!(
+        !raw.contains(':'),
+        "ZIP archive contains an unsafe path: {raw}"
+    );
+    let mut parts = Vec::new();
+    for segment in raw.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        ensure!(
+            segment != "..",
+            "ZIP archive contains path traversal: {raw}"
+        );
+        ensure!(
+            safe_name(segment),
+            "ZIP archive contains an unsafe path component: {raw}"
+        );
+        parts.push(segment);
+    }
+    ensure!(enclosed_ok, "ZIP archive contains an unsafe path: {raw}");
+    Ok(parts)
+}
+
+fn zip_has_dir_segment(components: &[&str], target: &str) -> bool {
+    components
+        .get(..components.len().saturating_sub(1))
+        .is_some_and(|parents| parents.iter().any(|seg| seg.eq_ignore_ascii_case(target)))
+}
+
+fn resolve_install_target(config: &Config) -> Result<PathBuf> {
+    if let Some(extra) = extra_dir(config)? {
+        return Ok(extra);
+    }
+    let dir = runner(config)?.join("mods");
+    check_dir(&dir)?;
+    Ok(dir)
+}
+
+struct StagedModFile {
+    dest_dir: PathBuf,
+    file_name: String,
+    bytes: Vec<u8>,
+}
+
+/// Safely installs mod files (`.asi`, `.dll`, VISE `.luau`, or `.zip` archives)
+/// into the active mods directory (and VISE `plugins/` or `scripts/` when VISE is
+/// installed). Strictly rejects dangerous executables, runtime files, symlinks,
+/// and ZIP path traversal before writing any files to disk.
+pub fn install_mod_files(config: &Config, sources: &[PathBuf]) -> Result<ModInstallReport> {
+    ensure!(
+        !sources.is_empty(),
+        "Select at least one mod file or .zip archive to install."
+    );
+    let target_dir = resolve_install_target(config)?;
+    let vise_cfg = vise_root(config)
+        .ok()
+        .flatten()
+        .and_then(|dir| vise_config(dir).ok());
+
+    let mut staged: Vec<StagedModFile> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut planned: HashSet<(PathBuf, String)> = HashSet::new();
+
+    for source in sources {
+        let meta = metadata(source)?
+            .with_context(|| format!("Source file not found: {}", source.display()))?;
+        ensure!(
+            meta.is_file(),
+            "Only files and .zip archives can be installed: {}",
+            source.display()
+        );
+        let file_name = source
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Invalid source file name")?;
+        ensure!(safe_name(file_name), "Unsafe file name: {file_name}");
+        ensure!(
+            !is_dangerous_executable(file_name),
+            "Refusing to install disallowed executable file: {file_name}"
+        );
+        ensure!(
+            !runtime_file(file_name),
+            "Refusing to install runtime or system file: {file_name}"
+        );
+
+        if ext_is(file_name, "zip") {
+            ensure!(
+                meta.len() <= MAX_MOD_ARCHIVE_BYTES,
+                "ZIP archive exceeds size limit: {file_name}"
+            );
+            let file = fs::File::open(source)
+                .with_context(|| format!("Opening {}", source.display()))?;
+            let mut archive = ZipArchive::new(file)
+                .with_context(|| format!("Reading ZIP archive: {file_name}"))?;
+            ensure!(
+                archive.len() <= MAX_MOD_ARCHIVE_ENTRIES,
+                "ZIP archive contains too many entries ({})",
+                archive.len()
+            );
+            let mut remaining = MAX_MOD_ARCHIVE_BYTES;
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).context("Reading ZIP entry")?;
+                let raw_name = entry.name().to_owned();
+                let is_unix_symlink = entry
+                    .unix_mode()
+                    .is_some_and(|mode| (mode & 0o170000) == 0o120000);
+                ensure!(
+                    !entry.is_symlink() && !is_unix_symlink,
+                    "ZIP archive contains a symbolic link: {raw_name}"
+                );
+                let parts = validate_zip_entry_path(&raw_name, entry.enclosed_name().is_some())?;
+                if entry.is_dir() {
+                    continue;
+                }
+                let entry_file_name = *parts
+                    .last()
+                    .with_context(|| format!("Invalid ZIP entry path: {raw_name}"))?;
+                ensure!(
+                    !is_dangerous_executable(entry_file_name),
+                    "ZIP archive contains a disallowed executable file: {entry_file_name}"
+                );
+                ensure!(
+                    !runtime_file(entry_file_name),
+                    "ZIP archive contains a disallowed runtime file: {entry_file_name}"
+                );
+                if parts.iter().any(|p| p.eq_ignore_ascii_case("__MACOSX"))
+                    || entry_file_name.starts_with("._")
+                {
+                    skipped.push(raw_name);
+                    continue;
+                }
+                let dest_dir = if ext_is(entry_file_name, "luau") {
+                    if let Some(ref vc) = vise_cfg {
+                        vc.scripts.clone()
+                    } else {
+                        skipped.push(raw_name);
+                        continue;
+                    }
+                } else if ext_is(entry_file_name, "asi") {
+                    if let Some(ref vc) = vise_cfg
+                        && zip_has_dir_segment(&parts, "plugins")
+                    {
+                        vc.plugins.clone()
+                    } else {
+                        target_dir.clone()
+                    }
+                } else if ext_is(entry_file_name, "dll") {
+                    target_dir.clone()
+                } else {
+                    skipped.push(raw_name);
+                    continue;
+                };
+
+                let cap = MAX_MOD_FILE_BYTES.min(remaining);
+                ensure!(
+                    entry.size() <= cap,
+                    "ZIP entry exceeds size limit: {raw_name}"
+                );
+                let mut bytes = Vec::with_capacity(entry.size().min(cap) as usize);
+                entry
+                    .by_ref()
+                    .take(cap + 1)
+                    .read_to_end(&mut bytes)
+                    .with_context(|| format!("Extracting {raw_name}"))?;
+                ensure!(
+                    bytes.len() as u64 <= cap,
+                    "ZIP entry exceeded size limit: {raw_name}"
+                );
+                remaining -= bytes.len() as u64;
+
+                let key = (dest_dir.clone(), entry_file_name.to_ascii_lowercase());
+                ensure!(
+                    planned.insert(key),
+                    "Duplicate mod file in selection: {entry_file_name}"
+                );
+                staged.push(StagedModFile {
+                    dest_dir,
+                    file_name: entry_file_name.to_owned(),
+                    bytes,
+                });
+            }
+            continue;
+        }
+
+        let dest_dir = if native_kind(file_name).is_some() {
+            target_dir.clone()
+        } else if ext_is(file_name, "luau") {
+            if let Some(ref vc) = vise_cfg {
+                vc.scripts.clone()
+            } else {
+                skipped.push(file_name.to_owned());
+                continue;
+            }
+        } else {
+            skipped.push(file_name.to_owned());
+            continue;
+        };
+
+        let dest_candidate = dest_dir.join(file_name);
+        if dest_candidate.exists()
+            && let (Ok(src_canon), Ok(dst_canon)) =
+                (source.canonicalize(), dest_candidate.canonicalize())
+            && src_canon == dst_canon
+        {
+            skipped.push(file_name.to_owned());
+            continue;
+        }
+
+        let bytes = read_optional(source, MAX_MOD_FILE_BYTES)?
+            .with_context(|| format!("Source file not found: {}", source.display()))?;
+        let key = (dest_dir.clone(), file_name.to_ascii_lowercase());
+        ensure!(
+            planned.insert(key),
+            "Duplicate mod file in selection: {file_name}"
+        );
+        staged.push(StagedModFile {
+            dest_dir,
+            file_name: file_name.to_owned(),
+            bytes,
+        });
+    }
+
+    let mut installed = Vec::new();
+    let mut overwritten = Vec::new();
+    for item in staged {
+        create_dir(&item.dest_dir)?;
+        let dest = item.dest_dir.join(&item.file_name);
+        let existed = match metadata(&dest)? {
+            Some(meta) => {
+                ensure!(
+                    meta.is_file(),
+                    "Cannot overwrite non-file destination: {}",
+                    dest.display()
+                );
+                true
+            }
+            None => false,
+        };
+        atomic_write(&dest, &item.bytes)?;
+        if existed {
+            overwritten.push(item.file_name);
+        } else {
+            installed.push(item.file_name);
+        }
+    }
+
+    Ok(ModInstallReport {
+        installed,
+        overwritten,
+        skipped,
+        target_dir,
+    })
+}
+
+fn builtin_mod_profiles() -> Vec<ModProfile> {
+    vec![
+        ModProfile {
+            id: VANILLA_PROFILE_ID.into(),
+            name: "Vanilla — All Mods Off".into(),
+            builtin: true,
+            disable_native_mods: true,
+            vise_enabled: false,
+            disabled_mods: Vec::new(),
+            disabled_vise_plugins: Vec::new(),
+            disabled_vise_scripts: Vec::new(),
+        },
+        ModProfile {
+            id: COOP_SAFE_PROFILE_ID.into(),
+            name: "Co-op Safe".into(),
+            builtin: true,
+            disable_native_mods: true,
+            vise_enabled: false,
+            disabled_mods: Vec::new(),
+            disabled_vise_plugins: Vec::new(),
+            disabled_vise_scripts: Vec::new(),
+        },
+    ]
+}
+
+fn is_builtin_mod_profile(id: &str) -> bool {
+    matches!(id, VANILLA_PROFILE_ID | COOP_SAFE_PROFILE_ID)
+}
+
+fn mod_profiles_path(base: &Path) -> PathBuf {
+    base.join("mod-profiles.json")
+}
+
+fn load_custom_mod_profiles(base: &Path) -> Result<Vec<ModProfile>> {
+    let path = mod_profiles_path(base);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| format!("Reading {}", path.display())),
+    };
+    let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let stored: StoredModProfiles =
+        serde_json::from_slice(json).with_context(|| format!("Parsing {}", path.display()))?;
+    Ok(stored
+        .profiles
+        .into_iter()
+        .filter(|p| {
+            !p.builtin
+                && !is_builtin_mod_profile(&p.id)
+                && !p.id.trim().is_empty()
+                && !p.name.trim().is_empty()
+        })
+        .collect())
+}
+
+fn save_custom_mod_profiles(base: &Path, custom: &[ModProfile]) -> Result<()> {
+    let payload = StoredModProfiles {
+        profiles: custom.to_vec(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&payload)?;
+    bytes.push(b'\n');
+    atomic_write(&mod_profiles_path(base), &bytes)
+}
+
+fn validate_mod_profile_name(raw: &str) -> Result<String> {
+    let name = raw.trim();
+    ensure!(!name.is_empty(), "Enter a mod profile name.");
+    ensure!(
+        name.chars().count() <= MAX_MOD_PROFILE_NAME_CHARS,
+        "Mod profile name must be at most {MAX_MOD_PROFILE_NAME_CHARS} characters."
+    );
+    ensure!(
+        !name.chars().any(char::is_control),
+        "Mod profile name contains invalid control characters."
+    );
+    Ok(name.to_owned())
+}
+
+fn make_unique_mod_profile_id(name: &str, existing: &[ModProfile]) -> String {
+    let mut slug: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while slug.contains("--") {
+        slug = slug.replace("--", "-");
+    }
+    let slug = slug.trim_matches('-');
+    let base = if slug.is_empty() {
+        "custom".to_owned()
+    } else {
+        format!("custom-{slug}")
+    };
+    let mut candidate = base.clone();
+    let mut suffix = 2usize;
+    while existing.iter().any(|p| p.id == candidate) || is_builtin_mod_profile(&candidate) {
+        candidate = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    candidate
+}
+
+fn sorted_unique_names(iter: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for name in iter {
+        if seen.insert(name.to_ascii_lowercase()) {
+            out.push(name);
+        }
+    }
+    out.sort_by_key(|s| s.to_ascii_lowercase());
+    out
+}
+
+pub fn list_mod_profiles(base: &Path) -> Vec<ModProfile> {
+    let mut all = builtin_mod_profiles();
+    if let Ok(custom) = load_custom_mod_profiles(base) {
+        all.extend(custom);
+    }
+    all
+}
+
+pub fn save_mod_profile(base: &Path, config: &Config, name: &str) -> Result<Vec<ModProfile>> {
+    let name = validate_mod_profile_name(name)?;
+    let mut custom = load_custom_mod_profiles(base)?;
+    let builtins = builtin_mod_profiles();
+    ensure!(
+        !builtins
+            .iter()
+            .chain(custom.iter())
+            .any(|p| p.name.eq_ignore_ascii_case(&name)),
+        "A mod profile named '{name}' already exists."
+    );
+    let mut existing = builtins;
+    existing.extend(custom.iter().cloned());
+    let id = make_unique_mod_profile_id(&name, &existing);
+
+    let current = list(config);
+    let disabled_mods = sorted_unique_names(
+        current
+            .mods
+            .iter()
+            .filter(|m| !m.enabled)
+            .map(|m| m.name.clone()),
+    );
+    let (vise_enabled, disabled_vise_plugins, disabled_vise_scripts) = match current.vise {
+        Some(ref vise) => (
+            vise.enabled,
+            sorted_unique_names(
+                vise.plugins
+                    .iter()
+                    .filter(|p| !p.enabled)
+                    .map(|p| p.name.clone()),
+            ),
+            sorted_unique_names(
+                vise.scripts
+                    .iter()
+                    .filter(|s| !s.enabled)
+                    .map(|s| s.name.clone()),
+            ),
+        ),
+        None => (false, Vec::new(), Vec::new()),
+    };
+
+    custom.push(ModProfile {
+        id,
+        name,
+        builtin: false,
+        disable_native_mods: config.launch.disable_native_mods,
+        vise_enabled,
+        disabled_mods,
+        disabled_vise_plugins,
+        disabled_vise_scripts,
+    });
+    save_custom_mod_profiles(base, &custom)?;
+    Ok(list_mod_profiles(base))
+}
+
+pub fn apply_mod_profile(
+    base: &Path,
+    config: &mut Config,
+    id: &str,
+) -> Result<ModProfileApplyResult> {
+    let profile = list_mod_profiles(base)
+        .into_iter()
+        .find(|p| p.id == id)
+        .with_context(|| format!("Mod profile '{id}' was not found."))?;
+
+    let mut changed_count = 0usize;
+    if config.launch.disable_native_mods != profile.disable_native_mods {
+        config.launch.disable_native_mods = profile.disable_native_mods;
+        changed_count += 1;
+    }
+
+    let current = list(config);
+    if profile.builtin {
+        if let Some(vise) = current.vise
+            && vise.can_toggle
+            && vise.enabled != profile.vise_enabled
+        {
+            set_vise_enabled(config, profile.vise_enabled)?;
+            changed_count += 1;
+        }
+    } else {
+        let disabled_mods: HashSet<String> = profile
+            .disabled_mods
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        for entry in &current.mods {
+            if entry.conflict {
+                continue;
+            }
+            let want_enabled = !disabled_mods.contains(&entry.name.to_ascii_lowercase());
+            if entry.enabled != want_enabled {
+                set_enabled(config, &entry.path, want_enabled)?;
+                changed_count += 1;
+            }
+        }
+        if let Some(vise) = current.vise {
+            if vise.can_toggle && vise.enabled != profile.vise_enabled {
+                set_vise_enabled(config, profile.vise_enabled)?;
+                changed_count += 1;
+            }
+            let disabled_plugins: HashSet<String> = profile
+                .disabled_vise_plugins
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            for plugin in &vise.plugins {
+                if plugin.conflict {
+                    continue;
+                }
+                let want_enabled = !disabled_plugins.contains(&plugin.name.to_ascii_lowercase());
+                if plugin.enabled != want_enabled {
+                    set_vise_item_enabled(config, "plugin", &plugin.name, want_enabled)?;
+                    changed_count += 1;
+                }
+            }
+            let disabled_scripts: HashSet<String> = profile
+                .disabled_vise_scripts
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            for script in &vise.scripts {
+                if script.conflict {
+                    continue;
+                }
+                let want_enabled = !disabled_scripts.contains(&script.name.to_ascii_lowercase());
+                if script.enabled != want_enabled {
+                    set_vise_item_enabled(config, "script", &script.name, want_enabled)?;
+                    changed_count += 1;
+                }
+            }
+        }
+    }
+
+    Ok(ModProfileApplyResult {
+        profile_name: profile.name,
+        disable_native_mods: config.launch.disable_native_mods,
+        changed_count,
+    })
+}
+
+pub fn delete_mod_profile(base: &Path, id: &str) -> Result<Vec<ModProfile>> {
+    ensure!(
+        !is_builtin_mod_profile(id),
+        "Built-in mod profiles cannot be deleted."
+    );
+    let mut custom = load_custom_mod_profiles(base)?;
+    let before = custom.len();
+    custom.retain(|p| p.id != id);
+    ensure!(
+        custom.len() < before,
+        "Mod profile '{id}' was not found."
+    );
+    save_custom_mod_profiles(base, &custom)?;
+    Ok(list_mod_profiles(base))
 }
 
 #[cfg(test)]
@@ -1230,6 +1962,343 @@ mod tests {
         assert!(open_target(c, "scripts").is_err());
         assert!(!outside.join("nested").exists());
         assert_eq!(fs::read(&file)?, b"keep");
+        Ok(())
+    }
+
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) -> Result<()> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let file = fs::File::create(path)?;
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        for (name, data) in entries {
+            writer.start_file(*name, opts)?;
+            writer.write_all(data)?;
+        }
+        writer.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn install_asi_dll_and_zip_routes_native_and_vise_and_tracks_overwrites() -> Result<()> {
+        let mut f = Fixture::new();
+        f.config.paths.mods_dir.clear();
+        let staging = f._temp.path().join("incoming");
+        fs::create_dir(&staging)?;
+
+        // 1. Direct .asi and .dll install creates default <runner>/mods safely, skips .txt.
+        let direct_asi = staging.join("BetterHud.asi");
+        let direct_dll = staging.join("ExtraLib.dll");
+        let direct_txt = staging.join("notes.txt");
+        fs::write(&direct_asi, b"hud-v1")?;
+        fs::write(&direct_dll, b"lib-v1")?;
+        fs::write(&direct_txt, b"readme")?;
+
+        let report = install_mod_files(&f.config, &[direct_asi.clone(), direct_dll, direct_txt])?;
+        let default_mods = f.root.join("mods");
+        assert_eq!(report.target_dir, default_mods);
+        assert_eq!(report.installed, vec!["BetterHud.asi", "ExtraLib.dll"]);
+        assert!(report.overwritten.is_empty());
+        assert_eq!(report.skipped, vec!["notes.txt"]);
+        assert_eq!(fs::read(default_mods.join("BetterHud.asi"))?, b"hud-v1");
+        assert_eq!(fs::read(default_mods.join("ExtraLib.dll"))?, b"lib-v1");
+
+        // 2. Re-installing BetterHud.asi reports overwritten, and installing from target skips itself.
+        fs::write(&direct_asi, b"hud-v2")?;
+        let overwrite = install_mod_files(
+            &f.config,
+            &[direct_asi, default_mods.join("ExtraLib.dll")],
+        )?;
+        assert!(overwrite.installed.is_empty());
+        assert_eq!(overwrite.overwritten, vec!["BetterHud.asi"]);
+        assert_eq!(overwrite.skipped, vec!["ExtraLib.dll"]);
+        assert_eq!(fs::read(default_mods.join("BetterHud.asi"))?, b"hud-v2");
+
+        // 3. ZIP extraction BEFORE VISE is installed: plugins/*.asi falls back to native mods, .luau is skipped.
+        let pre_vise_zip = staging.join("pre-vise.zip");
+        write_test_zip(
+            &pre_vise_zip,
+            &[
+                ("plugins/Fallback.asi", b"fallback"),
+                ("scripts/ignored_without_vise.luau", b"return 1"),
+            ],
+        )?;
+        let pre_vise_report = install_mod_files(&f.config, &[pre_vise_zip])?;
+        assert_eq!(pre_vise_report.installed, vec!["Fallback.asi"]);
+        assert_eq!(
+            pre_vise_report.skipped,
+            vec!["scripts/ignored_without_vise.luau"]
+        );
+        assert_eq!(fs::read(default_mods.join("Fallback.asi"))?, b"fallback");
+
+        // 4. ZIP extraction with VISE installed routes plugins/ and scripts/ cleanly.
+        f.install_vise();
+        let zip_path = staging.join("bundle.zip");
+        write_test_zip(
+            &zip_path,
+            &[
+                ("MyPack/NativeCore.dll", b"core"),
+                ("MyPack/plugins/ViseTool.asi", b"vplugin"),
+                ("MyPack/scripts/hello.luau", b"print('hi')"),
+                ("MyPack/README.md", b"docs"),
+                ("__MACOSX/MyPack/._NativeCore.dll", b"mac"),
+            ],
+        )?;
+        let zip_report = install_mod_files(&f.config, &[zip_path])?;
+        assert_eq!(
+            zip_report.installed,
+            vec!["NativeCore.dll", "ViseTool.asi", "hello.luau"]
+        );
+        assert!(zip_report.overwritten.is_empty());
+        assert_eq!(zip_report.skipped.len(), 2);
+        assert_eq!(fs::read(default_mods.join("NativeCore.dll"))?, b"core");
+        assert_eq!(
+            fs::read(f.root.join("plugins").join("ViseTool.asi"))?,
+            b"vplugin"
+        );
+        assert_eq!(
+            fs::read(f.root.join("scripts").join("hello.luau"))?,
+            b"print('hi')"
+        );
+
+        let json = serde_json::to_value(&zip_report)?;
+        assert!(json["targetDir"].is_string());
+        assert!(json["installed"].is_array());
+        assert!(json["overwritten"].is_array());
+        assert!(json["skipped"].is_array());
+        Ok(())
+    }
+
+    #[test]
+    fn install_rejects_dangerous_executables_runtime_files_traversal_and_symlinks() -> Result<()> {
+        let f = Fixture::new();
+        let staging = f._temp.path().join("bad");
+        fs::create_dir(&staging)?;
+
+        // Direct dangerous files & runtime files must all fail with zero files installed.
+        for bad_name in [
+            "installer.exe",
+            "run.bat",
+            "script.cmd",
+            "setup.ps1",
+            "dropper.vbs",
+            "pack.msi",
+            "SDL3.dll",
+            "xinput1_4.dll",
+        ] {
+            let p = staging.join(bad_name);
+            fs::write(&p, b"nope")?;
+            assert!(
+                install_mod_files(&f.config, &[p]).is_err(),
+                "accepted dangerous file {bad_name}"
+            );
+        }
+
+        // ZIP containing a valid .asi AND a dangerous .exe must fail atomically (0 files written).
+        let mixed_exe_zip = staging.join("mixed-exe.zip");
+        write_test_zip(
+            &mixed_exe_zip,
+            &[("good.asi", b"ok"), ("payload.exe", b"bad")],
+        )?;
+        assert!(install_mod_files(&f.config, &[mixed_exe_zip]).is_err());
+        assert!(!f.config.paths.mods_dir.join("good.asi").exists());
+
+        // ZIP path traversal (../, ..\, nested traversal, absolute path, drive path) must fail.
+        for (idx, bad_entry) in [
+            "../escape.asi",
+            "..\\escape.asi",
+            "nested/../../escape.asi",
+            "/abs/escape.asi",
+            "\\abs\\escape.asi",
+            "C:/escape.asi",
+            "C:\\escape.asi",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let zip_path = staging.join(format!("traversal-{idx}.zip"));
+            write_test_zip(&zip_path, &[("ok.asi", b"ok"), (bad_entry, b"evil")])?;
+            assert!(
+                install_mod_files(&f.config, &[zip_path]).is_err(),
+                "accepted traversal entry {bad_entry}"
+            );
+            assert!(!f.config.paths.mods_dir.join("ok.asi").exists());
+        }
+
+        // ZIP symlink entry created via ZipWriter::add_symlink must be rejected atomically.
+        let symlink_zip = staging.join("symlink.zip");
+        {
+            use std::io::Write;
+            use zip::write::SimpleFileOptions;
+            let file = fs::File::create(&symlink_zip)?;
+            let mut writer = zip::ZipWriter::new(file);
+            writer.start_file("safe.asi", SimpleFileOptions::default())?;
+            writer.write_all(b"ok")?;
+            writer.add_symlink("link.asi", "/etc/passwd", SimpleFileOptions::default())?;
+            writer.finish()?;
+        }
+        assert!(install_mod_files(&f.config, &[symlink_zip]).is_err());
+        assert!(!f.config.paths.mods_dir.join("safe.asi").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn conflict_detection_reports_same_folder_cross_folder_and_native_vise_collisions() -> Result<()>
+    {
+        let f = Fixture::new();
+        f.install_vise();
+        let c = &f.config;
+        let extra = open_target(c, "extra")?;
+        let default = open_target(c, "default")?;
+        let plugins = open_target(c, "plugins")?;
+        let scripts = open_target(c, "scripts")?;
+
+        // 1. Cross-folder active native conflict (shadowed)
+        fs::write(extra.join("Shared.asi"), b"a")?;
+        fs::write(default.join("shared.ASI"), b"b")?;
+        // 2. Same-folder native conflict (.dll + .dll.disabled)
+        fs::write(default.join("LocalDup.dll"), b"1")?;
+        fs::write(default.join("LocalDup.dll.disabled"), b"2")?;
+        // 3. Cross-folder non-conflict (one disabled, one enabled)
+        fs::write(extra.join("Clean.dll.disabled"), b"off")?;
+        fs::write(default.join("Clean.dll"), b"on")?;
+        // 4. Native + VISE plugin collision
+        fs::write(default.join("BothLoaders.asi"), b"nat")?;
+        fs::write(plugins.join("bothloaders.asi"), b"vise")?;
+        // 5. VISE script same-folder collision
+        fs::create_dir_all(scripts.join(".disabled"))?;
+        fs::write(scripts.join("hud.luau"), b"1")?;
+        fs::write(scripts.join(".disabled").join("hud.luau"), b"2")?;
+
+        let state = list(c);
+        assert_eq!(state.conflicts.len(), 4, "{:?}", state.conflicts);
+        let by_name = |name: &str| {
+            state
+                .conflicts
+                .iter()
+                .find(|c| c.file_name.eq_ignore_ascii_case(name))
+                .cloned()
+        };
+
+        let shared = by_name("Shared.asi").expect("cross-folder conflict");
+        assert_eq!(shared.kind, "native");
+        assert_eq!(shared.locations.len(), 2);
+
+        let local = by_name("LocalDup.dll").expect("same-folder native conflict");
+        assert_eq!(local.kind, "native");
+        assert_eq!(local.locations.len(), 2);
+
+        let both = by_name("BothLoaders.asi").expect("native+vise conflict");
+        assert_eq!(both.kind, "native+vise");
+        assert_eq!(both.locations.len(), 2);
+
+        let hud = by_name("hud.luau").expect("vise script conflict");
+        assert_eq!(hud.kind, "vise-script");
+        assert_eq!(hud.locations.len(), 2);
+
+        assert!(by_name("Clean.dll").is_none());
+
+        let json = serde_json::to_value(&state)?;
+        assert_eq!(json["conflicts"].as_array().unwrap().len(), 4);
+        assert!(json["conflicts"][0]["fileName"].is_string());
+        assert!(json["conflicts"][0]["locations"].is_array());
+        Ok(())
+    }
+
+    #[test]
+    fn mod_profiles_save_apply_builtins_and_custom_and_delete() -> Result<()> {
+        let mut f = Fixture::new();
+        f.install_vise();
+        let base = f._temp.path().join("base");
+        fs::create_dir(&base)?;
+
+        let default = open_target(&f.config, "default")?;
+        let plugins = open_target(&f.config, "plugins")?;
+        let scripts = open_target(&f.config, "scripts")?;
+
+        fs::write(default.join("ModA.asi"), b"a")?;
+        fs::write(default.join("ModB.dll.disabled"), b"b")?;
+        fs::write(plugins.join("vise-luau.asi"), b"luau")?;
+        fs::write(plugins.join("vise-extra.asi.off"), b"extra")?;
+        fs::write(scripts.join("camera.luau"), b"cam")?;
+        fs::write(scripts.join("debug.luau.disabled"), b"dbg")?;
+
+        // Built-in virtual presets are always listed and cannot be deleted.
+        let initial = list_mod_profiles(&base);
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[0].id, VANILLA_PROFILE_ID);
+        assert!(initial[0].builtin);
+        assert_eq!(initial[1].id, COOP_SAFE_PROFILE_ID);
+        assert!(initial[1].builtin);
+        assert!(delete_mod_profile(&base, VANILLA_PROFILE_ID).is_err());
+        assert!(delete_mod_profile(&base, COOP_SAFE_PROFILE_ID).is_err());
+
+        // Save current custom loadout ("Full Modded").
+        f.config.launch.disable_native_mods = false;
+        let after_save = save_mod_profile(&base, &f.config, "Full Modded")?;
+        assert_eq!(after_save.len(), 3);
+        let custom = after_save[2].clone();
+        assert!(!custom.builtin);
+        assert_eq!(custom.name, "Full Modded");
+        assert!(!custom.disable_native_mods);
+        assert!(custom.vise_enabled);
+        assert_eq!(custom.disabled_mods, vec!["ModB.dll"]);
+        assert_eq!(custom.disabled_vise_plugins, vec!["vise-extra.asi"]);
+        assert_eq!(custom.disabled_vise_scripts, vec!["debug.luau"]);
+        assert!(base.join("mod-profiles.json").is_file());
+
+        // Reject duplicate and empty names.
+        assert!(save_mod_profile(&base, &f.config, "  ").is_err());
+        assert!(save_mod_profile(&base, &f.config, "full modded").is_err());
+        assert!(save_mod_profile(&base, &f.config, "Co-op Safe").is_err());
+
+        // Apply built-in Vanilla -> disables native mods and VISE.
+        let vanilla_res = apply_mod_profile(&base, &mut f.config, VANILLA_PROFILE_ID)?;
+        assert_eq!(vanilla_res.profile_name, "Vanilla — All Mods Off");
+        assert!(vanilla_res.disable_native_mods);
+        assert!(f.config.launch.disable_native_mods);
+        assert_eq!(vanilla_res.changed_count, 2);
+        assert!(!list(&f.config).vise.unwrap().enabled);
+
+        // Apply built-in Co-op Safe when already off -> idempotent (0 changes).
+        let coop_res = apply_mod_profile(&base, &mut f.config, COOP_SAFE_PROFILE_ID)?;
+        assert_eq!(coop_res.profile_name, "Co-op Safe");
+        assert!(coop_res.disable_native_mods);
+        assert_eq!(coop_res.changed_count, 0);
+
+        // Flip individual mods/plugins/scripts while offline, then re-apply custom profile!
+        set_enabled(&f.config, &default.join("ModA.asi"), false)?;
+        set_enabled(&f.config, &default.join("ModB.dll.disabled"), true)?;
+        set_vise_item_enabled(&f.config, "plugin", "vise-luau.asi", false)?;
+        set_vise_item_enabled(&f.config, "script", "camera.luau", false)?;
+
+        let custom_res = apply_mod_profile(&base, &mut f.config, &custom.id)?;
+        assert_eq!(custom_res.profile_name, "Full Modded");
+        assert!(!custom_res.disable_native_mods);
+        assert!(!f.config.launch.disable_native_mods);
+        // disable_native_mods + VISE + ModA + ModB + vise-luau + camera = 6 changes!
+        assert_eq!(custom_res.changed_count, 6);
+
+        let restored = list(&f.config);
+        assert!(restored.mods.iter().find(|m| m.name == "ModA.asi").unwrap().enabled);
+        assert!(!restored.mods.iter().find(|m| m.name == "ModB.dll").unwrap().enabled);
+        let vise = restored.vise.unwrap();
+        assert!(vise.enabled);
+        assert!(vise.plugins.iter().find(|p| p.name == "vise-luau.asi").unwrap().enabled);
+        assert!(!vise.plugins.iter().find(|p| p.name == "vise-extra.asi").unwrap().enabled);
+        assert!(vise.scripts.iter().find(|s| s.name == "camera.luau").unwrap().enabled);
+        assert!(!vise.scripts.iter().find(|s| s.name == "debug.luau").unwrap().enabled);
+
+        let json = serde_json::to_value(&custom_res)?;
+        assert_eq!(json["profileName"], "Full Modded");
+        assert_eq!(json["disableNativeMods"], false);
+        assert_eq!(json["changedCount"], 6);
+
+        // Delete custom profile cleanly.
+        let after_delete = delete_mod_profile(&base, &custom.id)?;
+        assert_eq!(after_delete.len(), 2);
+        assert!(delete_mod_profile(&base, &custom.id).is_err());
         Ok(())
     }
 }

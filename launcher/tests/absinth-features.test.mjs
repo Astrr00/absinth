@@ -17,6 +17,8 @@ registerHooks({
       './palette',
       './photos',
       './sessionHistory',
+      './crashAnalyzer',
+      './mods',
       './graphicsProfiles',
       './achievements',
     ]
@@ -30,7 +32,7 @@ registerHooks({
 })
 
 const { backendText } = await import('../src/backend-text.ts')
-const { esc, renderSwitch } = await import('../src/ui.ts')
+const { esc, renderChoices, renderSwitch } = await import('../src/ui.ts')
 const {
   photoMimeType,
   photoCacheKey,
@@ -42,6 +44,8 @@ const {
   renderPhotos,
 } = await import('../src/photos.ts')
 const { formatSessionTags, renderSessionHistoryCard } = await import('../src/sessionHistory.ts')
+const { quickActionLabel, renderCrashAnalyzerCard } = await import('../src/crashAnalyzer.ts')
+const { modProfileDisplayName, renderMods } = await import('../src/mods.ts')
 const {
   graphicsProfileDisplayName,
   renderQuickGraphicsProfiles,
@@ -91,7 +95,7 @@ function createFakeDialogElement() {
       this.focused = true
     },
     querySelector(selector) {
-      if (selector === '#gfx-profile-name-input' || selector === '#gfx-rename-input') {
+      if (selector === '#gfx-profile-name-input' || selector === '#gfx-rename-input' || selector === '#mod-profile-name-input') {
         const match = this.innerHTML.match(/value="([^"]*)"/)
         if (!this._input) {
           this._input = {
@@ -822,8 +826,16 @@ test('Absinth guardrails: #9d4edd accent, no Fluxer/Ko-fi buttons, zero VODKA re
 
   // 4. Zero "VODKA" branding regressions in user-facing UI strings across all 12 locales.
   globalThis.document = { documentElement: {} }
-  for (const file of ['../src/photos.ts', '../src/coop.ts', '../src/sessionHistory.ts', '../src/graphicsProfiles.ts', '../src/achievements.ts']) {
-    assert.doesNotMatch(read(file), /\bVODKA\b/)
+  for (const file of [
+    '../src/photos.ts',
+    '../src/coop.ts',
+    '../src/sessionHistory.ts',
+    '../src/crashAnalyzer.ts',
+    '../src/mods.ts',
+    '../src/graphicsProfiles.ts',
+    '../src/achievements.ts',
+  ]) {
+    assert.doesNotMatch(read(file), /\bVODKA\b/, file)
   }
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
@@ -1562,6 +1574,940 @@ test('F9 Overlay Location selector is grouped beside Position & Opacity and loca
       assert.match(html, /<select [^>]*data-option="perfOverlayLoc">/)
       assert.ok(html.includes(`<option value="${value}" selected>${esc(t(label))}</option>`), code)
       assert.equal(config.launch.perfOverlayLoc, value)
+    }
+  }
+  await setLanguage('en', null)
+})
+
+test('Session History v2 renders SVG timeline and legacy trend fallback plus CSV/JSON export IPC', async () => {
+  globalThis.document = { documentElement: {} }
+  await setLanguage('en', null)
+
+  const baseSettings = {
+    console: 'series-s',
+    resolution: '1920x1080',
+    ultrawide: false,
+    upscaler: 'dlss',
+    upscalerMode: 'quality',
+    frameGeneration: 'default',
+    displaySync: 'vrr',
+    textureDetail: 'full',
+    profileName: null,
+  }
+
+  const withTimeline = {
+    id: 'sess-timeline',
+    pid: 2001,
+    startedAt: 1_765_700_000,
+    endedAt: 1_765_700_600,
+    durationSecs: 600,
+    frames: 36_000,
+    avgFps: 60.0,
+    avgFrameMs: 16.7,
+    low1Fps: 48.0,
+    low01Fps: 40.0,
+    p95Ms: 20.0,
+    p95Fps: 50.0,
+    p99Ms: 24.0,
+    p99Fps: 41.7,
+    hitchCount: 1,
+    vramPeakMb: 6420,
+    settings: baseSettings,
+    timeline: [
+      { tSec: 5, fps: 58.2, frameMs: 17.2, vramMb: 5900 },
+      { tSec: 10, fps: 61.4, frameMs: 16.3, vramMb: 6200 },
+      { tSec: 15, fps: 63.0, frameMs: 15.9, vramMb: 6420 },
+    ],
+  }
+
+  // 1. Timeline SVG renders curve + min/avg/max across fps, frameMs, and vramMb.
+  for (const [metric, unitMarker] of [
+    ['fps', '63.0 FPS'],
+    ['frameMs', '15.9 ms'],
+    ['vramMb', '6420 MB'],
+  ]) {
+    const html = renderSessionHistoryCard({
+      records: [withTimeline],
+      compareOpen: false,
+      baseId: null,
+      targetId: null,
+      confirmClear: false,
+      busy: false,
+      chartMetric: metric,
+    })
+    assert.ok(html.includes('id="session-graph-panel"'), metric)
+    assert.ok(html.includes('data-chart-mode="timeline"'), metric)
+    assert.ok(html.includes(`data-active-metric="${metric}"`), metric)
+    assert.ok(html.includes('<svg class="sh-graph-svg"'), metric)
+    assert.ok(html.includes('<polyline class="sh-graph-line"'), metric)
+    assert.ok(html.includes(unitMarker), metric)
+    assert.ok(html.includes('id="session-export-csv"'), metric)
+    assert.ok(html.includes('data-action="session-export-csv"'), metric)
+    assert.ok(html.includes('id="session-export-json"'), metric)
+    assert.ok(html.includes('data-action="session-export-json"'), metric)
+  }
+
+  // 2. Legacy sessions without timeline fall back cleanly to multi-session trend or single-session marker.
+  const legacyOld = { ...withTimeline, id: 'legacy-1', avgFps: 52.0, timeline: undefined }
+  const legacyNew = { ...withTimeline, id: 'legacy-2', avgFps: 66.5, timeline: [] }
+  const trendHtml = renderSessionHistoryCard({
+    records: [legacyNew, legacyOld],
+    compareOpen: false,
+    baseId: legacyOld.id,
+    targetId: legacyNew.id,
+    confirmClear: false,
+    busy: false,
+    chartMetric: 'fps',
+  })
+  assert.ok(trendHtml.includes('data-chart-mode="trend"'))
+  assert.ok(trendHtml.includes('Recent sessions trend'))
+  assert.ok(trendHtml.includes('<polyline class="sh-graph-line"'))
+
+  const singleHtml = renderSessionHistoryCard({
+    records: [legacyNew],
+    compareOpen: false,
+    baseId: null,
+    targetId: null,
+    confirmClear: false,
+    busy: false,
+    chartMetric: 'fps',
+  })
+  assert.ok(singleHtml.includes('data-chart-mode="single"'))
+  assert.ok(singleHtml.includes('Timeline sampling starts on your next session.'))
+
+  // 3. VM-sandboxed exportSessionHistory wires save dialog + session_history_export for CSV and JSON.
+  const calls = []
+  const notices = []
+  const vmState = {
+    config: { paths: { dataDir: 'X:\\Isolated' } },
+    tab: 'Play',
+    sessionHistory: [withTimeline, legacyOld],
+    sessionHistoryBusy: false,
+    updateInstalling: false,
+    updateSessionHistoryCard() { calls.push('updateCard') },
+    t,
+    setNotice(msg, err = false) { notices.push([msg, err]) },
+    save: async opts => {
+      calls.push(['dialog_save', opts.defaultPath, [...opts.filters[0].extensions]])
+      return `X:\\Exports\\${opts.defaultPath}`
+    },
+    async invoke(cmd, args) {
+      calls.push([cmd, { ...args }])
+      return 2
+    },
+  }
+  runInNewContext(compileMainFunctions(['exportSessionHistory']), vmState)
+
+  await vmState.exportSessionHistory('csv')
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'dialog_save' && c[1] === 'absinth-sessions.csv'))
+  assert.ok(
+    calls.some(
+      c =>
+        Array.isArray(c) &&
+        c[0] === 'session_history_export' &&
+        c[1].format === 'csv' &&
+        c[1].destination === 'X:\\Exports\\absinth-sessions.csv',
+    ),
+  )
+  assert.deepEqual(notices.at(-1), ['Exported 2 sessions to X:\\Exports\\absinth-sessions.csv.', false])
+
+  await vmState.exportSessionHistory('json')
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'dialog_save' && c[1] === 'absinth-sessions.json'))
+  assert.ok(
+    calls.some(
+      c =>
+        Array.isArray(c) &&
+        c[0] === 'session_history_export' &&
+        c[1].format === 'json' &&
+        c[1].destination === 'X:\\Exports\\absinth-sessions.json',
+    ),
+  )
+})
+
+test('Crash Analyzer renders idle, error/warn/ok states, quick actions, and wires analyze & support bundle IPC', async () => {
+  globalThis.document = { documentElement: {} }
+  await setLanguage('en', null)
+
+  const idleHtml = renderCrashAnalyzerCard({
+    analysis: null,
+    analyzing: false,
+    exporting: false,
+    error: null,
+    lastBundle: null,
+  })
+  assert.ok(idleHtml.includes('id="crash-analyzer-card"'))
+  assert.ok(idleHtml.includes('id="crash-analyze-btn"'))
+  assert.ok(idleHtml.includes('data-action="crash-analyze"'))
+  assert.ok(idleHtml.includes('id="crash-export-bundle-btn"'))
+  assert.ok(idleHtml.includes('data-action="crash-export-bundle"'))
+  assert.ok(!idleHtml.includes('id="crash-severity-badge"'))
+
+  const errorHtml = renderCrashAnalyzerCard({
+    analysis: {
+      severity: 'error',
+      code: 'd3d12_device_removed',
+      title: 'GPU device removed or VRAM exhausted (D3D12)',
+      summary: 'The Direct3D 12 graphics device reset, hung, or ran out of video memory.',
+      evidence: ['[stderr] larp: host gpu failure: DXGI_ERROR_DEVICE_HUNG (0x887A0006)'],
+      recommendations: ['Use Series S or lower Texture Detail.'],
+      quickAction: 'notice-open-graphics',
+      logPath: 'C:\\Users\\<redacted>\\AppData\\Roaming\\app.skuza.vodka\\logs\\launcher.log',
+    },
+    analyzing: false,
+    exporting: false,
+    error: null,
+    lastBundle: {
+      destination: 'X:\\Support\\absinth-support-bundle.zip',
+      sizeBytes: 49_152,
+      includedFiles: ['launcher.log', 'settings.ini', 'diagnosis.json'],
+      diagnosisCode: 'd3d12_device_removed',
+    },
+  })
+  assert.ok(errorHtml.includes('data-severity="error"'))
+  assert.ok(errorHtml.includes('Crash detected'))
+  assert.ok(errorHtml.includes('id="crash-evidence"'))
+  assert.ok(errorHtml.includes('0x887A0006'))
+  assert.ok(errorHtml.includes('id="crash-recommendations"'))
+  assert.ok(errorHtml.includes('id="crash-quick-action-btn"'))
+  assert.ok(errorHtml.includes('data-action="notice-open-graphics"'))
+  assert.ok(errorHtml.includes('id="crash-bundle-note"'))
+  assert.ok(errorHtml.includes('Support bundle saved (3 files)'))
+
+  assert.equal(quickActionLabel('open-mods'), 'Open Mods')
+  assert.equal(quickActionLabel('notice-open-setup'), 'Open PC Setup')
+
+  // German translation check for Crash Analyzer labels & diagnosis titles.
+  await setLanguage('de', null)
+  const deHtml = renderCrashAnalyzerCard({
+    analysis: {
+      severity: 'ok',
+      code: 'healthy',
+      title: 'No crash detected',
+      summary: 'Healthy.',
+      evidence: [],
+      recommendations: [],
+      quickAction: null,
+      logPath: null,
+    },
+    analyzing: false,
+    exporting: false,
+    error: null,
+    lastBundle: null,
+  })
+  assert.ok(deHtml.includes('Absturz-Analyse'))
+  assert.ok(deHtml.includes('In Ordnung'))
+  assert.ok(deHtml.includes('Kein Absturz erkannt'))
+  await setLanguage('en', null)
+
+  // VM-sandboxed runCrashAnalysis & exportSupportBundle.
+  const calls = []
+  const notices = []
+  const vmState = {
+    config: { paths: { dataDir: 'X:\\Isolated' } },
+    crashAnalysis: null,
+    crashAnalyzing: false,
+    crashExporting: false,
+    crashAnalyzerError: null,
+    crashLastBundle: null,
+    updateInstalling: false,
+    updateCrashAnalyzerCard() { calls.push('updateCard') },
+    flushPendingWrites: async () => { calls.push('flushPendingWrites') },
+    t,
+    setNotice(msg, err = false) { notices.push([msg, err]) },
+    save: async opts => {
+      calls.push(['dialog_save', opts.defaultPath])
+      return 'X:\\Support\\absinth-support-bundle.zip'
+    },
+    async invoke(cmd, args) {
+      calls.push([cmd, { ...args }])
+      if (cmd === 'analyze_last_crash') {
+        return {
+          severity: 'ok',
+          code: 'healthy',
+          title: 'No crash detected',
+          summary: 'Clean.',
+          evidence: [],
+          recommendations: [],
+          quickAction: null,
+          logPath: null,
+        }
+      }
+      if (cmd === 'export_support_bundle') {
+        return {
+          destination: args.destination,
+          sizeBytes: 8192,
+          includedFiles: ['launcher.log', 'diagnosis.json'],
+          diagnosisCode: 'healthy',
+        }
+      }
+      return null
+    },
+  }
+  runInNewContext(compileMainFunctions(['runCrashAnalysis', 'exportSupportBundle']), vmState)
+
+  await vmState.runCrashAnalysis()
+  assert.equal(vmState.crashAnalyzing, false)
+  assert.equal(vmState.crashAnalysis.code, 'healthy')
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'analyze_last_crash'))
+
+  await vmState.exportSupportBundle()
+  assert.equal(vmState.crashExporting, false)
+  assert.ok(calls.includes('flushPendingWrites'))
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'export_support_bundle'))
+  assert.equal(vmState.crashLastBundle.includedFiles.length, 2)
+  assert.deepEqual(notices.at(-1), ['Support bundle saved to X:\\Support\\absinth-support-bundle.zip.', false])
+})
+
+test('Mod Manager v2 renders dropzone, conflict banner, and Vanilla/Co-op Safe/custom Mod Profiles + IPC flows', async () => {
+  globalThis.document = { documentElement: {} }
+  await setLanguage('en', null)
+
+  const profiles = [
+    {
+      id: 'vanilla',
+      name: 'Vanilla — All Mods Off',
+      builtin: true,
+      disableNativeMods: true,
+      viseEnabled: false,
+      disabledMods: [],
+      disabledVisePlugins: [],
+      disabledViseScripts: [],
+    },
+    {
+      id: 'coop-safe',
+      name: 'Co-op Safe',
+      builtin: true,
+      disableNativeMods: true,
+      viseEnabled: false,
+      disabledMods: [],
+      disabledVisePlugins: [],
+      disabledViseScripts: [],
+    },
+    {
+      id: 'custom-gfx',
+      name: 'Graphics Loadout',
+      builtin: false,
+      disableNativeMods: false,
+      viseEnabled: true,
+      disabledMods: [],
+      disabledVisePlugins: [],
+      disabledViseScripts: [],
+    },
+  ]
+
+  const modList = {
+    folders: [{ path: 'X:\\Absinth\\mods', exists: true, default: true, fromEnv: false }],
+    mods: [],
+    noMods: false,
+    warnings: [],
+    conflicts: [
+      {
+        fileName: 'reshade.asi',
+        kind: 'native',
+        locations: ['X:\\Absinth\\mods\\reshade.asi', 'X:\\Extra\\reshade.asi'],
+      },
+    ],
+    vise: null,
+  }
+
+  const html = renderMods(modList, '', false, false, {
+    profiles,
+    activeProfileId: 'coop-safe',
+    dragOver: true,
+    installing: false,
+  })
+  assert.ok(html.includes('id="mods-dropzone"'))
+  assert.ok(html.includes('mod-dropzone is-drag-over'))
+  assert.ok(html.includes('id="mods-install"'))
+  assert.ok(html.includes('data-action="mods-install"'))
+  assert.ok(html.includes('id="mod-profiles-bar"'))
+  assert.ok(html.includes('data-mod-profile-apply="vanilla"'))
+  assert.ok(html.includes('data-mod-profile-apply="coop-safe"'))
+  assert.match(html, /data-mod-profile-apply="coop-safe"[^>]*aria-pressed="true"/)
+  assert.ok(html.includes('data-mod-profile-apply="custom-gfx"'))
+  assert.ok(html.includes('data-mod-profile-delete="custom-gfx"'))
+  assert.ok(!html.includes('data-mod-profile-delete="vanilla"'))
+  assert.ok(!html.includes('data-mod-profile-delete="coop-safe"'))
+  assert.ok(html.includes('id="mods-profile-save"'))
+  assert.ok(html.includes('id="mods-conflicts"'))
+  assert.ok(html.includes('Mod conflicts detected (1)'))
+  assert.ok(html.includes('reshade.asi'))
+
+  // German localized profile names & dropzone strings.
+  await setLanguage('de', null)
+  assert.equal(modProfileDisplayName(profiles[1]), 'Koop-sicher')
+  const deHtml = renderMods(modList, '', false, false, { profiles, activeProfileId: 'vanilla' })
+  assert.ok(deHtml.includes('Mod-Profile'))
+  assert.ok(deHtml.includes('Koop-sicher'))
+  assert.ok(deHtml.includes('Mod-Konflikte erkannt (1)'))
+  await setLanguage('en', null)
+
+  // VM-sandboxed installModFilesFromPaths, applyModProfile, save & delete dialogs.
+  const calls = []
+  const notices = []
+  const dialogs = []
+  const vmState = {
+    document: {
+      documentElement: {},
+      querySelector: () => null,
+      createElement: () => {
+        const d = createFakeDialogElement()
+        dialogs.push(d)
+        return d
+      },
+    },
+    app: { append() {} },
+    config: { paths: { modsDir: '' }, launch: { disableNativeMods: false } },
+    tab: 'Mods',
+    modsBusy: false,
+    modsInstalling: false,
+    modsDragOver: false,
+    modsRequest: 0,
+    modProfiles: [...profiles],
+    activeModProfileId: null,
+    modsLocked: () => false,
+    setModsDragOver(next) { vmState.modsDragOver = next },
+    renderPane() { calls.push('renderPane') },
+    refreshMods: async () => { calls.push('refreshMods') },
+    changeMods: async fn => { await fn() },
+    modProfileDisplayName,
+    t,
+    esc,
+    tx: (...args) => esc(t(...args)),
+    setNotice(msg, err = false) { notices.push([msg, err]) },
+    async invoke(cmd, args) {
+      calls.push([cmd, args ? { ...args } : undefined])
+      if (cmd === 'install_mod_files') {
+        return { installed: ['camera.asi'], overwritten: [], skipped: ['readme.txt'], targetDir: 'X:\\Absinth\\mods' }
+      }
+      if (cmd === 'apply_mod_profile') {
+        return { profileName: 'Co-op Safe', disableNativeMods: true, changedCount: 2 }
+      }
+      if (cmd === 'save_mod_profile') {
+        return [...vmState.modProfiles, { ...profiles[2], id: 'custom-new', name: args.name }]
+      }
+      if (cmd === 'delete_mod_profile') {
+        return vmState.modProfiles.filter(p => p.id !== args.id)
+      }
+      return null
+    },
+  }
+  runInNewContext(
+    compileMainFunctions([
+      'installModFilesFromPaths',
+      'applyModProfile',
+      'showSaveModProfileDialog',
+      'showDeleteModProfileDialog',
+    ]),
+    vmState,
+  )
+
+  await vmState.installModFilesFromPaths(['X:\\Downloads\\camera.asi'])
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'install_mod_files'))
+  assert.deepEqual(notices.at(-1), ['Installed 1 mod file(s) (1 skipped).', false])
+
+  await vmState.applyModProfile('coop-safe')
+  assert.equal(vmState.config.launch.disableNativeMods, true)
+  assert.equal(vmState.activeModProfileId, 'coop-safe')
+  assert.deepEqual(notices.at(-1), ['Applied mod profile “Co-op Safe”.', false])
+
+  vmState.showSaveModProfileDialog()
+  const saveDialog = dialogs.at(-1)
+  const saveInput = saveDialog.querySelector('#mod-profile-name-input')
+  saveInput.value = 'Photo Mods'
+  saveInput.oninput()
+  await saveDialog.querySelector('[data-dialog-submit]').onclick()
+  assert.ok(vmState.modProfiles.some(p => p.name === 'Photo Mods'))
+  assert.equal(vmState.activeModProfileId, 'custom-new')
+
+  const created = vmState.modProfiles.find(p => p.id === 'custom-new')
+  vmState.showDeleteModProfileDialog(created)
+  await dialogs.at(-1).querySelector('[data-dialog-submit]').onclick()
+  assert.equal(vmState.modProfiles.some(p => p.id === 'custom-new'), false)
+  assert.equal(vmState.activeModProfileId, null)
+})
+
+test('Auto-Save Backups toggle, list UI, restore confirmation dialog, and delete IPC work across locales', async () => {
+  globalThis.document = { documentElement: {} }
+  const backupField = launchFields.find(f => f.key === 'autoSaveBackup')
+  assert.ok(backupField)
+  assert.equal(backupField.control, 'toggle')
+  assert.equal(backupField.label, 'Auto-Save Backups')
+
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') {
+      assert.notEqual(t(backupField.label), backupField.label, code)
+      assert.notEqual(t(backupField.description), backupField.description, code)
+    }
+  }
+  await setLanguage('en', null)
+
+  const sampleBackup = {
+    fileName: 'autosave-1765700000.zip',
+    createdAt: 1_765_700_000,
+    sizeBytes: 65_536,
+    fileCount: 4,
+  }
+  const calls = []
+  const notices = []
+  const dialogs = []
+  const vmState = {
+    document: {
+      documentElement: {},
+      querySelector: () => null,
+      createElement: () => {
+        const d = createFakeDialogElement()
+        dialogs.push(d)
+        return d
+      },
+    },
+    app: { append() {} },
+    config: { paths: { dataDir: 'X:\\Isolated' }, launch: { autoSaveBackup: true, autoSaveBackupKeep: 5 } },
+    tab: 'Settings',
+    settingsTab: 'game',
+    autoSaveBackups: [sampleBackup],
+    autoSaveBackupsLoading: false,
+    autoSaveBackupsBusy: false,
+    autoSaveBackupsRequest: 0,
+    updateInstalling: false,
+    isBusyProcess: () => false,
+    renderFieldByKey: key => `<div data-field="${key}"></div>`,
+    formatBytes: bytes => `${Math.round(bytes / 1024)} KiB`,
+    drawSettingsTabContent() { calls.push('drawSettings') },
+    refreshAutoSaveBackups: async () => { calls.push('refreshAutoSaveBackups') },
+    refreshSaveProfiles: async () => { calls.push('refreshSaveProfiles') },
+    refreshSettings: async () => { calls.push('refreshSettings') },
+    refreshAchievements: async () => { calls.push('refreshAchievements') },
+    getLanguage,
+    icons,
+    t,
+    esc,
+    tx: (...args) => esc(t(...args)),
+    setNotice(msg, err = false) { notices.push([msg, err]) },
+    async invoke(cmd, args) {
+      calls.push([cmd, { ...args }])
+      if (cmd === 'create_auto_save_backup_now') return sampleBackup
+      if (cmd === 'restore_auto_save_backup') return 4
+      return null
+    },
+  }
+  runInNewContext(
+    compileMainFunctions([
+      'renderAutoSaveBackupsSection',
+      'createAutoSaveBackupNow',
+      'showRestoreAutoSaveBackupDialog',
+      'deleteAutoSaveBackup',
+    ]),
+    vmState,
+  )
+
+  const html = vmState.renderAutoSaveBackupsSection()
+  assert.ok(html.includes('id="auto-save-backups-section"'))
+  assert.ok(html.includes('data-field="autoSaveBackup"'))
+  assert.ok(html.includes('id="auto-backup-create-now"'))
+  assert.ok(html.includes('autosave-1765700000.zip'))
+  assert.ok(html.includes('data-action="auto-backup-restore"'))
+  assert.ok(html.includes('data-action="auto-backup-delete"'))
+
+  await vmState.createAutoSaveBackupNow()
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'create_auto_save_backup_now'))
+  assert.deepEqual(notices.at(-1), ['Created auto-save backup “autosave-1765700000.zip”.', false])
+
+  vmState.showRestoreAutoSaveBackupDialog(sampleBackup)
+  assert.equal(dialogs.length, 1)
+  assert.ok(dialogs[0].innerHTML.includes('autosave-1765700000.zip'))
+  await dialogs[0].querySelector('[data-dialog-submit]').onclick()
+  assert.ok(
+    calls.some(
+      c =>
+        Array.isArray(c) &&
+        c[0] === 'restore_auto_save_backup' &&
+        c[1].fileName === 'autosave-1765700000.zip',
+    ),
+  )
+  assert.deepEqual(notices.at(-1), ['Restored 4 save files from “autosave-1765700000.zip”.', false])
+
+  await vmState.deleteAutoSaveBackup(sampleBackup.fileName)
+  assert.ok(
+    calls.some(
+      c =>
+        Array.isArray(c) &&
+        c[0] === 'delete_auto_save_backup' &&
+        c[1].fileName === 'autosave-1765700000.zip',
+    ),
+  )
+  assert.deepEqual(notices.at(-1), ['Deleted auto-save backup “autosave-1765700000.zip”.', false])
+})
+
+test('Quick-Launch Modes render pills, apply Photo Studio / Co-op launch rules, and pass mode args for Desktop shortcuts', async () => {
+  globalThis.document = { documentElement: {} }
+  await setLanguage('en', null)
+
+  const calls = []
+  const notices = []
+  const launched = []
+  const selectedTabs = []
+  const vmState = {
+    config: {
+      paths: { dataDir: 'X:\\Isolated' },
+      launch: {
+        coopMode: 'off',
+        photoExport: false,
+        perfOverlay: true,
+      },
+    },
+    tab: 'Play',
+    quickLaunchMode: 'standard',
+    process: undefined,
+    starting: false,
+    stopping: false,
+    updateInstalling: false,
+    icons,
+    t,
+    esc,
+    tx: (...args) => esc(t(...args)),
+    isBusyProcess: () => false,
+    selectTab(nextTab) {
+      selectedTabs.push(nextTab)
+      vmState.tab = nextTab
+    },
+    setNotice(msg, err = false) {
+      notices.push([msg, err])
+    },
+    async launchProcess(kind, configOverride) {
+      launched.push([kind, configOverride])
+    },
+    async invoke(cmd, args) {
+      calls.push([cmd, args ? { ...args } : undefined])
+      if (cmd === 'create_desktop_shortcut') {
+        const name =
+          args?.mode === 'coop'
+            ? 'Absinth (Co-op).lnk'
+            : args?.mode === 'photo'
+              ? 'Absinth (Photo Studio).lnk'
+              : 'Absinth.lnk'
+        return { path: `C:\\Users\\player\\Desktop\\${name}` }
+      }
+      return null
+    },
+  }
+  runInNewContext(
+    compileMainFunctions([
+      'quickLaunchShortcutFile',
+      'renderQuickLaunchBarInner',
+      'renderQuickLaunchBar',
+      'effectiveConfigForLaunchMode',
+      'launchForMode',
+      'runAction',
+    ]),
+    vmState,
+  )
+
+  // 1. Standard mode renders all 3 mode pills and Standard shortcut metadata.
+  const stdHtml = vmState.renderQuickLaunchBar()
+  assert.ok(stdHtml.includes('id="play-quick-launch"'))
+  assert.match(stdHtml, /id="quick-mode-standard"[^>]*aria-checked="true"/)
+  assert.match(stdHtml, /id="quick-mode-coop"[^>]*aria-checked="false"/)
+  assert.match(stdHtml, /id="quick-mode-photo"[^>]*aria-checked="false"/)
+  assert.ok(stdHtml.includes('data-action="create-desktop-shortcut" data-launch-mode="standard"'))
+  assert.ok(stdHtml.includes('Absinth.lnk'))
+
+  // 2. Co-op mode hint & behavior when coopMode is off vs active.
+  vmState.quickLaunchMode = 'coop'
+  const coopOffHtml = vmState.renderQuickLaunchBar()
+  assert.match(coopOffHtml, /id="quick-mode-coop"[^>]*aria-checked="true"/)
+  assert.ok(coopOffHtml.includes('data-launch-mode="coop"'))
+  assert.ok(coopOffHtml.includes('Absinth (Co-op).lnk'))
+  assert.ok(coopOffHtml.includes('Opens Co-op setup when Co-op is turned off.'))
+
+  await vmState.launchForMode('coop')
+  assert.deepEqual(selectedTabs.splice(0), ['Coop'])
+  assert.equal(launched.length, 0)
+  assert.ok(notices.at(-1)[0].includes('Co-op'))
+
+  vmState.tab = 'Play'
+  vmState.config.launch.coopMode = 'host'
+  const coopActiveHtml = vmState.renderQuickLaunchBar()
+  assert.ok(coopActiveHtml.includes('Uses your configured Co-op session.'))
+  await vmState.launchForMode('coop')
+  assert.equal(launched.length, 1)
+  assert.equal(launched[0][0], 'play')
+  assert.equal(launched[0][1].launch.coopMode, 'host')
+
+  // 3. Photo Studio mode enforces photoExport = true & perfOverlay = false without mutating saved config.
+  vmState.quickLaunchMode = 'photo'
+  const photoHtml = vmState.renderQuickLaunchBar()
+  assert.match(photoHtml, /id="quick-mode-photo"[^>]*aria-checked="true"/)
+  assert.ok(photoHtml.includes('data-launch-mode="photo"'))
+  assert.ok(photoHtml.includes('Absinth (Photo Studio).lnk'))
+  assert.ok(photoHtml.includes('Enables Photo Export and hides the F9 overlay for clean shoots.'))
+
+  launched.length = 0
+  await vmState.launchForMode('photo')
+  assert.equal(launched.length, 1)
+  assert.equal(launched[0][0], 'play')
+  assert.equal(launched[0][1].launch.photoExport, true)
+  assert.equal(launched[0][1].launch.perfOverlay, false)
+  assert.equal(vmState.config.launch.photoExport, false, 'saved photoExport must not be mutated')
+  assert.equal(vmState.config.launch.perfOverlay, true, 'saved perfOverlay must not be mutated')
+
+  // 4. Desktop shortcut creation passes mode arg for standard / coop / photo, and stays backwards-compatible when omitted.
+  for (const mode of ['standard', 'coop', 'photo']) {
+    await vmState.runAction('create-desktop-shortcut', { dataset: { launchMode: mode } })
+  }
+  await vmState.runAction('create-desktop-shortcut')
+  assert.deepEqual(calls, [
+    ['create_desktop_shortcut', { mode: 'standard' }],
+    ['create_desktop_shortcut', { mode: 'coop' }],
+    ['create_desktop_shortcut', { mode: 'photo' }],
+    ['create_desktop_shortcut', undefined],
+  ])
+
+  // 5. Localization across all 12 locales with zero VODKA regressions.
+  for (const code of languages) {
+    await setLanguage(code, null)
+    for (const key of ['Quick-Launch Mode', 'Photo Studio', 'Create Shortcut', 'Play Photo Studio']) {
+      const translated = t(key)
+      assert.ok(translated.trim(), `${code}: ${key}`)
+      assert.doesNotMatch(translated, /\bVODKA\b/, `${code}: ${key}`)
+    }
+  }
+  await setLanguage('en', null)
+})
+
+test('Console Live Search filters lines, highlights WARN/ERROR severity, and cycles Prev/Next error jumps cleanly', async () => {
+  globalThis.document = { documentElement: {} }
+  await setLanguage('en', null)
+
+  function createFakeEl(tag = 'div') {
+    const classes = new Set()
+    const node = {
+      tagName: tag.toUpperCase(),
+      _className: '',
+      get className() {
+        return [...classes].join(' ')
+      },
+      set className(val) {
+        classes.clear()
+        for (const cls of String(val ?? '').split(/\s+/).filter(Boolean)) classes.add(cls)
+      },
+      classList: {
+        add: (...names) => names.forEach(n => classes.add(n)),
+        remove: (...names) => names.forEach(n => classes.delete(n)),
+        contains: name => classes.has(name),
+      },
+      dataset: {},
+      children: [],
+      textContent: '',
+      innerHTML: '',
+      hidden: false,
+      disabled: false,
+      scrollTop: 0,
+      scrollHeight: 400,
+      scrolledWith: [],
+      get childElementCount() {
+        return this.children.length
+      },
+      get firstElementChild() {
+        return this.children[0] ?? null
+      },
+      append(...items) {
+        for (const item of items) {
+          if (item && item._isFragment) {
+            this.append(...item.children)
+          } else {
+            item.parentNode = this
+            this.children.push(item)
+          }
+        }
+      },
+      replaceChildren() {
+        this.children = []
+        this.innerHTML = ''
+      },
+      remove() {
+        if (!this.parentNode) return
+        const idx = this.parentNode.children.indexOf(this)
+        if (idx >= 0) this.parentNode.children.splice(idx, 1)
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] ?? null
+      },
+      querySelectorAll(sel) {
+        const wanted = sel.split('.').filter(Boolean)
+        return this.children.filter(child => wanted.every(cls => child.classList.contains(cls)))
+      },
+      scrollIntoView(opts) {
+        this.scrolledWith.push(opts)
+      },
+    }
+    return node
+  }
+
+  const elements = {
+    'log-console': createFakeEl('div'),
+    'console-search': Object.assign(createFakeEl('input'), { value: '', focused: false, focus() { this.focused = true } }),
+    'console-search-clear': createFakeEl('button'),
+    'console-match-count': createFakeEl('span'),
+    'console-error-count': createFakeEl('span'),
+    'console-prev-error': createFakeEl('button'),
+    'console-next-error': createFakeEl('button'),
+    'jump-latest': createFakeEl('button'),
+  }
+  elements['jump-latest'].hidden = true
+
+  const sampleLogs = [
+    { source: 'stdout', category: 'game', timestamp: '12:00:01', text: 'INFO Absinth booted cleanly (0 errors)' },
+    { source: 'stderr', category: 'game', timestamp: '12:00:02', text: 'WARN texture pool near budget' },
+    { source: 'stderr', category: 'game', timestamp: '12:00:03', text: 'ERROR failed to open pak0.rpf' },
+    { source: 'stdout', category: 'shaders', timestamp: '12:00:04', text: 'warning: shader cache rebuild recommended' },
+    { source: 'stderr', category: 'shaders', timestamp: '12:00:05', text: 'DXIL translate failed: invalid op' },
+    { source: 'stderr', category: 'game', timestamp: '12:00:06', text: "thread 'main' panicked at crates/larp/src/main.rs:42" },
+    { source: 'stdout', category: 'game', timestamp: '12:00:07', text: 'unhandled exception 0xC0000005' },
+    { source: 'stdout', category: 'game', timestamp: '12:00:08', text: 'synthetic level error', level: 'error' },
+  ]
+
+  const vmState = {
+    document: {
+      createElement: tag => createFakeEl(tag),
+      createDocumentFragment: () => ({ _isFragment: true, children: [], append(...items) { this.children.push(...items) } }),
+    },
+    MAX_LOG_LINES: 8000,
+    logLines: sampleLogs,
+    logFilter: 'all',
+    consoleSearch: '',
+    consoleErrorJumpIndex: -1,
+    autoScroll: true,
+    icons,
+    t,
+    esc,
+    tx: (...args) => esc(t(...args)),
+    renderChoices,
+    renderSwitch,
+    renderCrashAnalyzerCard: () => '',
+    crashAnalyzerViewState: () => ({}),
+    el: id => elements[id] ?? null,
+    setAutoScroll(next) {
+      vmState.autoScroll = next
+    },
+    setNotice() {},
+    updateConsoleFilterCounts() {},
+  }
+  runInNewContext(
+    compileMainFunctions([
+      'classifyLogSeverity',
+      'lineMatchesConsoleQuery',
+      'filteredLogs',
+      'logFilterCounts',
+      'createLogRowElement',
+      'updateConsoleToolbarMeta',
+      'jumpConsoleError',
+      'renderConsole',
+      'appendConsoleLines',
+      'runAction',
+    ]),
+    vmState,
+  )
+
+  // 1. Severity classification detects errors, warnings, and clean info lines accurately.
+  assert.equal(vmState.classifyLogSeverity(sampleLogs[0]), 'info')
+  assert.equal(vmState.classifyLogSeverity(sampleLogs[1]), 'warn')
+  assert.equal(vmState.classifyLogSeverity(sampleLogs[2]), 'error')
+  assert.equal(vmState.classifyLogSeverity(sampleLogs[3]), 'warn')
+  assert.equal(vmState.classifyLogSeverity(sampleLogs[4]), 'error')
+  assert.equal(vmState.classifyLogSeverity(sampleLogs[5]), 'error')
+  assert.equal(vmState.classifyLogSeverity(sampleLogs[6]), 'error')
+  assert.equal(vmState.classifyLogSeverity(sampleLogs[7]), 'error')
+
+  // 2. renderConsole renders search input, clear button, match counter, error pill, and Prev/Next error controls.
+  const consoleHtml = vmState.renderConsole()
+  assert.ok(consoleHtml.includes('id="console-search"'))
+  assert.ok(consoleHtml.includes('id="console-search-clear"'))
+  assert.ok(consoleHtml.includes('id="console-match-count"'))
+  assert.ok(consoleHtml.includes('id="console-error-count"'))
+  assert.ok(consoleHtml.includes('id="console-prev-error"'))
+  assert.ok(consoleHtml.includes('data-action="console-prev-error"'))
+  assert.ok(consoleHtml.includes('id="console-next-error"'))
+  assert.ok(consoleHtml.includes('data-action="console-next-error"'))
+
+  // 3. Initial full render marks .log-line.is-error / .log-line.is-warn and populates error pill (5 errors).
+  vmState.appendConsoleLines(sampleLogs, true)
+  const out = elements['log-console']
+  assert.equal(out.children.length, 8)
+  assert.ok(out.children[1].classList.contains('log-line') && out.children[1].classList.contains('is-warn'))
+  assert.ok(out.children[2].classList.contains('log-line') && out.children[2].classList.contains('is-error'))
+  assert.equal(elements['console-match-count'].hidden, true)
+  assert.equal(elements['console-search-clear'].hidden, true)
+  assert.equal(elements['console-error-count'].hidden, false)
+  assert.equal(elements['console-error-count'].textContent, '5 errors')
+  assert.equal(elements['console-prev-error'].disabled, false)
+  assert.equal(elements['console-next-error'].disabled, false)
+
+  // 4. Case-insensitive live search narrows displayed rows, updates match count, and updates error count to 1 error.
+  vmState.consoleSearch = 'SHADER'
+  vmState.appendConsoleLines(sampleLogs, true)
+  assert.equal(out.children.length, 1)
+  assert.ok(out.children[0].classList.contains('is-warn'))
+  assert.equal(elements['console-match-count'].hidden, false)
+  assert.equal(elements['console-match-count'].textContent, '1 match')
+  assert.equal(elements['console-search-clear'].hidden, false)
+  assert.equal(elements['console-error-count'].hidden, true)
+  assert.equal(elements['console-prev-error'].disabled, true)
+  assert.equal(elements['console-next-error'].disabled, true)
+
+  // 5. Search matching 2 error rows enables Prev/Next Error jump, highlights .is-jump-target, and scrolls centered.
+  vmState.consoleSearch = 'FAILED'
+  vmState.appendConsoleLines(sampleLogs, true)
+  assert.equal(out.children.length, 2)
+  assert.equal(elements['console-match-count'].textContent, '2 matches')
+  assert.equal(elements['console-error-count'].hidden, false)
+  assert.equal(elements['console-error-count'].textContent, '2 errors')
+
+  await vmState.runAction('console-next-error')
+  assert.equal(vmState.consoleErrorJumpIndex, 0)
+  assert.equal(out.children[0].classList.contains('is-jump-target'), true)
+  assert.equal(out.children[1].classList.contains('is-jump-target'), false)
+  assert.equal(out.children[0].scrolledWith.at(-1)?.block, 'center')
+  assert.equal(vmState.autoScroll, false)
+  assert.equal(elements['console-error-count'].textContent, '2 errors (1/2)')
+
+  await vmState.runAction('console-next-error')
+  assert.equal(vmState.consoleErrorJumpIndex, 1)
+  assert.equal(out.children[0].classList.contains('is-jump-target'), false)
+  assert.equal(out.children[1].classList.contains('is-jump-target'), true)
+  assert.equal(out.children[1].scrolledWith.at(-1)?.block, 'center')
+  assert.equal(elements['console-error-count'].textContent, '2 errors (2/2)')
+
+  // Wrapping forward and backward.
+  await vmState.runAction('console-next-error')
+  assert.equal(vmState.consoleErrorJumpIndex, 0)
+  await vmState.runAction('console-prev-error')
+  assert.equal(vmState.consoleErrorJumpIndex, 1)
+
+  // 6. Category filter ("shaders") works seamlessly alongside cleared search and shows "1 error".
+  await vmState.runAction('console-clear-search')
+  assert.equal(vmState.consoleSearch, '')
+  assert.equal(elements['console-search'].focused, true)
+  vmState.logFilter = 'shaders'
+  vmState.appendConsoleLines(sampleLogs, true)
+  assert.equal(out.children.length, 2)
+  assert.equal(elements['console-error-count'].textContent, '1 error')
+
+  // 7. Non-matching search displays localized empty message.
+  vmState.consoleSearch = 'zzz-nonexistent'
+  vmState.appendConsoleLines(sampleLogs, true)
+  assert.equal(out.children.length, 0)
+  assert.ok(out.innerHTML.includes('No log lines match “zzz-nonexistent”.'))
+  assert.equal(elements['console-match-count'].textContent, '0 matches')
+
+  // 8. All Console search & error jump strings localize across all 12 locales with zero VODKA leaks.
+  for (const code of languages) {
+    await setLanguage(code, null)
+    for (const key of ['Search console output…', 'Previous error', 'Next error', '1 error', '{0} errors', '{0} matches']) {
+      const translated = t(key, 3)
+      assert.ok(translated.trim(), `${code}: ${key}`)
+      assert.doesNotMatch(translated, /\bVODKA\b/, `${code}: ${key}`)
     }
   }
   await setLanguage('en', null)

@@ -20,7 +20,23 @@ const BUCKETS: usize = 10_000;
 const OVERFLOW_US: u32 = BUCKETS as u32 * BUCKET_US;
 const PERIODIC_FLUSH_MS: u64 = 10_000;
 
-/// Accumulates exact frame totals and a fixed 40 KB frame-time histogram.
+/// Maximum timeline points retained in memory and persisted to `session-latest.json`
+/// (`120 * 32 B = 3,840 B < 4 KB`).
+pub const MAX_TIMELINE_POINTS: usize = 120;
+/// Base timeline sampling cadence (~5 seconds) before automatic 2x downsampling.
+pub const TIMELINE_BASE_INTERVAL_SECS: u64 = 5;
+
+/// One sampled (or downsampled) session timeline point serialized into `session-latest.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimelineSample {
+    pub t_sec: u64,
+    pub fps: f64,
+    pub frame_ms: f64,
+    pub vram_mb: Option<u32>,
+}
+
+/// Accumulates exact frame totals, a fixed 40 KB frame-time histogram,
+/// and a bounded `<= 120`-point session timeline (< 4 KB).
 #[derive(Clone, Debug)]
 pub struct SessionTracker {
     buckets: Vec<u32>,
@@ -30,6 +46,12 @@ pub struct SessionTracker {
     hitch_count: u64,
     vram_peak_bytes: u64,
     vram_sampled: bool,
+    latest_vram_bytes: Option<u64>,
+    timeline: Vec<TimelineSample>,
+    timeline_interval_secs: u64,
+    next_sample_sec: u64,
+    window_frames: u64,
+    window_us: u128,
     started_at: u64,
     pid: u32,
 }
@@ -52,6 +74,54 @@ pub struct SessionMetrics {
     pub p99_fps: Option<f64>,
     pub hitch_count: u64,
     pub vram_peak_mb: Option<u64>,
+    pub timeline: Vec<TimelineSample>,
+}
+
+fn merge_timeline_slice(slice: &[TimelineSample]) -> TimelineSample {
+    let last = slice.last().expect("non-empty timeline bucket");
+    let mut sum_ms = 0.0f64;
+    let mut count = 0usize;
+    let mut max_vram: Option<u32> = None;
+    for s in slice {
+        if s.frame_ms.is_finite() && s.frame_ms > 0.0 {
+            sum_ms += s.frame_ms;
+            count += 1;
+        }
+        if let Some(v) = s.vram_mb {
+            max_vram = Some(max_vram.map_or(v, |prev| prev.max(v)));
+        }
+    }
+    let frame_ms = if count > 0 { sum_ms / (count as f64) } else { 0.0 };
+    let fps = if frame_ms > 0.0 && frame_ms.is_finite() {
+        1000.0 / frame_ms
+    } else {
+        0.0
+    };
+    TimelineSample {
+        t_sec: last.t_sec,
+        fps: if fps.is_finite() { fps } else { 0.0 },
+        frame_ms: if frame_ms.is_finite() { frame_ms } else { 0.0 },
+        vram_mb: max_vram,
+    }
+}
+
+/// Cleanly downsamples `samples` to at most `max_points` contiguous time buckets,
+/// preserving monotonic timestamps, mean frame time, harmonic FPS, and peak VRAM per bucket.
+pub fn downsample_timeline(samples: &[TimelineSample], max_points: usize) -> Vec<TimelineSample> {
+    if max_points == 0 || samples.is_empty() {
+        return Vec::new();
+    }
+    if samples.len() <= max_points {
+        return samples.to_vec();
+    }
+    let n = samples.len();
+    let mut out = Vec::with_capacity(max_points);
+    for i in 0..max_points {
+        let start = i * n / max_points;
+        let end = ((i + 1) * n / max_points).max(start + 1).min(n);
+        out.push(merge_timeline_slice(&samples[start..end]));
+    }
+    out
 }
 
 impl SessionTracker {
@@ -64,12 +134,26 @@ impl SessionTracker {
             hitch_count: 0,
             vram_peak_bytes: 0,
             vram_sampled: false,
+            latest_vram_bytes: None,
+            timeline: Vec::new(),
+            timeline_interval_secs: TIMELINE_BASE_INTERVAL_SECS,
+            next_sample_sec: TIMELINE_BASE_INTERVAL_SECS,
+            window_frames: 0,
+            window_us: 0,
             started_at,
             pid,
         }
     }
 
     pub fn record_frame(&mut self, dt_us: u32, is_hitch: bool) {
+        let elapsed_secs = (self.total_us.saturating_add(u128::from(dt_us)) / 1_000_000)
+            .min(u128::from(u64::MAX)) as u64;
+        self.record_frame_at(dt_us, is_hitch, elapsed_secs);
+    }
+
+    /// Records one presented frame at `elapsed_secs` since session start,
+    /// sampling the bounded session timeline roughly every 5 s (or 2^k * 5 s after compaction).
+    pub fn record_frame_at(&mut self, dt_us: u32, is_hitch: bool, elapsed_secs: u64) {
         self.frames = self.frames.saturating_add(1);
         self.total_us = self.total_us.saturating_add(u128::from(dt_us));
         if is_hitch {
@@ -81,11 +165,54 @@ impl SessionTracker {
         } else {
             self.overflow_us.push(dt_us);
         }
+
+        self.window_frames = self.window_frames.saturating_add(1);
+        self.window_us = self.window_us.saturating_add(u128::from(dt_us));
+        if elapsed_secs >= self.next_sample_sec {
+            if self.timeline.len() >= MAX_TIMELINE_POINTS {
+                let old_interval = self.timeline_interval_secs;
+                self.compact_timeline_in_place();
+                self.next_sample_sec = self.next_sample_sec.saturating_add(old_interval);
+            }
+            if elapsed_secs >= self.next_sample_sec {
+                if let Some(sample) = self.build_window_sample(elapsed_secs) {
+                    self.timeline.push(sample);
+                }
+                self.window_frames = 0;
+                self.window_us = 0;
+                self.next_sample_sec = elapsed_secs.saturating_add(self.timeline_interval_secs);
+            }
+        }
+    }
+
+    fn build_window_sample(&self, t_sec: u64) -> Option<TimelineSample> {
+        if self.window_frames == 0 || self.window_us == 0 {
+            return None;
+        }
+        let frame_ms = (self.window_us as f64) / (self.window_frames as f64) / 1000.0;
+        let fps = (self.window_frames as f64) * 1_000_000.0 / (self.window_us as f64);
+        if !frame_ms.is_finite() || frame_ms <= 0.0 || !fps.is_finite() {
+            return None;
+        }
+        let vram_mb = self
+            .latest_vram_bytes
+            .map(|b| u32::try_from(b >> 20).unwrap_or(u32::MAX));
+        Some(TimelineSample { t_sec, fps, frame_ms, vram_mb })
+    }
+
+    fn compact_timeline_in_place(&mut self) {
+        let mut compacted = Vec::with_capacity(self.timeline.len().div_ceil(2));
+        for pair in self.timeline.chunks(2) {
+            compacted.push(merge_timeline_slice(pair));
+        }
+        self.timeline = compacted;
+        self.timeline_interval_secs = self.timeline_interval_secs.saturating_mul(2);
     }
 
     pub fn record_vram_bytes(&mut self, bytes: u64) {
         self.vram_sampled = true;
         self.vram_peak_bytes = self.vram_peak_bytes.max(bytes);
+        self.latest_vram_bytes = Some(bytes);
     }
 
     #[inline]
@@ -173,6 +300,7 @@ impl SessionTracker {
                 p99_fps: None,
                 hitch_count: self.hitch_count,
                 vram_peak_mb,
+                timeline: Vec::new(),
             };
         }
 
@@ -209,6 +337,18 @@ impl SessionTracker {
             (None, None, None, None)
         };
 
+        let mut timeline = self.timeline.clone();
+        if let Some(tail_t) = match timeline.last() {
+            Some(last) => Some(duration_secs.max(last.t_sec.saturating_add(1))),
+            None => Some(duration_secs),
+        } && let Some(tail) = self.build_window_sample(tail_t)
+        {
+            timeline.push(tail);
+            if timeline.len() > MAX_TIMELINE_POINTS {
+                timeline = downsample_timeline(&timeline, MAX_TIMELINE_POINTS);
+            }
+        }
+
         SessionMetrics {
             pid: self.pid,
             started_at: self.started_at,
@@ -225,6 +365,7 @@ impl SessionTracker {
             p99_fps,
             hitch_count: self.hitch_count,
             vram_peak_mb,
+            timeline,
         }
     }
 }
@@ -247,6 +388,13 @@ impl SessionMetrics {
                 out.push_str("0.000");
             }
         }
+        fn push_f64_1(out: &mut String, val: f64) {
+            if val.is_finite() {
+                let _ = write!(out, "{val:.1}");
+            } else {
+                out.push_str("0.0");
+            }
+        }
         fn push_opt_u64(out: &mut String, val: Option<u64>) {
             match val {
                 Some(v) => {
@@ -256,7 +404,7 @@ impl SessionMetrics {
             }
         }
 
-        let mut out = String::with_capacity(384);
+        let mut out = String::with_capacity(384 + self.timeline.len() * 64);
         let _ = writeln!(out, "{{");
         let _ = writeln!(out, "  \"version\": 1,");
         let _ = writeln!(out, "  \"pid\": {},", self.pid);
@@ -284,7 +432,27 @@ impl SessionMetrics {
         let _ = writeln!(out, "  \"hitchCount\": {},", self.hitch_count);
         out.push_str("  \"vramPeakMb\": ");
         push_opt_u64(&mut out, self.vram_peak_mb);
-        out.push_str("\n}\n");
+        out.push_str(",\n  \"timeline\": [");
+        for (i, sample) in self.timeline.iter().enumerate() {
+            if i == 0 {
+                out.push('\n');
+            } else {
+                out.push_str(",\n");
+            }
+            out.push_str("    { \"tSec\": ");
+            let _ = write!(out, "{}", sample.t_sec);
+            out.push_str(", \"fps\": ");
+            push_f64_1(&mut out, sample.fps);
+            out.push_str(", \"frameMs\": ");
+            push_f64_1(&mut out, sample.frame_ms);
+            out.push_str(", \"vramMb\": ");
+            push_opt_u64(&mut out, sample.vram_mb.map(u64::from));
+            out.push_str(" }");
+        }
+        if !self.timeline.is_empty() {
+            out.push_str("\n  ");
+        }
+        out.push_str("]\n}\n");
         out
     }
 
@@ -420,8 +588,9 @@ pub fn record_frame(dt_us: u32, is_hitch: bool) {
     let Some(session) = GLOBAL.get() else {
         return;
     };
+    let elapsed_secs = session.started_instant.elapsed().as_secs();
     let mut tracker = session.tracker.lock().unwrap_or_else(|e| e.into_inner());
-    tracker.record_frame(dt_us, is_hitch);
+    tracker.record_frame_at(dt_us, is_hitch, elapsed_secs);
 }
 
 /// Records a dedicated VRAM sample (in bytes) to track peak usage.
@@ -504,6 +673,7 @@ mod tests {
                 p99_fps: None,
                 hitch_count: hitches,
                 vram_peak_mb,
+                timeline: Vec::new(),
             };
         }
         let mut sorted = samples_us.to_vec();
@@ -549,6 +719,7 @@ mod tests {
             p99_fps,
             hitch_count: hitches,
             vram_peak_mb,
+            timeline: Vec::new(),
         }
     }
 
@@ -689,5 +860,82 @@ mod tests {
         assert_eq!(read_back, json);
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeline_sampling_downsamples_cleanly_under_memory_budget_and_serializes() {
+        // Memory cap check: 120 TimelineSample points fit strictly under 4 KB.
+        assert!(
+            std::mem::size_of::<TimelineSample>() * MAX_TIMELINE_POINTS < 4096,
+            "timeline storage exceeded 4 KB: {} bytes",
+            std::mem::size_of::<TimelineSample>() * MAX_TIMELINE_POINTS
+        );
+
+        // Short 18-second session at ~60 fps -> 3 five-second samples + 1 trailing sample.
+        let mut short = SessionTracker::new(1_700_000_000, 1111);
+        short.record_vram_bytes(6_420 << 20);
+        for sec in 0..18u64 {
+            for _ in 0..60 {
+                short.record_frame_at(16_300, false, sec);
+            }
+        }
+        let m_short = short.metrics(18, 1_700_000_018);
+        assert_eq!(m_short.timeline.len(), 4);
+        assert_eq!(m_short.timeline[0].t_sec, 5);
+        assert_eq!(m_short.timeline[1].t_sec, 10);
+        assert_eq!(m_short.timeline[2].t_sec, 15);
+        assert_eq!(m_short.timeline[3].t_sec, 18);
+        assert_eq!(m_short.timeline[0].vram_mb, Some(6420));
+        assert!((m_short.timeline[0].frame_ms - 16.3).abs() < 0.05);
+        assert!((m_short.timeline[0].fps - (1000.0 / 16.3)).abs() < 0.1);
+
+        let json = m_short.to_json();
+        assert!(json.contains("\"timeline\": ["));
+        assert!(json.contains("{ \"tSec\": 5, \"fps\": 61.3, \"frameMs\": 16.3, \"vramMb\": 6420 }"));
+        assert!(!json.contains("NaN") && !json.contains("Inf"));
+
+        // Long 2-hour session (7,200 seconds = 1,440 raw 5s ticks): in-memory timeline
+        // compacts automatically, stays strictly <= 120 points, monotonic, and accurate.
+        let mut long = SessionTracker::new(1_700_000_000, 2222);
+        for sec in 1..=7_200u64 {
+            // Alternate VRAM & FPS across session halves to verify downsampling preserves trends.
+            let vram_mb = if sec <= 3_600 { 5_500u64 } else { 7_100u64 };
+            long.record_vram_bytes(vram_mb << 20);
+            let dt_us = if sec <= 3_600 { 16_000 } else { 20_000 };
+            long.record_frame_at(dt_us, false, sec);
+            assert!(long.timeline.len() <= MAX_TIMELINE_POINTS);
+        }
+        let m_long = long.metrics(7_200, 1_700_007_200);
+        assert!(m_long.timeline.len() <= MAX_TIMELINE_POINTS);
+        assert!(m_long.timeline.len() >= 60);
+        for win in m_long.timeline.windows(2) {
+            assert!(win[0].t_sec < win[1].t_sec, "non-monotonic timeline: {win:?}");
+        }
+        assert_eq!(m_long.timeline.first().unwrap().vram_mb, Some(5_500));
+        assert_eq!(m_long.timeline.last().unwrap().vram_mb, Some(7_100));
+        assert!((m_long.timeline.first().unwrap().frame_ms - 16.0).abs() < 0.1);
+        assert!((m_long.timeline.last().unwrap().frame_ms - 20.0).abs() < 0.1);
+
+        // Direct `downsample_timeline` check with null VRAM + NaN safety.
+        let raw: Vec<TimelineSample> = (1..=300u64)
+            .map(|i| TimelineSample {
+                t_sec: i * 5,
+                fps: 60.0,
+                frame_ms: 16.667,
+                vram_mb: if i % 10 == 0 { Some(6000 + i as u32) } else { None },
+            })
+            .collect();
+        let ds = downsample_timeline(&raw, MAX_TIMELINE_POINTS);
+        assert_eq!(ds.len(), MAX_TIMELINE_POINTS);
+        assert_eq!(ds.last().unwrap().t_sec, 1500);
+        for win in ds.windows(2) {
+            assert!(win[0].t_sec < win[1].t_sec);
+        }
+
+        // Empty / null VRAM JSON serialization check.
+        let mut no_vram = SessionTracker::new(100, 3333);
+        no_vram.record_frame_at(16_667, false, 5);
+        let j_null = no_vram.metrics(5, 105).to_json();
+        assert!(j_null.contains("\"vramMb\": null"));
     }
 }

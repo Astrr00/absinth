@@ -154,6 +154,12 @@ pub struct LaunchOptions {
     /// Show the live Co-op peer/status HUD overlay in-game (`LARP_COOP_HUD`).
     #[serde(default = "default_true")]
     pub coop_hud: bool,
+    /// Automatically create a rolling ZIP backup of active saves before launching Play.
+    #[serde(default = "default_true")]
+    pub auto_save_backup: bool,
+    /// Number of rolling auto-save backups to retain (1..=10).
+    #[serde(default = "default_auto_save_backup_keep")]
+    pub auto_save_backup_keep: u8,
     /// Custom environment variables (Settings -> Advanced), one `KEY=VALUE` line each, as typed:
     /// `#` comments and blank lines are kept. Checked by [`custom_env`].
     pub custom_env: Vec<String>,
@@ -161,6 +167,10 @@ pub struct LaunchOptions {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_auto_save_backup_keep() -> u8 {
+    DEFAULT_AUTO_SAVE_BACKUP_KEEP
 }
 
 fn default_perf_overlay_loc() -> String {
@@ -235,6 +245,8 @@ impl Default for LaunchOptions {
             coop_name: String::new(),
             coop_sync_world: true,
             coop_hud: true,
+            auto_save_backup: true,
+            auto_save_backup_keep: DEFAULT_AUTO_SAVE_BACKUP_KEEP,
             custom_env: Vec::new(),
         }
     }
@@ -295,6 +307,9 @@ pub const MIN_OVERLAY_OPACITY: u8 = 25;
 pub const MAX_OVERLAY_OPACITY: u8 = 100;
 pub const SUPPORTED_COOP_MODES: &[&str] = &["off", "host", "join", "loopback"];
 pub const DEFAULT_COOP_PORT: u16 = 27060;
+pub const DEFAULT_AUTO_SAVE_BACKUP_KEEP: u8 = 5;
+pub const MIN_AUTO_SAVE_BACKUP_KEEP: u8 = crate::save_backup::MIN_AUTO_BACKUPS as u8;
+pub const MAX_AUTO_SAVE_BACKUP_KEEP: u8 = crate::save_backup::MAX_AUTO_BACKUPS as u8;
 
 /// The launcher window as it was last left (#1150). The frontend saves it.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -650,6 +665,14 @@ impl Config {
                     config.launch.coop_name = trimmed_name.to_owned();
                     dirty = true;
                 }
+                let clamped_backups = config
+                    .launch
+                    .auto_save_backup_keep
+                    .clamp(MIN_AUTO_SAVE_BACKUP_KEEP, MAX_AUTO_SAVE_BACKUP_KEEP);
+                if clamped_backups != config.launch.auto_save_backup_keep {
+                    config.launch.auto_save_backup_keep = clamped_backups;
+                    dirty = true;
+                }
                 if split_env_lines(&mut config.launch.custom_env) {
                     dirty = true;
                 }
@@ -764,6 +787,11 @@ impl Config {
         ensure!(
             !options.coop_name.contains(['\0', '\r', '\n']) && options.coop_name.chars().count() <= 24,
             "Co-op player name must be at most 24 characters"
+        );
+        ensure!(
+            (MIN_AUTO_SAVE_BACKUP_KEEP..=MAX_AUTO_SAVE_BACKUP_KEEP)
+                .contains(&options.auto_save_backup_keep),
+            "Auto-save backup retention must be between 1 and 10"
         );
         ensure!(
             matches!(options.anisotropy.as_str(), "default" | "2" | "4" | "8" | "16"),
@@ -1199,8 +1227,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("launcher-config.json");
         // What another launcher saved after this one started: only the file counts.
-        let mut config = Config::default();
-        config.language = "de".into();
+        let mut config = Config {
+            language: "de".into(),
+            ..Config::default()
+        };
         config.launch.console = "series-x".into();
         config.launch.play_after_shaders = true;
         config.launch.custom_env = vec!["# overlay".into(), "DXVK_HUD=fps".into()];
@@ -1659,5 +1689,55 @@ mod tests {
         fs::write(&path, r#"{"launch":{"perfOverlayLoc":"invalid"}}"#).unwrap();
         let fallback = Config::load(dir.path()).unwrap();
         assert_eq!(fallback.launch.perf_overlay_loc, "off");
+    }
+
+    #[test]
+    fn auto_save_backup_defaults_without_rewriting_validates_and_clamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        let legacy = r#"{"launch":{"console":"series-x"}}"#;
+        fs::write(&path, legacy).unwrap();
+
+        let mut config = Config::load(dir.path()).unwrap();
+        assert!(config.launch.auto_save_backup);
+        assert_eq!(
+            config.launch.auto_save_backup_keep,
+            DEFAULT_AUTO_SAVE_BACKUP_KEEP
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            legacy,
+            "loading a legacy config without autoSaveBackup must not rewrite the file"
+        );
+
+        config.launch.auto_save_backup = false;
+        config.launch.auto_save_backup_keep = 8;
+        config.save(dir.path()).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["launch"]["autoSaveBackup"], false);
+        assert_eq!(saved["launch"]["autoSaveBackupKeep"], 8);
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+
+        for bad_keep in [0u8, 11, 255] {
+            let mut bad = config.clone();
+            bad.launch.auto_save_backup_keep = bad_keep;
+            assert!(bad.validate().is_err(), "{bad_keep}");
+        }
+
+        fs::write(&path, r#"{"launch":{"autoSaveBackupKeep":0}}"#).unwrap();
+        let clamped_low = Config::load(dir.path()).unwrap();
+        assert_eq!(
+            clamped_low.launch.auto_save_backup_keep,
+            MIN_AUTO_SAVE_BACKUP_KEEP
+        );
+        clamped_low.validate().unwrap();
+
+        fs::write(&path, r#"{"launch":{"autoSaveBackupKeep":99}}"#).unwrap();
+        let clamped_high = Config::load(dir.path()).unwrap();
+        assert_eq!(
+            clamped_high.launch.auto_save_backup_keep,
+            MAX_AUTO_SAVE_BACKUP_KEEP
+        );
+        clamped_high.validate().unwrap();
     }
 }

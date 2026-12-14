@@ -1,27 +1,38 @@
-//! Per-frame script-thread Co-op synchronization engine.
+//! Per-frame script-thread Co-op synchronization engine (Stage 2).
 //!
 //! Runs strictly on the elected persistent game script thread (`script_vm`):
-//! - Reads local player ped / vehicle / clock / weather state and pushes to the UDP mailbox.
+//! - Reads local player ped / vehicle / seat / weapon / aim / waypoint / clock / weather state
+//!   and pushes to the UDP mailbox.
 //! - Spawns, smoothly interpolates, and cleans up remote peer peds and vehicles with
 //!   distance culling (`350 m` despawn / `300 m` spawn) to protect 8 GB VRAM & entity pools.
+//! - Seats remote passengers directly inside the local player's vehicle when within `4.5 m`
+//!   sharing the same vehicle model on a distinct seat (`seat_index`), and cleanly detaches /
+//!   respawns their own car if they separate beyond `8.0 m` or exit.
+//! - Maintains distinct per-peer minimap blips and synced pause-map waypoint blips.
 //! - Synchronizes host weather & clock onto connected clients when enabled.
-//! - Publishes a compact live Co-op HUD panel to `larp_gpu::overlay::show_coop`.
+//! - Publishes a compact live 34-column Co-op HUD panel with a rolling event feed to
+//!   `larp_gpu::overlay::show_coop`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use larp_gpu::overlay::{Band, Panel, Row, Span, Tone};
 
 use super::net::{CoopConfig, CoopMailbox, CoopMode, NetSnapshot, RemotePeerView};
 use super::protocol::{
-    FLAG_DEAD, FLAG_IN_VEHICLE, FLAG_RUNNING, FLAG_SPRINTING, FLAG_SWIMMING, PlayerStatePacket,
-    WorldSyncPacket,
+    AIM_FLAG_AIMING, AIM_FLAG_RELOADING, AIM_FLAG_SHOOTING, FLAG_DEAD, FLAG_IN_VEHICLE,
+    FLAG_RUNNING, FLAG_SPRINTING, FLAG_SWIMMING, MAX_PASSENGER_SEAT, PlayerStatePacket,
+    SEAT_DRIVER, SEAT_ON_FOOT, WorldSyncPacket,
 };
 use super::script_vm::{AsyncSpawner, Entity, PendingSpawn, ScriptVm, SpawnPoll, Vec3, joaat};
+use super::stage2_natives;
 
 /// Distance culling thresholds (meters) with hysteresis to avoid spawn thrash.
 const SPAWN_DISTANCE_M: f32 = 300.0;
 const DESPAWN_DISTANCE_M: f32 = 350.0;
+/// Shared-vehicle passenger attach/detach proximity hysteresis (meters).
+const SHARED_VEH_ATTACH_DIST_M: f32 = 4.5;
+const SHARED_VEH_DETACH_DIST_M: f32 = 8.0;
 /// Snap directly instead of lerping if target jumps farther than this (e.g. teleport).
 const TELEPORT_SNAP_M: f32 = 25.0;
 /// Maximum dead-reckoning lead window (seconds) between 25 Hz UDP state packets.
@@ -33,10 +44,29 @@ const TELEPORT_Z_CLEARANCE_M: f32 = 0.5;
 /// Fallback story player model key (`player_story000_00`) if a peer hasn't reported one yet.
 const FALLBACK_PED_MODEL: u64 = 0x6B13_B6B4_3F95_9856;
 const HUD_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+const WAYPOINT_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const WAYPOINT_CHANGE_EPS_M: f32 = 1.0;
 const WORLD_APPLY_INTERVAL: Duration = Duration::from_secs(1);
 const LIGHTS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const MODEL_LOAD_TIMEOUT_FRAMES: u32 = 180;
 const BLIP_RETRY_COOLDOWN_FRAMES: u32 = 120;
+const EVENT_FEED_MAX: usize = 3;
+const EVENT_FEED_TTL: Duration = Duration::from_secs(8);
+const EVENT_FEED_FADE_START: Duration = Duration::from_secs(5);
+
+/// Ordered retail 1.0.2.1 blip style candidates for synced peer map waypoints
+/// (probed separately from player blips so waypoint markers stay visually distinct).
+const WAYPOINT_BLIP_STYLE_CANDIDATES: &[u32] = &[
+    joaat("BLIP_STYLE_WAYPOINT"),
+    joaat("BLIP_STYLE_OBJECTIVE"),  // 0x1857_A152 (verified in retail exe)
+    joaat("BLIP_STYLE_GPS"),
+    joaat("BLIP_STYLE_AREA"),
+    joaat("BLIP_STYLE_DEBUG_PINK"), // 0x9A7F_B0BF (verified internal BLIP_CREATE caller)
+    joaat("BLIP_STYLE_BUDDY"),      // 0x811F_9939 (verified in retail exe)
+    0x4575_7068,
+    0x7CB9_547E,
+    0xF5B0_11D4,
+];
 
 /// Ordered retail 1.0.2.1 blip style candidates probed until `MAP::BLIP_ADD_FOR_COORDS`
 /// accepts one from the loaded `blip_styles` table (caching the first hit for the session).
@@ -78,6 +108,78 @@ const PEER_FALLBACK_MODIFIERS: &[u32; 8] = &[
     joaat("BLIP_MODIFIER_OBJECTIVE"),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoopEventKind {
+    Join,
+    Leave,
+    Waypoint,
+    Teleport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoopEvent {
+    pub text: String,
+    pub at: Instant,
+    pub kind: CoopEventKind,
+}
+
+/// Bounded rolling Co-op HUD event feed (max 3 events, dims after 5s, fades out after 8s).
+#[derive(Debug, Default)]
+pub struct CoopEventFeed {
+    events: VecDeque<CoopEvent>,
+}
+
+impl CoopEventFeed {
+    pub fn push(&mut self, kind: CoopEventKind, text: String, now: Instant) {
+        self.prune(now);
+        self.events.push_back(CoopEvent { text, at: now, kind });
+        while self.events.len() > EVENT_FEED_MAX {
+            self.events.pop_front();
+        }
+    }
+
+    pub fn prune(&mut self, now: Instant) -> bool {
+        let before = self.events.len();
+        self.events.retain(|e| now.saturating_duration_since(e.at) < EVENT_FEED_TTL);
+        self.events.len() != before
+    }
+
+    pub fn clear(&mut self) {
+        self.events.clear();
+    }
+
+    pub fn active(&self, now: Instant) -> Vec<(&CoopEvent, Tone)> {
+        self.events
+            .iter()
+            .filter_map(|e| {
+                let age = now.saturating_duration_since(e.at);
+                if age >= EVENT_FEED_TTL {
+                    return None;
+                }
+                let tone = if age >= EVENT_FEED_FADE_START {
+                    Tone::Dim
+                } else {
+                    match e.kind {
+                        CoopEventKind::Join => Tone::Now,
+                        CoopEventKind::Leave => Tone::Later,
+                        CoopEventKind::Waypoint | CoopEventKind::Teleport => Tone::Text,
+                    }
+                };
+                Some((e, tone))
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LocalVehicleInfo {
+    veh: Entity,
+    model: u64,
+    pos: [f32; 3],
+    seat_index: i8,
+    max_passengers: i8,
+}
+
 #[derive(Debug)]
 enum SpawnPhase {
     Idle,
@@ -91,9 +193,16 @@ struct RemoteSlot {
     veh: Entity,
     veh_model: u64,
     seated_in_veh: bool,
+    seated_seat: i8,
+    /// Active shared-vehicle seating inside the local player's vehicle `(veh, seat_index)`.
+    shared_local_veh: Option<(Entity, i8)>,
+    applied_weapon_hash: u32,
     blip: i32,
     blip_in_veh: bool,
     blip_retry_wait: u32,
+    waypoint_blip: i32,
+    waypoint_pos: Option<[f32; 3]>,
+    waypoint_retry_wait: u32,
     veh_lights_mode: i32,
     cur_pos: [f32; 3],
     cur_rot: [f32; 3],
@@ -113,9 +222,15 @@ impl RemoteSlot {
             veh: Entity::INVALID,
             veh_model: 0,
             seated_in_veh: false,
+            seated_seat: SEAT_ON_FOOT,
+            shared_local_veh: None,
+            applied_weapon_hash: 0,
             blip: 0,
             blip_in_veh: false,
             blip_retry_wait: 0,
+            waypoint_blip: 0,
+            waypoint_pos: None,
+            waypoint_retry_wait: 0,
             veh_lights_mode: -1,
             cur_pos: [0.0; 3],
             cur_rot: [0.0; 3],
@@ -135,11 +250,52 @@ impl RemoteSlot {
         }
     }
 
-    fn cleanup(&mut self, vm: &ScriptVm, spawner: &mut AsyncSpawner) {
-        if let SpawnPhase::Spawning { task, .. } = std::mem::replace(&mut self.phase, SpawnPhase::Idle) {
-            spawner.abandon(task);
+    fn remove_waypoint_blip(&mut self, vm: &ScriptVm) {
+        if self.waypoint_blip != 0 {
+            vm.remove_blip(&mut self.waypoint_blip);
+        }
+        self.waypoint_pos = None;
+        self.waypoint_retry_wait = 0;
+    }
+
+    fn cancel_vehicle_spawn(&mut self, vm: &ScriptVm, spawner: &mut AsyncSpawner) {
+        let is_veh_task = matches!(
+            self.phase,
+            SpawnPhase::RequestingModel { is_vehicle: true, .. }
+                | SpawnPhase::Spawning { is_vehicle: true, .. }
+        );
+        if !is_veh_task {
+            return;
+        }
+        match std::mem::replace(&mut self.phase, SpawnPhase::Idle) {
+            SpawnPhase::RequestingModel { model, .. } => {
+                vm.set_model_as_no_longer_needed(model);
+            }
+            SpawnPhase::Spawning { model, task, .. } => {
+                spawner.abandon(task);
+                vm.set_model_as_no_longer_needed(model);
+            }
+            SpawnPhase::Idle => {}
+        }
+    }
+
+    /// Cleans up spawned ped/vehicle and player minimap blip (used for distance culling),
+    /// while preserving the peer's synced map waypoint blip across long distances.
+    fn cleanup_entities(&mut self, vm: &ScriptVm, spawner: &mut AsyncSpawner) {
+        match std::mem::replace(&mut self.phase, SpawnPhase::Idle) {
+            SpawnPhase::RequestingModel { model, .. } => {
+                vm.set_model_as_no_longer_needed(model);
+            }
+            SpawnPhase::Spawning { model, task, .. } => {
+                spawner.abandon(task);
+                vm.set_model_as_no_longer_needed(model);
+            }
+            SpawnPhase::Idle => {}
         }
         self.remove_blip(vm);
+        if self.shared_local_veh.take().is_some() && self.ped.is_valid() {
+            stage2_natives::clear_ped_tasks_immediately(vm, self.ped);
+        }
         if self.ped.is_valid() {
             vm.delete_ped(&mut self.ped);
         }
@@ -149,11 +305,19 @@ impl RemoteSlot {
         self.ped_model = 0;
         self.veh_model = 0;
         self.seated_in_veh = false;
+        self.seated_seat = SEAT_ON_FOOT;
+        self.applied_weapon_hash = 0;
         self.veh_lights_mode = -1;
         self.cur_vel = [0.0; 3];
         self.prev_target_pos = None;
         self.prev_target_at = None;
         self.has_pose = false;
+    }
+
+    /// Full slot cleanup on peer disconnect or Co-op shutdown (entities + all blips).
+    fn cleanup(&mut self, vm: &ScriptVm, spawner: &mut AsyncSpawner) {
+        self.cleanup_entities(vm, spawner);
+        self.remove_waypoint_blip(vm);
     }
 }
 
@@ -163,9 +327,11 @@ pub struct CoopSyncEngine {
     spawner: AsyncSpawner,
     slots: HashMap<u8, RemoteSlot>,
     resolved_blip_style: Option<u32>,
+    resolved_waypoint_blip_style: Option<u32>,
     last_tick: Option<Instant>,
     last_hud: Instant,
     hud_visible: bool,
+    hud_dirty: bool,
     last_world_apply: Instant,
     last_applied_weather: (u32, u32),
     last_lights_check: Instant,
@@ -173,6 +339,12 @@ pub struct CoopSyncEngine {
     prev_local_pos: Option<[f32; 3]>,
     prev_local_in_veh: bool,
     last_local_pos: [f32; 3],
+    last_local_veh: Option<LocalVehicleInfo>,
+    last_local_waypoint: Option<[f32; 3]>,
+    last_waypoint_poll: Instant,
+    known_peers: HashMap<u8, String>,
+    known_waypoints: HashMap<u8, Option<[f32; 3]>>,
+    event_feed: CoopEventFeed,
 }
 
 impl CoopSyncEngine {
@@ -184,9 +356,11 @@ impl CoopSyncEngine {
             spawner: AsyncSpawner::new(),
             slots: HashMap::new(),
             resolved_blip_style: None,
+            resolved_waypoint_blip_style: None,
             last_tick: None,
             last_hud: now - HUD_REFRESH_INTERVAL,
             hud_visible: false,
+            hud_dirty: true,
             last_world_apply: now - WORLD_APPLY_INTERVAL,
             last_applied_weather: (0, 0),
             last_lights_check: now - LIGHTS_CHECK_INTERVAL,
@@ -194,6 +368,12 @@ impl CoopSyncEngine {
             prev_local_pos: None,
             prev_local_in_veh: false,
             last_local_pos: [0.0; 3],
+            last_local_veh: None,
+            last_local_waypoint: None,
+            last_waypoint_poll: now - WAYPOINT_POLL_INTERVAL,
+            known_peers: HashMap::new(),
+            known_waypoints: HashMap::new(),
+            event_feed: CoopEventFeed::default(),
         }
     }
 
@@ -201,7 +381,7 @@ impl CoopSyncEngine {
         self.last_local_pos
     }
 
-    /// Removes every spawned remote entity and minimap blip cleanly on the script thread.
+    /// Removes every spawned remote entity and minimap/waypoint blip cleanly on the script thread.
     pub fn cleanup_all(&mut self, vm: &ScriptVm) {
         let ids: Vec<u8> = self.slots.keys().copied().collect();
         for id in ids {
@@ -209,6 +389,11 @@ impl CoopSyncEngine {
                 slot.cleanup(vm, &mut self.spawner);
             }
         }
+        self.known_peers.clear();
+        self.known_waypoints.clear();
+        self.event_feed.clear();
+        self.last_local_veh = None;
+        self.last_local_waypoint = None;
         self.spawner.sweep_orphans(vm);
         if self.hud_visible {
             larp_gpu::overlay::hide_coop();
@@ -225,8 +410,8 @@ impl CoopSyncEngine {
 
         self.spawner.sweep_orphans(vm);
 
-        // 1. Read local player state and publish to the UDP worker.
-        let local_pos = self.publish_local_state(vm, dt);
+        // 1. Read local player state & map waypoint and publish to the UDP worker.
+        let local_pos = self.publish_local_state(vm, dt, now);
         self.last_local_pos = local_pos;
 
         // Refresh day/night flag for consistent remote vehicle headlights.
@@ -241,9 +426,16 @@ impl CoopSyncEngine {
             return;
         };
 
+        // 2a. Update live rolling Co-op event feed (joins, leaves, synced waypoints).
+        let active_ids: HashSet<u8> = snap.peers.iter().map(|p| p.peer_id).collect();
+        if self.event_feed.prune(now) {
+            self.hud_dirty = true;
+        }
+        self.reconcile_peer_events(&snap.peers, &active_ids, now);
+
         // 2b. Handle queued F10 "Teleport to Peer" one-shot action on the elected script thread.
         if teleport_requested {
-            self.execute_teleport_to_closest_peer(vm, &snap.peers, local_pos);
+            self.execute_teleport_to_closest_peer(vm, &snap.peers, local_pos, now);
         }
 
         // 3. Apply host weather & clock on Join clients when live World Sync is enabled.
@@ -256,8 +448,7 @@ impl CoopSyncEngine {
             self.apply_world_sync(vm, ws);
         }
 
-        // 4. Sync remote peer entities & minimap blips.
-        let active_ids: HashSet<u8> = snap.peers.iter().map(|p| p.peer_id).collect();
+        // 4. Sync remote peer entities, shared-vehicle passengers, and minimap/waypoint blips.
         let gone: Vec<u8> = self
             .slots
             .keys()
@@ -269,10 +460,12 @@ impl CoopSyncEngine {
                 slot.cleanup(vm, &mut self.spawner);
             }
         }
+        let local_veh = self.last_local_veh;
         for peer in &snap.peers {
+            self.sync_peer_waypoint_blip(vm, peer.peer_id, peer.waypoint);
             if let Some(st) = peer.state {
                 let pkt_age_s = now.duration_since(peer.updated_at).as_secs_f32();
-                self.sync_remote_peer(vm, peer.peer_id, st, local_pos, dt, pkt_age_s, now);
+                self.sync_remote_peer(vm, peer.peer_id, st, local_pos, local_veh, dt, pkt_age_s, now);
             }
         }
 
@@ -282,19 +475,74 @@ impl CoopSyncEngine {
                 larp_gpu::overlay::hide_coop();
                 self.hud_visible = false;
             }
-        } else if !self.hud_visible || now.duration_since(self.last_hud) >= HUD_REFRESH_INTERVAL {
+        } else if !self.hud_visible
+            || self.hud_dirty
+            || now.duration_since(self.last_hud) >= HUD_REFRESH_INTERVAL
+        {
             self.last_hud = now;
-            let panel = build_coop_hud(&snap, local_pos, &self.slots);
+            self.hud_dirty = false;
+            let panel = build_coop_hud(&snap, local_pos, &self.slots, &self.event_feed, now);
             larp_gpu::overlay::show_coop(panel);
             self.hud_visible = true;
         }
     }
 
+    fn reconcile_peer_events(
+        &mut self,
+        peers: &[RemotePeerView],
+        active_ids: &HashSet<u8>,
+        now: Instant,
+    ) {
+        let departed: Vec<(u8, String)> = self
+            .known_peers
+            .iter()
+            .filter(|(id, _)| !active_ids.contains(id))
+            .map(|(&id, name)| (id, name.clone()))
+            .collect();
+        for (id, name) in departed {
+            self.known_peers.remove(&id);
+            self.known_waypoints.remove(&id);
+            self.event_feed.push(CoopEventKind::Leave, format!("- {name} left"), now);
+            self.hud_dirty = true;
+        }
+        for peer in peers {
+            match self.known_peers.get_mut(&peer.peer_id) {
+                None => {
+                    self.known_peers.insert(peer.peer_id, peer.name.clone());
+                    self.event_feed.push(
+                        CoopEventKind::Join,
+                        format!("+ {} joined", peer.name),
+                        now,
+                    );
+                    self.hud_dirty = true;
+                }
+                Some(existing_name) => {
+                    if existing_name != &peer.name {
+                        *existing_name = peer.name.clone();
+                    }
+                }
+            }
+            let prev_wp = self.known_waypoints.get(&peer.peer_id).copied().flatten();
+            if let Some(cur_pos) = peer.waypoint
+                && waypoint_changed(prev_wp, Some(cur_pos))
+            {
+                self.event_feed.push(
+                    CoopEventKind::Waypoint,
+                    format!("* {} set waypoint", peer.name),
+                    now,
+                );
+                self.hud_dirty = true;
+            }
+            self.known_waypoints.insert(peer.peer_id, peer.waypoint);
+        }
+    }
+
     fn execute_teleport_to_closest_peer(
-        &self,
+        &mut self,
         vm: &ScriptVm,
         peers: &[RemotePeerView],
         local_pos: [f32; 3],
+        now: Instant,
     ) {
         let Some((peer, st, dist)) = pick_closest_peer(peers, local_pos) else {
             tracing::info!("co-op: teleport requested, but no remote peer has live coordinates");
@@ -316,6 +564,12 @@ impl CoopSyncEngine {
         let dest = safe_teleport_destination(peer_pos, peer_heading, in_veh);
         vm.set_entity_coords_no_offset(target_ent, Vec3::from_array(dest));
         vm.set_entity_velocity(target_ent, Vec3::default());
+        self.event_feed.push(
+            CoopEventKind::Teleport,
+            format!("* Teleported to {}", peer.name),
+            now,
+        );
+        self.hud_dirty = true;
         tracing::info!(
             peer_id = peer.peer_id,
             peer_name = %peer.name,
@@ -325,10 +579,11 @@ impl CoopSyncEngine {
         );
     }
 
-    fn publish_local_state(&mut self, vm: &ScriptVm, dt: f32) -> [f32; 3] {
+    fn publish_local_state(&mut self, vm: &ScriptVm, dt: f32, now: Instant) -> [f32; 3] {
         let ped = vm.player_ped_id();
         if !vm.does_entity_exist(ped) {
             self.prev_local_pos = None;
+            self.last_local_veh = None;
             return [0.0; 3];
         }
         let pos = vm.get_entity_coords(ped).to_array();
@@ -358,6 +613,8 @@ impl CoopSyncEngine {
         let mut active_ent = ped;
         let mut active_pos = pos;
         let mut in_veh = false;
+        let mut seat_index = SEAT_ON_FOOT;
+        let mut local_veh_info = None;
         if vm.is_ped_in_any_vehicle(ped) {
             let veh = vm.get_vehicle_ped_is_using(ped);
             if vm.does_entity_exist(veh) {
@@ -370,9 +627,24 @@ impl CoopSyncEngine {
                     active_ent = veh;
                     active_pos = veh_pos;
                     in_veh = true;
+                    seat_index = stage2_natives::detect_ped_vehicle_seat(vm, ped, veh);
+                    let max_pax = stage2_natives::get_vehicle_max_passengers(vm, veh)
+                        .clamp(0, i32::from(MAX_PASSENGER_SEAT))
+                        as i8;
+                    local_veh_info = Some(LocalVehicleInfo {
+                        veh,
+                        model: veh_model,
+                        pos: veh_pos,
+                        seat_index,
+                        max_passengers: max_pax,
+                    });
                 }
             }
         }
+        self.last_local_veh = local_veh_info;
+
+        let weapon_hash = stage2_natives::get_local_weapon_hash(vm, ped);
+        let aim_flags = stage2_natives::read_local_aim_flags(vm, ped);
 
         let native_vel = vm.get_entity_velocity(active_ent).to_array();
         let vel = effective_velocity(
@@ -398,6 +670,9 @@ impl CoopSyncEngine {
             veh_heading,
             flags,
             vel,
+            seat_index,
+            weapon_hash,
+            aim_flags,
         };
 
         let world = if self.cfg.mode == CoopMode::Host && self.mailbox.world_sync_enabled() {
@@ -409,6 +684,16 @@ impl CoopSyncEngine {
         };
 
         self.mailbox.push_local(state, world);
+
+        // Poll pause-map waypoint changes at ~6.5 Hz and push changes to the UDP worker.
+        if now.duration_since(self.last_waypoint_poll) >= WAYPOINT_POLL_INTERVAL {
+            self.last_waypoint_poll = now;
+            let cur_wp = vm.get_waypoint_coords().map(Vec3::to_array);
+            if waypoint_changed(self.last_local_waypoint, cur_wp) {
+                self.last_local_waypoint = cur_wp;
+                self.mailbox.set_local_waypoint(cur_wp);
+            }
+        }
         pos
     }
 
@@ -429,6 +714,38 @@ impl CoopSyncEngine {
         }
     }
 
+    fn sync_peer_waypoint_blip(&mut self, vm: &ScriptVm, peer_id: u8, waypoint: Option<[f32; 3]>) {
+        let Some(pos) = waypoint else {
+            if let Some(slot) = self.slots.get_mut(&peer_id) {
+                slot.remove_waypoint_blip(vm);
+            }
+            return;
+        };
+        let (mut blip, prev_pos, mut retry_wait) = {
+            let slot = self.slots.entry(peer_id).or_insert_with(RemoteSlot::new);
+            (slot.waypoint_blip, slot.waypoint_pos, slot.waypoint_retry_wait)
+        };
+        if blip != 0 && !vm.does_blip_exist(blip) {
+            blip = 0;
+        }
+        if blip == 0 {
+            if retry_wait > 0 {
+                retry_wait -= 1;
+            } else if let Some(created) = self.create_waypoint_blip(vm, peer_id, pos) {
+                blip = created;
+            } else {
+                retry_wait = BLIP_RETRY_COOLDOWN_FRAMES;
+            }
+        } else if waypoint_changed(prev_pos, Some(pos)) {
+            let _ = vm.set_blip_coords(blip, Vec3::from_array(pos));
+        }
+        if let Some(slot) = self.slots.get_mut(&peer_id) {
+            slot.waypoint_blip = blip;
+            slot.waypoint_pos = Some(pos);
+            slot.waypoint_retry_wait = retry_wait;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn sync_remote_peer(
         &mut self,
@@ -436,6 +753,7 @@ impl CoopSyncEngine {
         peer_id: u8,
         st: PlayerStatePacket,
         local_pos: [f32; 3],
+        local_veh: Option<LocalVehicleInfo>,
         dt: f32,
         pkt_age_s: f32,
         now: Instant,
@@ -447,10 +765,11 @@ impl CoopSyncEngine {
 
         let slot = self.slots.entry(peer_id).or_insert_with(RemoteSlot::new);
 
-        // Hysteresis distance culling: free remote entities AND minimap blip far from the player.
+        // Hysteresis distance culling: free remote entities AND player blip far from the player
+        // (synced map waypoint blips are maintained separately across the whole map).
         if dist > DESPAWN_DISTANCE_M {
             if slot.ped.is_valid() || slot.veh.is_valid() || slot.blip != 0 {
-                slot.cleanup(vm, &mut self.spawner);
+                slot.cleanup_entities(vm, &mut self.spawner);
             }
             return;
         }
@@ -460,24 +779,54 @@ impl CoopSyncEngine {
             slot.ped = Entity::INVALID;
             slot.ped_model = 0;
             slot.seated_in_veh = false;
+            slot.seated_seat = SEAT_ON_FOOT;
+            slot.shared_local_veh = None;
+            slot.applied_weapon_hash = 0;
         }
         if slot.veh.is_valid() && !vm.does_entity_exist(slot.veh) {
             slot.veh = Entity::INVALID;
             slot.veh_model = 0;
             slot.seated_in_veh = false;
+            slot.seated_seat = SEAT_ON_FOOT;
             slot.veh_lights_mode = -1;
         }
+
+        // Decide whether this remote peer is riding inside the local player's vehicle.
+        let shared_seat = local_veh.and_then(|lv| {
+            should_share_local_vehicle(
+                slot.shared_local_veh.is_some(),
+                lv.model,
+                lv.seat_index,
+                lv.max_passengers,
+                lv.pos,
+                &st,
+            )
+            .map(|seat| (lv.veh, seat, lv.pos))
+        });
 
         // Advance any in-flight model request or async spawn task.
         self.advance_spawn_phase(vm, peer_id, target_pos, target_heading);
         let slot = self.slots.get_mut(&peer_id).unwrap();
 
-        // Despawn vehicle if peer exited vehicle or changed vehicle model.
-        let want_veh = if st.in_vehicle() { st.veh_model } else { 0 };
+        // If sharing the local player's vehicle, never spawn or keep a colliding duplicate car.
+        let want_veh = if shared_seat.is_some() {
+            0
+        } else if st.in_vehicle() {
+            st.veh_model
+        } else {
+            0
+        };
+        if want_veh == 0 {
+            slot.cancel_vehicle_spawn(vm, &mut self.spawner);
+        }
         if slot.veh.is_valid() && (want_veh == 0 || slot.veh_model != want_veh) {
+            if slot.ped.is_valid() && slot.seated_in_veh {
+                stage2_natives::clear_ped_tasks_immediately(vm, slot.ped);
+            }
             vm.delete_vehicle(&mut slot.veh);
             slot.veh_model = 0;
             slot.seated_in_veh = false;
+            slot.seated_seat = SEAT_ON_FOOT;
             slot.veh_lights_mode = -1;
         }
 
@@ -549,35 +898,84 @@ impl CoopSyncEngine {
         slot.cur_vel = next_vel;
         slot.has_pose = true;
 
-        // Apply pose, velocity, and vehicle engine/headlights consistency.
+        // Safe verified weapon visual hint when weapon changes on a spawned remote ped.
+        if slot.ped.is_valid() && slot.applied_weapon_hash != st.weapon_hash {
+            let _ = stage2_natives::try_equip_remote_weapon(vm, slot.ped, st.weapon_hash);
+            slot.applied_weapon_hash = st.weapon_hash;
+        }
+
+        // Apply pose, shared-vehicle seating, or standalone vehicle/ped kinematics.
         let desired_lights = if self.night_lights { 2 } else { 0 };
-        if slot.veh.is_valid() {
-            if slot.ped.is_valid() && !slot.seated_in_veh {
-                vm.freeze_entity_position(slot.ped, false);
-                vm.set_ped_into_vehicle(slot.ped, slot.veh, -1);
-                slot.seated_in_veh = true;
+        let mut blip_pos = next_pos;
+        if let Some((lv, seat, lv_pos)) = shared_seat {
+            blip_pos = lv_pos;
+            if slot.ped.is_valid() {
+                let already_seated = slot.shared_local_veh == Some((lv, seat))
+                    && stage2_natives::is_ped_sitting_in_vehicle(vm, slot.ped, lv);
+                if !already_seated {
+                    if slot.shared_local_veh.is_some() {
+                        stage2_natives::clear_ped_tasks_immediately(vm, slot.ped);
+                    }
+                    let occupant = stage2_natives::get_ped_in_vehicle_seat(vm, lv, i32::from(seat));
+                    if !occupant.is_valid() || occupant == slot.ped {
+                        vm.freeze_entity_position(slot.ped, false);
+                        vm.set_ped_into_vehicle(slot.ped, lv, i32::from(seat));
+                        slot.shared_local_veh = Some((lv, seat));
+                        slot.seated_in_veh = true;
+                        slot.seated_seat = seat;
+                    }
+                }
             }
-            if slot.veh_lights_mode != desired_lights {
-                vm.set_vehicle_engine_on(slot.veh, true);
-                vm.set_vehicle_lights(slot.veh, desired_lights);
-                slot.veh_lights_mode = desired_lights;
-            }
-            vm.set_entity_coords_no_offset(slot.veh, Vec3::from_array(next_pos));
-            vm.set_entity_rotation(slot.veh, Vec3::from_array(next_rot));
-            vm.set_entity_velocity(slot.veh, Vec3::from_array(next_vel));
-        } else if slot.ped.is_valid() {
-            if slot.seated_in_veh {
+        } else {
+            // Cleanly detach from the local vehicle if the peer separated > 8 m or exited.
+            if slot.shared_local_veh.take().is_some() {
                 slot.seated_in_veh = false;
-                vm.freeze_entity_position(slot.ped, true);
+                slot.seated_seat = SEAT_ON_FOOT;
+                slot.has_pose = false;
+                if slot.ped.is_valid() {
+                    stage2_natives::clear_ped_tasks_immediately(vm, slot.ped);
+                    vm.freeze_entity_position(slot.ped, true);
+                    vm.set_entity_coords_no_offset(slot.ped, Vec3::from_array(target_pos));
+                }
             }
-            vm.set_entity_coords_no_offset(slot.ped, Vec3::from_array(next_pos));
-            vm.set_entity_heading(slot.ped, next_heading);
-            vm.set_entity_velocity(slot.ped, Vec3::from_array(next_vel));
+            if slot.veh.is_valid() {
+                let max_pax = stage2_natives::get_vehicle_max_passengers(vm, slot.veh)
+                    .clamp(0, i32::from(MAX_PASSENGER_SEAT)) as i8;
+                let desired_seat = if st.seat_index >= 0 {
+                    st.seat_index.min(max_pax)
+                } else {
+                    SEAT_DRIVER
+                };
+                if slot.ped.is_valid() && (!slot.seated_in_veh || slot.seated_seat != desired_seat) {
+                    vm.freeze_entity_position(slot.ped, false);
+                    vm.set_ped_into_vehicle(slot.ped, slot.veh, i32::from(desired_seat));
+                    slot.seated_in_veh = true;
+                    slot.seated_seat = desired_seat;
+                }
+                if slot.veh_lights_mode != desired_lights {
+                    vm.set_vehicle_engine_on(slot.veh, true);
+                    vm.set_vehicle_lights(slot.veh, desired_lights);
+                    slot.veh_lights_mode = desired_lights;
+                }
+                vm.set_entity_coords_no_offset(slot.veh, Vec3::from_array(next_pos));
+                vm.set_entity_rotation(slot.veh, Vec3::from_array(next_rot));
+                vm.set_entity_velocity(slot.veh, Vec3::from_array(next_vel));
+            } else if slot.ped.is_valid() {
+                if slot.seated_in_veh {
+                    slot.seated_in_veh = false;
+                    slot.seated_seat = SEAT_ON_FOOT;
+                    stage2_natives::clear_ped_tasks_immediately(vm, slot.ped);
+                    vm.freeze_entity_position(slot.ped, true);
+                }
+                vm.set_entity_coords_no_offset(slot.ped, Vec3::from_array(next_pos));
+                vm.set_entity_heading(slot.ped, next_heading);
+                vm.set_entity_velocity(slot.ped, Vec3::from_array(next_vel));
+            }
         }
 
         // Maintain distinct colored minimap blip for each spawned remote peer.
         let has_entity = slot.veh.is_valid() || slot.ped.is_valid();
-        let in_veh_now = slot.veh.is_valid();
+        let in_veh_now = slot.veh.is_valid() || slot.shared_local_veh.is_some();
         let mut blip = slot.blip;
         let mut blip_in_veh = slot.blip_in_veh;
         let mut retry_wait = slot.blip_retry_wait;
@@ -594,14 +992,14 @@ impl CoopSyncEngine {
             if blip == 0 {
                 if retry_wait > 0 {
                     retry_wait -= 1;
-                } else if let Some(created) = self.create_peer_blip(vm, peer_id, next_pos, in_veh_now) {
+                } else if let Some(created) = self.create_peer_blip(vm, peer_id, blip_pos, in_veh_now) {
                     blip = created;
                     blip_in_veh = in_veh_now;
                 } else {
                     retry_wait = BLIP_RETRY_COOLDOWN_FRAMES;
                 }
             } else {
-                let _ = vm.set_blip_coords(blip, Vec3::from_array(next_pos));
+                let _ = vm.set_blip_coords(blip, Vec3::from_array(blip_pos));
                 if blip_in_veh != in_veh_now {
                     let _ = vm.set_blip_scale(blip, if in_veh_now { 1.0 } else { 0.85 });
                     blip_in_veh = in_veh_now;
@@ -613,6 +1011,37 @@ impl CoopSyncEngine {
             slot.blip_in_veh = blip_in_veh;
             slot.blip_retry_wait = retry_wait;
         }
+    }
+
+    fn create_waypoint_blip(&mut self, vm: &ScriptVm, peer_id: u8, pos: [f32; 3]) -> Option<i32> {
+        let vec = Vec3::from_array(pos);
+        let blip = if let Some(style) = self.resolved_waypoint_blip_style {
+            vm.blip_add_for_coords(style, vec)
+        } else {
+            let mut created = 0;
+            for &style in WAYPOINT_BLIP_STYLE_CANDIDATES {
+                let h = vm.blip_add_for_coords(style, vec);
+                if h != 0 {
+                    self.resolved_waypoint_blip_style = Some(style);
+                    tracing::info!(
+                        style = format!("{style:#010x}"),
+                        "co-op: resolved retail synced waypoint blip style"
+                    );
+                    created = h;
+                    break;
+                }
+            }
+            created
+        };
+        if blip == 0 {
+            return None;
+        }
+        let (primary_mod, fallback_mod) = peer_blip_modifiers(peer_id);
+        if !vm.blip_add_modifier(blip, primary_mod) {
+            let _ = vm.blip_add_modifier(blip, fallback_mod);
+        }
+        let _ = vm.set_blip_scale(blip, 1.15);
+        Some(blip)
     }
 
     fn create_peer_blip(
@@ -701,6 +1130,7 @@ impl CoopSyncEngine {
                             slot.veh = ent;
                             slot.veh_model = model;
                             slot.seated_in_veh = false;
+                            slot.seated_seat = SEAT_ON_FOOT;
                             slot.veh_lights_mode = lights_mode;
                         } else {
                             vm.set_blocking_of_non_temporary_events(ent, true);
@@ -708,6 +1138,9 @@ impl CoopSyncEngine {
                             slot.ped = ent;
                             slot.ped_model = model;
                             slot.seated_in_veh = false;
+                            slot.seated_seat = SEAT_ON_FOOT;
+                            slot.shared_local_veh = None;
+                            slot.applied_weapon_hash = 0;
                         }
                         tracing::info!(peer_id, is_vehicle, model = format!("{model:#018x}"), "co-op: spawned remote entity");
                     }
@@ -721,58 +1154,125 @@ impl CoopSyncEngine {
     }
 }
 
+/// Formats a compact Stage-2 peer status suffix (`<dist>m drv|pax|foot [aim!|rld|aim|wpn]`).
+pub fn format_peer_status_tag(st: &PlayerStatePacket, dist_m: u32) -> String {
+    let seat_tag = if st.in_vehicle() {
+        if st.is_passenger() { "pax" } else { "drv" }
+    } else {
+        "foot"
+    };
+    let combat_tag = if (st.aim_flags & AIM_FLAG_SHOOTING) != 0 {
+        " aim!"
+    } else if (st.aim_flags & AIM_FLAG_RELOADING) != 0 {
+        " rld"
+    } else if (st.aim_flags & AIM_FLAG_AIMING) != 0 {
+        " aim"
+    } else if st.weapon_hash != 0 {
+        " wpn"
+    } else {
+        ""
+    };
+    format!("{dist_m}m {seat_tag}{combat_tag}")
+}
+
 fn build_coop_hud(
     snap: &NetSnapshot,
     local_pos: [f32; 3],
     slots: &HashMap<u8, RemoteSlot>,
+    event_feed: &CoopEventFeed,
+    now: Instant,
 ) -> Panel {
     const COLS: u16 = 34;
-    let mut rows = Vec::with_capacity(2 + snap.peers.len().min(7));
+    const USABLE: usize = (COLS - 2) as usize;
+    let active_events = event_feed.active(now);
+    let mut rows = Vec::with_capacity(3 + snap.peers.len().min(7) + active_events.len());
     let title = match snap.rtt_ms {
         Some(ms) => format!("CO-OP {}  #{:01}  {ms}ms", snap.mode.label(), snap.self_peer_id),
         None => format!("CO-OP {}  #{:01}", snap.mode.label(), snap.self_peer_id),
     };
     rows.push(Row {
         band: Band::Title,
-        spans: vec![
-            Span { column: 1, text: truncate_ascii(&title, (COLS - 2) as usize), tone: Tone::Heading },
-        ],
+        spans: vec![Span { column: 1, text: truncate_ascii(&title, USABLE), tone: Tone::Heading }],
     });
     rows.push(Row {
         band: Band::Plain,
         spans: vec![Span {
             column: 1,
-            text: truncate_ascii(&snap.status, (COLS - 2) as usize),
+            text: truncate_ascii(&snap.status, USABLE),
             tone: if snap.connected { Tone::Now } else { Tone::Dim },
         }],
     });
     let mut ordered: Vec<&RemotePeerView> = snap.peers.iter().collect();
     ordered.sort_by_key(|p| p.peer_id);
     for peer in ordered.into_iter().take(7) {
-        let info = if let Some(st) = peer.state {
+        let (info, spawned) = if let Some(st) = peer.state {
             let p = if st.in_vehicle() { st.veh_pos } else { st.pos };
             let dist = distance_3d(local_pos, p).round() as u32;
-            let spawned = slots.get(&peer.peer_id).is_some_and(|s| s.ped.is_valid());
-            let tag = if st.in_vehicle() { "car" } else { "foot" };
-            if spawned {
-                format!("{dist}m {tag}")
-            } else {
-                format!("{dist}m ...")
-            }
+            let is_spawned = slots.get(&peer.peer_id).is_some_and(|s| s.ped.is_valid());
+            (format_peer_status_tag(&st, dist), is_spawned)
         } else {
-            "sync...".to_owned()
+            ("sync...".to_owned(), false)
         };
-        let line = format!("{}  {}", truncate_ascii(&peer.name, 16), info);
+        let name_budget = USABLE.saturating_sub(info.len() + 2).clamp(4, 16);
+        let line = format!("{}  {}", truncate_ascii(&peer.name, name_budget), info);
         rows.push(Row {
             band: Band::Plain,
             spans: vec![Span {
                 column: 1,
-                text: truncate_ascii(&line, (COLS - 2) as usize),
-                tone: Tone::Value,
+                text: truncate_ascii(&line, USABLE),
+                tone: if spawned { Tone::Value } else { Tone::Dim },
             }],
         });
     }
+    if !active_events.is_empty() {
+        rows.push(Row { band: Band::Rule, spans: Vec::new() });
+        for (ev, tone) in active_events {
+            rows.push(Row {
+                band: Band::Plain,
+                spans: vec![Span { column: 1, text: truncate_ascii(&ev.text, USABLE), tone }],
+            });
+        }
+    }
     Panel { columns: COLS, rows }
+}
+
+/// Returns `true` when an optional map waypoint toggled active/inactive or moved by `> 1 m`.
+#[inline]
+pub fn waypoint_changed(prev: Option<[f32; 3]>, cur: Option<[f32; 3]>) -> bool {
+    match (prev, cur) {
+        (None, None) => false,
+        (Some(a), Some(b)) => distance_3d(a, b) > WAYPOINT_CHANGE_EPS_M,
+        _ => true,
+    }
+}
+
+/// Determines whether a remote peer should be seated directly inside the local player's
+/// vehicle at `Some(seat_index)` (attach `< 4.5 m`, detach `>= 8.0 m`, matching vehicle
+/// model, distinct valid seat index).
+pub fn should_share_local_vehicle(
+    currently_shared: bool,
+    local_veh_model: u64,
+    local_seat: i8,
+    local_max_passengers: i8,
+    local_veh_pos: [f32; 3],
+    remote: &PlayerStatePacket,
+) -> Option<i8> {
+    if !remote.in_vehicle() || local_veh_model == 0 || remote.veh_model != local_veh_model {
+        return None;
+    }
+    let max_seat = local_max_passengers.clamp(0, MAX_PASSENGER_SEAT);
+    if remote.seat_index < SEAT_DRIVER
+        || remote.seat_index > max_seat
+        || remote.seat_index == local_seat
+    {
+        return None;
+    }
+    let threshold = if currently_shared {
+        SHARED_VEH_DETACH_DIST_M
+    } else {
+        SHARED_VEH_ATTACH_DIST_M
+    };
+    (distance_3d(local_veh_pos, remote.veh_pos) < threshold).then_some(remote.seat_index)
 }
 
 fn truncate_ascii(s: &str, max_chars: usize) -> String {
@@ -957,12 +1457,14 @@ mod tests {
                 peer_id: 2,
                 name: "Far".into(),
                 state: Some(PlayerStatePacket { pos: [500.0, 0.0, 10.0], ..Default::default() }),
+                waypoint: None,
                 updated_at: now,
             },
             RemotePeerView {
                 peer_id: 1,
                 name: "Near".into(),
                 state: Some(PlayerStatePacket { pos: [30.0, 40.0, 10.0], heading: 0.0, ..Default::default() }),
+                waypoint: None,
                 updated_at: now,
             },
         ];
@@ -978,5 +1480,197 @@ mod tests {
     fn peer_blip_modifiers_give_distinct_primary_colors_for_all_8_slots() {
         let prim: HashSet<u32> = (0..8u8).map(|id| peer_blip_modifiers(id).0).collect();
         assert_eq!(prim.len(), 8);
+    }
+
+    #[test]
+    fn shared_vehicle_hysteresis_attaches_below_4_5m_and_detaches_above_8m() {
+        let model = 0x1122_3344_5566_7788;
+        let local_pos = [100.0, 200.0, 10.0];
+        let mut remote = PlayerStatePacket {
+            flags: FLAG_IN_VEHICLE,
+            veh_model: model,
+            veh_pos: [103.0, 200.0, 10.0], // 3.0 m away
+            seat_index: 0,
+            ..Default::default()
+        };
+        // Attach when < 4.5m, same model, different valid seat.
+        assert_eq!(should_share_local_vehicle(false, model, SEAT_DRIVER, 3, local_pos, &remote), Some(0));
+        // Same seat (both drivers) does NOT share.
+        let mut same_seat = remote;
+        same_seat.seat_index = SEAT_DRIVER;
+        assert_eq!(should_share_local_vehicle(false, model, SEAT_DRIVER, 3, local_pos, &same_seat), None);
+        // Different model does NOT share.
+        assert_eq!(should_share_local_vehicle(false, model + 1, SEAT_DRIVER, 3, local_pos, &remote), None);
+        // Seat index exceeding vehicle passenger capacity does NOT share.
+        let mut out_of_range = remote;
+        out_of_range.seat_index = 4;
+        assert_eq!(should_share_local_vehicle(false, model, SEAT_DRIVER, 3, local_pos, &out_of_range), None);
+        // Hysteresis: at 6.0 m, won't newly attach, but stays attached if already shared!
+        remote.veh_pos = [106.0, 200.0, 10.0];
+        assert_eq!(should_share_local_vehicle(false, model, SEAT_DRIVER, 3, local_pos, &remote), None);
+        assert_eq!(should_share_local_vehicle(true, model, SEAT_DRIVER, 3, local_pos, &remote), Some(0));
+        // Beyond 8.0 m, detaches cleanly.
+        remote.veh_pos = [108.5, 200.0, 10.0];
+        assert_eq!(should_share_local_vehicle(true, model, SEAT_DRIVER, 3, local_pos, &remote), None);
+    }
+
+    #[test]
+    fn waypoint_change_detection_filters_sub_meter_jitter() {
+        assert!(!waypoint_changed(None, None));
+        assert!(waypoint_changed(None, Some([10.0, 20.0, 0.0])));
+        assert!(waypoint_changed(Some([10.0, 20.0, 0.0]), None));
+        assert!(!waypoint_changed(Some([10.0, 20.0, 0.0]), Some([10.4, 20.3, 0.0])));
+        assert!(waypoint_changed(Some([10.0, 20.0, 0.0]), Some([12.0, 20.0, 0.0])));
+    }
+
+    #[test]
+    fn event_feed_bounds_to_3_events_dims_at_5s_and_expires_at_8s() {
+        let t0 = Instant::now();
+        let mut feed = CoopEventFeed::default();
+        feed.push(CoopEventKind::Join, "+ Alice joined".into(), t0);
+        feed.push(CoopEventKind::Waypoint, "* Alice set waypoint".into(), t0 + Duration::from_secs(1));
+        feed.push(CoopEventKind::Teleport, "* Teleported to Alice".into(), t0 + Duration::from_secs(2));
+        feed.push(CoopEventKind::Leave, "- Bob left".into(), t0 + Duration::from_secs(3));
+
+        // Capped at last 3 events (oldest "+ Alice joined" evicted).
+        let at_3s = feed.active(t0 + Duration::from_secs(3));
+        assert_eq!(at_3s.len(), 3);
+        assert_eq!(at_3s[0].0.text, "* Alice set waypoint");
+        assert_eq!(at_3s[0].1, Tone::Text);
+        assert_eq!(at_3s[2].0.text, "- Bob left");
+        assert_eq!(at_3s[2].1, Tone::Later);
+
+        // At t0 + 6s: event from t0+1s is 5s old -> dims to Tone::Dim; event from t0+3s is 3s old -> Tone::Later.
+        let at_6s = feed.active(t0 + Duration::from_secs(6));
+        assert_eq!(at_6s.len(), 3);
+        assert_eq!(at_6s[0].1, Tone::Dim);
+        assert_eq!(at_6s[2].1, Tone::Later);
+
+        // At t0 + 9s: event from t0+1s (age 8s) expired, leaving 2 events.
+        assert!(feed.prune(t0 + Duration::from_secs(9)));
+        let at_9s = feed.active(t0 + Duration::from_secs(9));
+        assert_eq!(at_9s.len(), 2);
+
+        // At t0 + 12s: all events expired.
+        assert!(feed.prune(t0 + Duration::from_secs(12)));
+        assert!(feed.active(t0 + Duration::from_secs(12)).is_empty());
+    }
+
+    #[test]
+    fn coop_hud_formats_drv_pax_aim_indicators_and_event_feed_within_34_cols() {
+        let now = Instant::now();
+        let mut feed = CoopEventFeed::default();
+        feed.push(CoopEventKind::Join, "+ Lucia joined".into(), now);
+        feed.push(CoopEventKind::Waypoint, "* Lucia set waypoint".into(), now);
+
+        let snap = NetSnapshot {
+            mode: CoopMode::Host,
+            connected: true,
+            status: "Host :27060 (3/8)".into(),
+            self_peer_id: 0,
+            rtt_ms: Some(12),
+            peers: vec![
+                RemotePeerView {
+                    peer_id: 1,
+                    name: "Lucia".into(),
+                    state: Some(PlayerStatePacket {
+                        pos: [10.0, 0.0, 0.0],
+                        veh_pos: [10.0, 0.0, 0.0],
+                        veh_model: 0xAA,
+                        flags: FLAG_IN_VEHICLE,
+                        seat_index: 0, // passenger
+                        aim_flags: AIM_FLAG_AIMING,
+                        ..Default::default()
+                    }),
+                    waypoint: Some([500.0, 500.0, 20.0]),
+                    updated_at: now,
+                },
+                RemotePeerView {
+                    peer_id: 2,
+                    name: "VeryLongPlayerName1234".into(),
+                    state: Some(PlayerStatePacket {
+                        pos: [25.0, 0.0, 0.0],
+                        veh_pos: [25.0, 0.0, 0.0],
+                        veh_model: 0xBB,
+                        flags: FLAG_IN_VEHICLE,
+                        seat_index: SEAT_DRIVER,
+                        aim_flags: AIM_FLAG_SHOOTING,
+                        ..Default::default()
+                    }),
+                    waypoint: None,
+                    updated_at: now,
+                },
+            ],
+            world_sync: None,
+        };
+        let panel = build_coop_hud(&snap, [0.0; 3], &HashMap::new(), &feed, now);
+        assert_eq!(panel.columns, 34);
+        let texts: Vec<&str> = panel
+            .rows
+            .iter()
+            .flat_map(|r| r.spans.iter().map(|s| s.text.as_str()))
+            .collect();
+        for t in &texts {
+            assert!(t.len() <= 32, "HUD row exceeds 32 usable columns: {t:?}");
+        }
+        assert!(texts.iter().any(|t| t.contains("10m pax aim")), "got {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("25m drv aim!")), "got {texts:?}");
+        assert!(texts.contains(&"+ Lucia joined"), "got {texts:?}");
+        assert!(texts.contains(&"* Lucia set waypoint"), "got {texts:?}");
+        assert!(panel.rows.iter().any(|r| r.band == Band::Rule));
+    }
+
+    #[test]
+    fn peer_status_tags_and_reconcile_events_cover_all_stage2_transitions() {
+        let on_foot = PlayerStatePacket {
+            weapon_hash: 0x1234,
+            ..Default::default()
+        };
+        assert_eq!(format_peer_status_tag(&on_foot, 12), "12m foot wpn");
+        let reloading = PlayerStatePacket {
+            aim_flags: AIM_FLAG_RELOADING,
+            ..Default::default()
+        };
+        assert_eq!(format_peer_status_tag(&reloading, 5), "5m foot rld");
+        let unarmed = PlayerStatePacket::default();
+        assert_eq!(format_peer_status_tag(&unarmed, 0), "0m foot");
+
+        let cfg = CoopConfig {
+            mode: CoopMode::Host,
+            addr: "127.0.0.1".into(),
+            port: 0,
+            name: super::super::protocol::NameBuf::from_str_clean("Host"),
+            sync_world: false,
+            hud: false,
+        };
+        let mb = CoopMailbox::new(CoopMode::Host, "Host".into());
+        let mut engine = CoopSyncEngine::new(cfg, mb);
+        let t0 = Instant::now();
+
+        let p1 = RemotePeerView {
+            peer_id: 1,
+            name: "Jason".into(),
+            state: None,
+            waypoint: None,
+            updated_at: t0,
+        };
+        engine.reconcile_peer_events(std::slice::from_ref(&p1), &HashSet::from([1]), t0);
+        assert_eq!(engine.event_feed.active(t0)[0].0.text, "+ Jason joined");
+
+        let p1_wp = RemotePeerView { waypoint: Some([100.0, 200.0, 10.0]), ..p1 };
+        engine.reconcile_peer_events(
+            std::slice::from_ref(&p1_wp),
+            &HashSet::from([1]),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            engine.event_feed.active(t0 + Duration::from_secs(1))[1].0.text,
+            "* Jason set waypoint"
+        );
+
+        engine.reconcile_peer_events(&[], &HashSet::new(), t0 + Duration::from_secs(2));
+        let active = engine.event_feed.active(t0 + Duration::from_secs(2));
+        assert_eq!(active.len(), 3);
+        assert_eq!(active[2].0.text, "- Jason left");
     }
 }

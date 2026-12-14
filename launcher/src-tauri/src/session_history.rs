@@ -1,20 +1,30 @@
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::Config,
+    config::{self, Config},
     graphics_profiles,
     playtime::MIN_SESSION_SECS,
-    save_import::TITLE,
+    save_import::{TITLE, linked},
     settings::{self, DEFAULT, atomic_write},
 };
 
 pub const MAX_RECORDS: usize = 100;
+pub const MAX_TIMELINE_SAMPLES: usize = 120;
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SessionSample {
+    pub t_sec: u64,
+    pub fps: f64,
+    pub frame_ms: f64,
+    pub vram_mb: Option<u64>,
+}
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -50,6 +60,8 @@ pub struct SessionRecord {
     pub hitch_count: u64,
     pub vram_peak_mb: Option<u64>,
     pub settings: SessionSettingsSnapshot,
+    #[serde(default)]
+    pub timeline: Vec<SessionSample>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -72,6 +84,8 @@ struct SessionLatest {
     hitch_count: u64,
     vram_peak_mb: Option<u64>,
     vram_peak_bytes: Option<u64>,
+    #[serde(default)]
+    timeline: Vec<SessionSample>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -88,6 +102,7 @@ pub struct ParsedPerfMetrics {
     pub p99_fps: Option<f64>,
     pub hitch_count: u64,
     pub vram_peak_mb: Option<u64>,
+    pub timeline: Vec<SessionSample>,
 }
 
 #[derive(Default)]
@@ -153,6 +168,7 @@ impl StdoutPerfCollector {
                 p99_fps: finite_pos(p99_ms).map(|ms| 1000.0 / ms),
                 hitch_count: self.hitch_lines,
                 vram_peak_mb: None,
+                timeline: Vec::new(),
             });
         }
         (self.hitch_lines > 0).then(|| ParsedPerfMetrics {
@@ -257,6 +273,7 @@ pub fn parse_session_perf_line(line: &str, expected_pid: Option<u32>) -> Option<
         p99_fps,
         hitch_count,
         vram_peak_mb,
+        timeline: Vec::new(),
     })
 }
 
@@ -336,6 +353,195 @@ pub fn clear_for(data_dir: &Path, fallback_base: &Path) -> Result<()> {
     save(&path, &[])
 }
 
+fn sanitize_timeline(raw: Vec<SessionSample>) -> Vec<SessionSample> {
+    let mut cleaned: Vec<SessionSample> = raw
+        .into_iter()
+        .filter_map(|sample| {
+            let fps_valid = sample.fps.is_finite() && sample.fps > 0.0;
+            let ms_valid = sample.frame_ms.is_finite() && sample.frame_ms > 0.0;
+            if !fps_valid && !ms_valid {
+                return None;
+            }
+            let fps = if fps_valid {
+                sample.fps
+            } else {
+                1000.0 / sample.frame_ms
+            };
+            let frame_ms = if ms_valid {
+                sample.frame_ms
+            } else {
+                1000.0 / sample.fps
+            };
+            Some(SessionSample {
+                t_sec: sample.t_sec,
+                fps,
+                frame_ms,
+                vram_mb: sample.vram_mb,
+            })
+        })
+        .collect();
+
+    if cleaned.len() > MAX_TIMELINE_SAMPLES {
+        let len = cleaned.len();
+        let mut downsampled = Vec::with_capacity(MAX_TIMELINE_SAMPLES);
+        for i in 0..MAX_TIMELINE_SAMPLES {
+            let idx = i * (len - 1) / (MAX_TIMELINE_SAMPLES - 1);
+            downsampled.push(cleaned[idx].clone());
+        }
+        cleaned = downsampled;
+    }
+    cleaned
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_owned()
+    }
+}
+
+fn fmt_opt_f64(val: Option<f64>) -> String {
+    val.filter(|v| v.is_finite())
+        .map_or_else(String::new, |v| format!("{v:.2}"))
+}
+
+fn fmt_opt_u64(val: Option<u64>) -> String {
+    val.map_or_else(String::new, |v| v.to_string())
+}
+
+fn validate_export_destination(destination: &Path, expected_ext: &str) -> Result<()> {
+    config::absolute(destination)?;
+    ensure!(
+        destination
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(expected_ext)),
+        "Export destination must be a .{expected_ext} file"
+    );
+    ensure!(
+        !config::is_in_source_tree(destination),
+        "Choose a destination outside the LARP source tree"
+    );
+    let parent = destination
+        .parent()
+        .context("Export destination must have a parent folder")?;
+    config::writable_dir(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(parent) {
+        ensure!(
+            !linked(&meta),
+            "Refusing to write into a symlink or reparse point folder"
+        );
+    }
+    match fs::symlink_metadata(destination) {
+        Ok(meta) => {
+            ensure!(
+                !linked(&meta),
+                "Refusing to overwrite a symlink or reparse point"
+            );
+            ensure!(
+                !meta.is_dir(),
+                "Export destination {} is a directory",
+                destination.display()
+            );
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("Checking {}", destination.display())),
+    }
+    Ok(())
+}
+
+fn serialize_csv(records: &[SessionRecord]) -> String {
+    let mut out = String::from(
+        "id,pid,startedAt,endedAt,durationSecs,frames,avgFps,avgFrameMs,low1Fps,low01Fps,p95Ms,p95Fps,p99Ms,p99Fps,hitchCount,vramPeakMb,console,resolution,ultrawide,upscaler,upscalerMode,frameGeneration,displaySync,textureDetail,profileName,timelineSamples\n",
+    );
+    for rec in records {
+        let fields = [
+            rec.id.clone(),
+            rec.pid.to_string(),
+            rec.started_at.to_string(),
+            rec.ended_at.to_string(),
+            rec.duration_secs.to_string(),
+            rec.frames.to_string(),
+            format!("{:.2}", finite_or_zero(rec.avg_fps)),
+            fmt_opt_f64(rec.avg_frame_ms),
+            fmt_opt_f64(rec.low_1_fps),
+            fmt_opt_f64(rec.low_01_fps),
+            fmt_opt_f64(rec.p95_ms),
+            fmt_opt_f64(rec.p95_fps),
+            fmt_opt_f64(rec.p99_ms),
+            fmt_opt_f64(rec.p99_fps),
+            rec.hitch_count.to_string(),
+            fmt_opt_u64(rec.vram_peak_mb),
+            rec.settings.console.clone(),
+            rec.settings.resolution.clone(),
+            rec.settings.ultrawide.to_string(),
+            rec.settings.upscaler.clone(),
+            rec.settings.upscaler_mode.clone(),
+            rec.settings.frame_generation.clone(),
+            rec.settings.display_sync.clone(),
+            rec.settings.texture_detail.clone(),
+            rec.settings.profile_name.clone().unwrap_or_default(),
+            rec.timeline.len().to_string(),
+        ];
+        let escaped: Vec<String> = fields.iter().map(|f| csv_escape(f)).collect();
+        out.push_str(&escaped.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+fn export_records(records: &[SessionRecord], format: &str, destination: &Path) -> Result<usize> {
+    let fmt = format.trim().to_ascii_lowercase();
+    let bytes = match fmt.as_str() {
+        "csv" => {
+            validate_export_destination(destination, "csv")?;
+            serialize_csv(records).into_bytes()
+        }
+        "json" => {
+            validate_export_destination(destination, "json")?;
+            let mut buf = serde_json::to_vec_pretty(records)?;
+            buf.push(b'\n');
+            buf
+        }
+        _ => bail!("Unsupported export format '{format}'. Expected 'csv' or 'json'."),
+    };
+    atomic_write(destination, &bytes)?;
+    Ok(records.len())
+}
+
+/// Exports session performance history located under `base` (either a `data_dir`,
+/// a launcher base directory containing `data/7952987A/session-history.json`, or
+/// a title directory directly) to CSV or JSON. Returns the exported record count.
+pub fn export_history(base: &Path, format: &str, destination: &Path) -> Result<usize> {
+    let candidates = [
+        base.join(TITLE).join("session-history.json"),
+        base.join("data").join(TITLE).join("session-history.json"),
+        base.join("session-history.json"),
+    ];
+    let records = match candidates.iter().find(|p| p.is_file()) {
+        Some(path) => load(path)?,
+        None => Vec::new(),
+    };
+    export_records(&records, format, destination)
+}
+
+/// Exports session performance history resolved from `(data_dir, fallback_base)`
+/// to CSV or JSON. Returns the exported record count.
+pub fn export_history_for(
+    data_dir: &Path,
+    fallback_base: &Path,
+    format: &str,
+    destination: &Path,
+) -> Result<usize> {
+    let root = if data_dir.as_os_str().is_empty() {
+        fallback_base.join("data")
+    } else {
+        data_dir.to_path_buf()
+    };
+    export_history(&root, format, destination)
+}
+
 fn read_matching_latest(
     path: &Path,
     pid: u32,
@@ -410,11 +616,10 @@ pub fn record_session_for(
             p99_fps,
             hitch_count: latest.hitch_count,
             vram_peak_mb,
+            timeline: sanitize_timeline(latest.timeline),
         }
-    } else if let Some(parsed) = stdout_metrics {
-        parsed
     } else {
-        ParsedPerfMetrics::default()
+        stdout_metrics.unwrap_or_default()
     };
 
     if elapsed_secs < MIN_SESSION_SECS && metrics.frames == 0 {
@@ -445,6 +650,7 @@ pub fn record_session_for(
         hitch_count: metrics.hitch_count,
         vram_peak_mb: metrics.vram_peak_mb,
         settings: snapshot_settings(config, fallback_base),
+        timeline: sanitize_timeline(metrics.timeline),
     };
 
     let history_path = resolve_history_path(&config.paths.data_dir, fallback_base);
@@ -607,5 +813,82 @@ mod tests {
 
         clear_for(&data_dir, &base).unwrap();
         assert!(load_for(&data_dir, &base).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ingests_and_bounds_session_timeline_and_exports_csv_and_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("launcher");
+        let data_dir = temp.path().join("data");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let mut config = Config::default();
+        config.paths.data_dir = data_dir.clone();
+        config.launch.console = "series-x".into();
+        config.launch.resolution = "3440x1440".into();
+
+        // Build 150 timeline points (exceeding 120 cap) to verify downsampling preserves endpoints.
+        let mut timeline = Vec::new();
+        for i in 0..150u64 {
+            timeline.push(serde_json::json!({
+                "tSec": i * 5,
+                "fps": 55.0 + (i as f64) * 0.1,
+                "frameMs": 1000.0 / (55.0 + (i as f64) * 0.1),
+                "vramMb": 6000 + i * 2
+            }));
+        }
+        let latest_path = resolve_latest_path(&data_dir, &base);
+        let latest_json = serde_json::json!({
+            "pid": 8888,
+            "startedAt": 1_765_600_001u64,
+            "frames": 10_000,
+            "avgFps": 62.5,
+            "avgFrameMs": 16.0,
+            "hitchCount": 2,
+            "vramPeakMb": 6298,
+            "timeline": timeline
+        });
+        atomic_write(&latest_path, latest_json.to_string().as_bytes()).unwrap();
+
+        let mut history = record_session_for(
+            &config,
+            &base,
+            8888,
+            1_765_600_000,
+            1_765_600_750,
+            750,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].timeline.len(), MAX_TIMELINE_SAMPLES);
+        assert_eq!(history[0].timeline.first().unwrap().t_sec, 0);
+        assert_eq!(history[0].timeline.last().unwrap().t_sec, 149 * 5);
+
+        // Give the profile a comma & quotes to verify strict RFC-4180 CSV escaping.
+        history[0].settings.profile_name = Some("Ultra \"RTX\", 4K".into());
+        save(&resolve_history_path(&data_dir, &base), &history).unwrap();
+
+        let csv_path = temp.path().join("sessions.csv");
+        let csv_count = export_history(&data_dir, "csv", &csv_path).unwrap();
+        assert_eq!(csv_count, 1);
+        let csv_text = fs::read_to_string(&csv_path).unwrap();
+        assert!(csv_text.starts_with("id,pid,startedAt,"));
+        assert!(csv_text.contains("\"Ultra \"\"RTX\"\", 4K\""));
+        assert!(csv_text.contains(",120\n"));
+
+        let json_path = temp.path().join("sessions.json");
+        let json_count = export_history_for(&data_dir, &base, "json", &json_path).unwrap();
+        assert_eq!(json_count, 1);
+        let round_tripped: Vec<SessionRecord> =
+            serde_json::from_slice(&fs::read(&json_path).unwrap()).unwrap();
+        assert_eq!(round_tripped.len(), 1);
+        assert_eq!(round_tripped[0].timeline.len(), MAX_TIMELINE_SAMPLES);
+
+        // Reject unsupported format or mismatched extension.
+        assert!(export_history(&data_dir, "xml", &temp.path().join("bad.xml")).is_err());
+        assert!(export_history(&data_dir, "csv", &temp.path().join("wrong.json")).is_err());
     }
 }

@@ -625,6 +625,25 @@ pub fn show_clean_hud_toast(hidden: bool, hotkey: &str) {
     show_timed_toast(panel, Duration::from_millis(1500));
 }
 
+/// Shows a crisp 1.5-second bottom toast after a lossless `F12` screenshot is
+/// saved to the Photos directory.
+pub fn show_screenshot_toast() {
+    let text = "Screenshot saved".to_owned();
+    let columns = (text.chars().count() as u16).saturating_add(4).max(20);
+    let panel = Panel {
+        columns,
+        rows: vec![Row {
+            band: Band::Plain,
+            spans: vec![Span {
+                column: 2,
+                text,
+                tone: Tone::Now,
+            }],
+        }],
+    };
+    show_timed_toast(panel, Duration::from_millis(1500));
+}
+
 /// Hides the bottom toast panel from the next present on.
 pub fn hide_toast() {
     clear_toast_expiry();

@@ -10,6 +10,7 @@ mod coop;
 mod copyback;
 mod discord_rpc;
 mod first_person_fov;
+mod freecam;
 mod heap_events;
 mod hooks;
 mod inspect;

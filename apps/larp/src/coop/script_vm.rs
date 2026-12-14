@@ -108,6 +108,40 @@ pub mod natives {
     pub const SET_VEHICLE_LIGHTS: u64 = 0x6AD3_5182_9D60_F5F1;
     /// Verified retail 1.0.2.1 (RVA 0x4a93b50): `[Entity(2), keep: bool] -> void`.
     pub const SET_VEHICLE_KEEP_ENGINE_ON_WHEN_ABANDONED: u64 = 0x17C5_DC7C_EAB6_4580;
+    /// Verified retail 1.0.2.1 (RVA 0x4a93300 -> 0x4a9d780 -> 0x1d1b1c0): `[Entity(2)] -> void`.
+    /// Internally resets deformation/damage and restores vehicle integrity.
+    pub const SET_VEHICLE_FIXED: u64 = 0x562E_51A9_867E_ED7D;
+    /// Verified retail 1.0.2.1 (RVA 0x4a92aa0 -> 0x5e8b700): `[Entity(2), dirt: f32 (0.0..=1.0)] -> void`.
+    pub const SET_VEHICLE_DIRT_LEVEL: u64 = 0x116E_A2F5_8A73_CB9F;
+    /// Verified retail 1.0.2.1 (RVA 0x4a93100 -> 0x4a9d900 -> 0x5b3b140): `[Entity(2), health: f32 (0.0..=1.0)] -> void`.
+    pub const SET_VEHICLE_ENGINE_HEALTH: u64 = 0x74B9_AB10_7423_A466;
+    /// Verified retail 1.0.2.1 (RVA 0x4a91fd0 -> 0x4a9ee20 -> 0x5b3b140): `[Entity(2), health: f32 (0.0..=1.0)] -> void`.
+    pub const SET_VEHICLE_BODY_HEALTH: u64 = 0x0D73_985F_AA33_551B;
+    /// Verified retail 1.0.2.1 (RVA 0x4a94170 -> 0x4a9ca40 -> 0x5b3b140): `[Entity(2), health: f32 (0.0..=1.0)] -> void`.
+    pub const SET_VEHICLE_PETROL_TANK_HEALTH: u64 = 0x1C41_36B3_954D_6E71;
+    /// Verified retail 1.0.2.1 (RVA 0x4a94da0 -> 0x58f61c0): `[Entity(2), undriveable: bool] -> void`.
+    pub const SET_VEHICLE_UNDRIVEABLE: u64 = 0x8EC5_D56B_9177_B454;
+    /// Verified retail 1.0.2.1 (RVA 0x3c18590 -> 0x3c216e0): `[Entity(2), amount: f32] -> void`.
+    pub const WASH_DECALS_FROM_VEHICLE: u64 = 0x4DBA_312A_4981_EA48;
+
+    /// Verified retail 1.0.2.1 (RVA 0x3e83400 -> 0x3eb8530): `[Entity(2) (PLAYER_PED_ID)] -> void`.
+    /// Takes the 16-byte player ped `Entity`, not an integer `Player` index.
+    pub const CLEAR_PLAYER_WANTED_LEVEL: u64 = 0x6D73_8559_B1B4_6693;
+    /// Verified retail 1.0.2.1 (RVA 0x3e885a0 -> 0x053c100): `[Entity(2) (PLAYER_PED_ID)] -> i32`.
+    pub const GET_PLAYER_WANTED_LEVEL: u64 = 0xF674_0262_543A_CD06;
+
+    /// Verified retail 1.0.2.1 waypoint, collision streaming, and ground-probe natives:
+    /// - `IS_WAYPOINT_ACTIVE` (RVA 0x44c0de0 -> 0x0d8a740): `[] -> bool`
+    /// - `GET_WAYPOINT_COORDS` (RVA 0x44be440 -> 0x44f6450 -> 0x22adab0): `[] -> Vec3(2)`
+    /// - `REQUEST_COLLISION_AT_COORD` (RVA 0x4469e80 -> 0x446bd00): `[Vec3(2)] -> void`
+    /// - `HAS_COLLISION_LOADED_AROUND_ENTITY` (RVA 0x3c0ce60 -> 0x2084750): `[Entity(2)] -> bool`
+    /// - `GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD` (RVA 0x3e85910 -> 0x19afe80 -> 0x0039840):
+    ///   `[Vec3(2), out_z: *mut f32, out_normal: *mut Vec3] -> bool`
+    pub const IS_WAYPOINT_ACTIVE: u64 = 0x3954_A11B_DFD4_E440;
+    pub const GET_WAYPOINT_COORDS: u64 = 0x3C08_78C4_D64C_F2F8;
+    pub const REQUEST_COLLISION_AT_COORD: u64 = 0x9D5F_CC36_F5C8_DF0E;
+    pub const HAS_COLLISION_LOADED_AROUND_ENTITY: u64 = 0xAD46_30A3_414E_9FF6;
+    pub const GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD: u64 = 0x9CE6_1954_D5D6_3565;
 
     /// Verified retail 1.0.2.1 MAP/HUD minimap blip natives:
     /// - `BLIP_ADD_FOR_COORDS` (RVA 0x44bbfe0): `[style_hash: u32, Vec3(2)] -> i32`
@@ -136,6 +170,8 @@ pub mod natives {
     pub const GET_CLOCK_MINUTES: u64 = 0x47DC_2440_B1E9_DDCE;
     pub const GET_CLOCK_SECONDS: u64 = 0x9D4A_0F7F_49EF_E541;
     pub const SET_CLOCK_TIME: u64 = 0x04D2_1127_C5AD_3A60;
+    /// Verified retail 1.0.2.1 (RVA 0x3cd53c0 -> 0x3ce0480 -> 0x29974e0): `[paused: bool] -> void` (1 cell).
+    pub const PAUSE_CLOCK: u64 = 0x6D40_C881_B2E5_A6F3;
     pub const GET_PREV_WEATHER_TYPE_HASH_NAME: u64 = 0x4358_CD16_B414_BD51;
     pub const GET_NEXT_WEATHER_TYPE_HASH_NAME: u64 = 0x09D5_557C_AEFD_E2C9;
     /// Verified retail 1.0.2.1 (RVA 0x3e92010 -> 0x3e95200 -> 0x2370db0):
@@ -150,6 +186,45 @@ pub mod natives {
     pub const CLEAR_OVERRIDE_WEATHER: u64 = 0x9001_C33C_7F5C_670E;
     /// Verified retail 1.0.2.1 (RVA 0x3e91fc0 -> 0x3e95250 -> 0x23721a0): `[frozen: bool] -> void`.
     pub const SET_WEATHER_TYPE_FROZEN: u64 = 0x247E_EB50_28B5_3208;
+
+    /// Verified retail 1.0.2.1 camera natives (machine-level ABI verified directly
+    /// in `game_scarlett_master.exe` v1.0.2.1):
+    /// - `Cam` handles are 1-cell `i32` (`>= 0` valid; `-1` invalid).
+    /// - Camera rotations use **radians** (`EULER_YXZ`, `rot_order = 2`, `(pitch, roll, yaw)`),
+    ///   confirmed in `MatrixToEuler` (`0x141B4F1D0`) and `EulerToMatrix` (`0x141B3AEA0`).
+    /// - Camera FOV uses **degrees** clamped to `[1.0, 130.0]` (`SET_CAM_FOV_inner` `0x145DAD420`).
+    /// - `GET_GAMEPLAY_CAM_COORD` (RVA `0x3cd1e40` -> `0x145DAD6B0`): `[] -> Vec3(2)`
+    /// - `GET_GAMEPLAY_CAM_ROT` (RVA `0x3cd1fc0` -> `0x143CE1FF0`): `[rot_order: i32] -> Vec3(2)` (radians)
+    /// - `GET_GAMEPLAY_CAM_FOV` (RVA `0x3cd1ea0` -> `0x143CE2080`): `[] -> f32` (degrees)
+    /// - `GET_FINAL_RENDERED_CAM_COORD` (RVA `0x3cd2f10`): `[] -> Vec3(2)`
+    /// - `GET_FINAL_RENDERED_CAM_ROT` (RVA `0x3cd3090`): `[rot_order: i32] -> Vec3(2)` (radians)
+    /// - `GET_FINAL_RENDERED_CAM_FOV` (RVA `0x3cd2fd0`): `[] -> f32` (degrees)
+    /// - `CREATE_CAMERA` (RVA `0x3ccfe80` -> `0x145A73360`): `[cam_hash: u32, active: bool] -> i32`
+    /// - `CREATE_CAMERA_WITH_PARAMS` (RVA `0x3ccfee0` -> `0x143CE9850`):
+    ///   `[cam_hash: u32, pos: Vec3(2), rot_rad: Vec3(2), fov_deg: f32, active: bool, rot_order: i32] -> i32` (8 cells)
+    /// - `SET_CAM_COORD` (RVA `0x3cd6540` -> `0x145DAD4B0`): `[cam: i32, pos: Vec3(2), snap: bool] -> void` (4 cells)
+    /// - `SET_CAM_ROT` (RVA `0x3cd67e0` -> `0x145BD74D0`): `[cam: i32, rot_rad: Vec3(2), rot_order: i32, snap: bool] -> void` (5 cells)
+    /// - `SET_CAM_FOV` (RVA `0x3cd6640` -> `0x145DAD420`): `[cam: i32, fov_deg: f32] -> void` (2 cells)
+    /// - `SET_CAM_ACTIVE` (RVA `0x3cd64a0` -> `0x143CDEA40`): `[cam: i32, active: bool] -> void` (2 cells)
+    /// - `RENDER_SCRIPT_CAMS` (RVA `0x3cd5ee0` -> `0x145B7EB50`):
+    ///   `[render: bool, ease: bool, ease_time_ms: i32, p3: bool, p4: bool, p5: i32] -> void` (6 cells)
+    /// - `DESTROY_CAM` (RVA `0x3cd00e0` -> `0x145DAD780`): `[cam: i32, bScriptHostCam: bool] -> void` (2 cells)
+    /// - `DOES_CAM_EXIST` (RVA `0x3cd0250` -> `0x143CE3B70`): `[cam: i32] -> bool` (1 cell)
+    pub const GET_GAMEPLAY_CAM_COORD: u64 = 0xF467_A691_A6AC_DFDF;
+    pub const GET_GAMEPLAY_CAM_ROT: u64 = 0xA7D6_A859_FDAD_2D4A;
+    pub const GET_GAMEPLAY_CAM_FOV: u64 = 0x3113_91AF_0956_91A5;
+    pub const GET_FINAL_RENDERED_CAM_COORD: u64 = 0x13D4_BE90_ACAD_1FDA;
+    pub const GET_FINAL_RENDERED_CAM_ROT: u64 = 0x7A22_D935_9FD9_7A42;
+    pub const GET_FINAL_RENDERED_CAM_FOV: u64 = 0xE1AF_7095_FB50_8868;
+    pub const CREATE_CAMERA: u64 = 0x15B9_93B9_A832_0786;
+    pub const CREATE_CAMERA_WITH_PARAMS: u64 = 0xD81D_29F4_6746_6460;
+    pub const SET_CAM_COORD: u64 = 0x611B_6219_0611_82BE;
+    pub const SET_CAM_ROT: u64 = 0xF528_78E6_9C20_597E;
+    pub const SET_CAM_FOV: u64 = 0x7726_2BD6_D899_91A6;
+    pub const SET_CAM_ACTIVE: u64 = 0x9EC7_FF37_78D6_A435;
+    pub const RENDER_SCRIPT_CAMS: u64 = 0x1B6B_D1B0_CCD7_EE98;
+    pub const DESTROY_CAM: u64 = 0x2802_AEBA_B198_1F49;
+    pub const DOES_CAM_EXIST: u64 = 0x89B0_28FB_EAC5_2BA8;
 }
 
 /// Record hashes (+0x10 inside 136-byte program type records) for async create tasks.
@@ -962,6 +1037,86 @@ impl ScriptVm {
         );
     }
 
+    /// Fully repairs and washes `veh` using retail `1.0.2.1`-verified natives
+    /// (normalized `0.0..=1.0` health and dirt ranges).
+    pub fn repair_and_clean_vehicle(&self, veh: Entity) {
+        if !veh.is_valid() {
+            return;
+        }
+        let one = 1.0f32.to_bits() as u64;
+        let zero = 0.0f32.to_bits() as u64;
+        let _ = self.call_raw(natives::SET_VEHICLE_FIXED, &[veh.lo, veh.hi]);
+        let _ = self.call_raw(natives::SET_VEHICLE_ENGINE_HEALTH, &[veh.lo, veh.hi, one]);
+        let _ = self.call_raw(natives::SET_VEHICLE_BODY_HEALTH, &[veh.lo, veh.hi, one]);
+        let _ = self.call_raw(natives::SET_VEHICLE_PETROL_TANK_HEALTH, &[veh.lo, veh.hi, one]);
+        let _ = self.call_raw(natives::SET_VEHICLE_UNDRIVEABLE, &[veh.lo, veh.hi, 0]);
+        let _ = self.call_raw(natives::SET_VEHICLE_DIRT_LEVEL, &[veh.lo, veh.hi, zero]);
+        let _ = self.call_raw(natives::WASH_DECALS_FROM_VEHICLE, &[veh.lo, veh.hi, one]);
+    }
+
+    /// Clears the local player's wanted level (`CLEAR_PLAYER_WANTED_LEVEL` takes
+    /// the 16-byte `PLAYER_PED_ID()` `Entity` on retail `1.0.2.1`).
+    pub fn clear_player_wanted_level(&self, ped: Entity) {
+        if !ped.is_valid() {
+            return;
+        }
+        let _ = self.call_raw(natives::CLEAR_PLAYER_WANTED_LEVEL, &[ped.lo, ped.hi]);
+    }
+
+    #[allow(dead_code)]
+    pub fn get_player_wanted_level(&self, ped: Entity) -> i32 {
+        if !ped.is_valid() {
+            return 0;
+        }
+        self.call_raw(natives::GET_PLAYER_WANTED_LEVEL, &[ped.lo, ped.hi])
+            .map_or(0, |r| r[0] as i32)
+    }
+
+    pub fn is_waypoint_active(&self) -> bool {
+        self.call_raw(natives::IS_WAYPOINT_ACTIVE, &[])
+            .is_some_and(|r| (r[0] & 0xFF) != 0)
+    }
+
+    /// Returns the active pause-map waypoint coordinates, or `None` if no waypoint is set.
+    pub fn get_waypoint_coords(&self) -> Option<Vec3> {
+        if !self.is_waypoint_active() {
+            return None;
+        }
+        let r = self.call_raw(natives::GET_WAYPOINT_COORDS, &[])?;
+        let pos = Vec3::from_cells([r[0], r[1]]);
+        let finite = pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite();
+        let non_zero = pos.x != 0.0 || pos.y != 0.0 || pos.z != 0.0;
+        (finite && non_zero).then_some(pos)
+    }
+
+    pub fn request_collision_at_coord(&self, pos: Vec3) {
+        let p = pos.to_cells();
+        let _ = self.call_raw(natives::REQUEST_COLLISION_AT_COORD, &[p[0], p[1]]);
+    }
+
+    pub fn has_collision_loaded_around_entity(&self, e: Entity) -> bool {
+        e.is_valid()
+            && self
+                .call_raw(natives::HAS_COLLISION_LOADED_AROUND_ENTITY, &[e.lo, e.hi])
+                .is_some_and(|r| (r[0] & 0xFF) != 0)
+    }
+
+    /// Probes ground elevation beneath `pos` via `GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD`.
+    /// Caller MUST confirm destination collision is loaded first via
+    /// [`Self::has_collision_loaded_around_entity`].
+    pub fn get_ground_z_for_3d_coord(&self, pos: Vec3) -> Option<f32> {
+        let p = pos.to_cells();
+        let mut z = 0.0f32;
+        let mut normal = Vec3::default();
+        let ok = self
+            .call_raw(
+                natives::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD,
+                &[p[0], p[1], (&raw mut z) as u64, (&raw mut normal) as u64],
+            )
+            .is_some_and(|r| (r[0] & 0xFF) != 0);
+        (ok && z.is_finite()).then_some(z)
+    }
+
     /// Creates a minimap blip at world coordinates using a retail blip style hash.
     /// Returns `0` if the style hash is unrecognized or the blip cannot be created.
     pub fn blip_add_for_coords(&self, style_hash: u32, pos: Vec3) -> i32 {
@@ -1021,6 +1176,161 @@ impl ScriptVm {
         *blip = 0;
     }
 
+    // ---- Verified retail 1.0.2.1 camera native wrappers ----
+
+    pub fn get_gameplay_cam_coord(&self) -> Option<Vec3> {
+        let pos = self
+            .call_raw(natives::GET_GAMEPLAY_CAM_COORD, &[])
+            .or_else(|| self.call_raw(natives::GET_FINAL_RENDERED_CAM_COORD, &[]))
+            .map(|r| Vec3::from_cells([r[0], r[1]]))?;
+        (pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite()).then_some(pos)
+    }
+
+    /// Reads the gameplay camera Euler rotation in **radians** (`rot_order = 2` = YXZ).
+    pub fn get_gameplay_cam_rot(&self, rot_order: i32) -> Option<Vec3> {
+        let arg = rot_order as u32 as u64;
+        let rot = self
+            .call_raw(natives::GET_GAMEPLAY_CAM_ROT, &[arg])
+            .or_else(|| self.call_raw(natives::GET_FINAL_RENDERED_CAM_ROT, &[arg]))
+            .map(|r| Vec3::from_cells([r[0], r[1]]))?;
+        (rot.x.is_finite() && rot.y.is_finite() && rot.z.is_finite()).then_some(rot)
+    }
+
+    /// Reads the gameplay camera vertical FOV in **degrees**.
+    pub fn get_gameplay_cam_fov(&self) -> Option<f32> {
+        let fov = self
+            .call_raw(natives::GET_GAMEPLAY_CAM_FOV, &[])
+            .or_else(|| self.call_raw(natives::GET_FINAL_RENDERED_CAM_FOV, &[]))
+            .map(|r| f32::from_bits(r[0] as u32))?;
+        (fov.is_finite() && (1.0..=130.0).contains(&fov)).then_some(fov)
+    }
+
+    /// Creates a scripted camera by metadata hash (`>= 0` on success, `-1` on failure).
+    pub fn create_camera(&self, cam_hash: u32, active: bool) -> i32 {
+        self.call_raw(
+            natives::CREATE_CAMERA,
+            &[u64::from(cam_hash), u64::from(active)],
+        )
+        .map_or(-1, |r| r[0] as i32)
+    }
+
+    /// Creates a scripted camera with initial position, rotation (**radians**),
+    /// and FOV (**degrees**). Returns `>= 0` on success or `-1` on failure.
+    pub fn create_camera_with_params(
+        &self,
+        cam_hash: u32,
+        pos: Vec3,
+        rot_rad: Vec3,
+        fov_deg: f32,
+        active: bool,
+        rot_order: i32,
+    ) -> i32 {
+        let p = pos.to_cells();
+        let r = rot_rad.to_cells();
+        let fov = fov_deg.clamp(1.0, 130.0).to_bits() as u64;
+        self.call_raw(
+            natives::CREATE_CAMERA_WITH_PARAMS,
+            &[
+                u64::from(cam_hash),
+                p[0],
+                p[1],
+                r[0],
+                r[1],
+                fov,
+                u64::from(active),
+                rot_order as u32 as u64,
+            ],
+        )
+        .map_or(-1, |ret| ret[0] as i32)
+    }
+
+    pub fn set_cam_coord(&self, cam: i32, pos: Vec3, snap: bool) {
+        if cam < 0 {
+            return;
+        }
+        let p = pos.to_cells();
+        let _ = self.call_raw(
+            natives::SET_CAM_COORD,
+            &[cam as u32 as u64, p[0], p[1], u64::from(snap)],
+        );
+    }
+
+    /// Sets camera Euler rotation in **radians** (`rot_order = 2` = YXZ).
+    pub fn set_cam_rot(&self, cam: i32, rot_rad: Vec3, rot_order: i32, snap: bool) {
+        if cam < 0 {
+            return;
+        }
+        let r = rot_rad.to_cells();
+        let _ = self.call_raw(
+            natives::SET_CAM_ROT,
+            &[
+                cam as u32 as u64,
+                r[0],
+                r[1],
+                rot_order as u32 as u64,
+                u64::from(snap),
+            ],
+        );
+    }
+
+    /// Sets camera vertical FOV in **degrees** (`1.0..=130.0`).
+    pub fn set_cam_fov(&self, cam: i32, fov_deg: f32) {
+        if cam < 0 {
+            return;
+        }
+        let fov = fov_deg.clamp(1.0, 130.0).to_bits() as u64;
+        let _ = self.call_raw(natives::SET_CAM_FOV, &[cam as u32 as u64, fov]);
+    }
+
+    pub fn set_cam_active(&self, cam: i32, active: bool) {
+        if cam < 0 {
+            return;
+        }
+        let _ = self.call_raw(
+            natives::SET_CAM_ACTIVE,
+            &[cam as u32 as u64, u64::from(active)],
+        );
+    }
+
+    pub fn render_script_cams(
+        &self,
+        render: bool,
+        ease: bool,
+        ease_time_ms: i32,
+        p3: bool,
+        p4: bool,
+        p5: i32,
+    ) {
+        let _ = self.call_raw(
+            natives::RENDER_SCRIPT_CAMS,
+            &[
+                u64::from(render),
+                u64::from(ease),
+                ease_time_ms as u32 as u64,
+                u64::from(p3),
+                u64::from(p4),
+                p5 as u32 as u64,
+            ],
+        );
+    }
+
+    pub fn does_cam_exist(&self, cam: i32) -> bool {
+        cam >= 0
+            && self
+                .call_raw(natives::DOES_CAM_EXIST, &[cam as u32 as u64])
+                .is_some_and(|r| (r[0] & 0xFF) != 0)
+    }
+
+    pub fn destroy_cam(&self, cam: i32, script_host_cam: bool) {
+        if cam < 0 {
+            return;
+        }
+        let _ = self.call_raw(
+            natives::DESTROY_CAM,
+            &[cam as u32 as u64, u64::from(script_host_cam)],
+        );
+    }
+
     pub fn request_model(&self, model: u64) {
         let _ = self.call_raw(natives::REQUEST_MODEL, &[model, 0]);
     }
@@ -1050,6 +1360,11 @@ impl ScriptVm {
 
     pub fn set_clock_time(&self, h: u8, m: u8, s: u8) {
         let _ = self.call_raw(natives::SET_CLOCK_TIME, &[h as u64, m as u64, s as u64, 0]);
+    }
+
+    /// Pauses or resumes the in-game world clock (`CLOCK::PAUSE_CLOCK`, 1-cell ABI).
+    pub fn pause_clock(&self, paused: bool) {
+        let _ = self.call_raw(natives::PAUSE_CLOCK, &[u64::from(paused)]);
     }
 
     pub fn get_weather_hashes(&self) -> (u32, u32) {
@@ -1414,6 +1729,47 @@ mod tests {
         let v = Vec3::new(123.25, -456.5, 78.75);
         let rt = Vec3::from_cells(v.to_cells());
         assert_eq!(rt.to_array(), [123.25, -456.5, 78.75]);
+    }
+
+    #[test]
+    fn world_v2_native_ids_are_nonzero_and_unique() {
+        let ids = [
+            natives::PAUSE_CLOCK,
+            natives::IS_WAYPOINT_ACTIVE,
+            natives::GET_WAYPOINT_COORDS,
+            natives::REQUEST_COLLISION_AT_COORD,
+            natives::HAS_COLLISION_LOADED_AROUND_ENTITY,
+            natives::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD,
+            natives::SET_VEHICLE_FIXED,
+            natives::SET_VEHICLE_DIRT_LEVEL,
+            natives::SET_VEHICLE_ENGINE_HEALTH,
+            natives::SET_VEHICLE_BODY_HEALTH,
+            natives::SET_VEHICLE_PETROL_TANK_HEALTH,
+            natives::SET_VEHICLE_UNDRIVEABLE,
+            natives::WASH_DECALS_FROM_VEHICLE,
+            natives::CLEAR_PLAYER_WANTED_LEVEL,
+            natives::GET_PLAYER_WANTED_LEVEL,
+            natives::GET_GAMEPLAY_CAM_COORD,
+            natives::GET_GAMEPLAY_CAM_ROT,
+            natives::GET_GAMEPLAY_CAM_FOV,
+            natives::GET_FINAL_RENDERED_CAM_COORD,
+            natives::GET_FINAL_RENDERED_CAM_ROT,
+            natives::GET_FINAL_RENDERED_CAM_FOV,
+            natives::CREATE_CAMERA,
+            natives::CREATE_CAMERA_WITH_PARAMS,
+            natives::SET_CAM_COORD,
+            natives::SET_CAM_ROT,
+            natives::SET_CAM_FOV,
+            natives::SET_CAM_ACTIVE,
+            natives::RENDER_SCRIPT_CAMS,
+            natives::DESTROY_CAM,
+            natives::DOES_CAM_EXIST,
+        ];
+        let mut uniq = std::collections::HashSet::new();
+        for id in ids {
+            assert_ne!(id, 0);
+            assert!(uniq.insert(id), "duplicate native id {id:#018x}");
+        }
     }
 
     #[test]

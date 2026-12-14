@@ -38,7 +38,7 @@ mod photos;
 mod async_tests;
 #[cfg(test)]
 mod read_tests;
-pub use photos::set_current_photo_district;
+pub use photos::{record_photo_district, set_current_photo_district};
 use layout::{BLOB_COUNT, MANIFEST, QUOTA, container_dir, file_name, legacy_name, linked, manifest, version_number};
 
 pub const PROVIDER: Guid = Guid::new(

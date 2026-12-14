@@ -50,6 +50,26 @@ fn current_photo_district() -> Option<String> {
     (!cur.is_empty()).then(|| cur.clone())
 }
 
+/// Best-effort sidecar tagging for a saved photo or screenshot filename in
+/// `<photos_dir>/photos-meta.json` using the currently active in-game district.
+/// Returns `true` when `photos-meta.json` was updated, `false` otherwise.
+pub fn record_photo_district(photos_dir: &Path, filename: &str) -> bool {
+    let Some(district) = current_photo_district() else {
+        return false;
+    };
+    match upsert_photo_district_meta(photos_dir, filename, &district) {
+        Ok(changed) => changed,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                file = %filename,
+                "photo export: could not update photos-meta.json"
+            );
+            false
+        }
+    }
+}
+
 /// Blob name inside a photo `XGameSave` container that holds the `CPhotoBuffer`.
 pub(super) const PHOTO_BLOB_NAME: &str = "Save Game Data";
 
@@ -1269,8 +1289,11 @@ mod tests {
         assert_eq!(count, 1);
     }
 
+    static DISTRICT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn live_export_tags_district_while_backfill_and_corrupt_meta_stay_safe() {
+        let _guard = DISTRICT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let fixture = Fixture::new();
         let photos_dir = fixture.0.join("Photos");
         let blob1 = make_test_photo_blob(SAMPLE_JPEG, Some(r#"{"uid":101,"creat":1773584736}"#));
@@ -1311,6 +1334,51 @@ mod tests {
             fs::read_to_string(photos_dir.join(PHOTOS_META_FILE)).unwrap(),
             "{corrupt"
         );
+        set_current_photo_district("");
+    }
+
+    #[test]
+    fn record_photo_district_tags_screenshots_and_skips_when_unset() {
+        let _guard = DISTRICT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = Fixture::new();
+        let photos_dir = fixture.0.join("Photos");
+
+        set_current_photo_district("");
+        assert!(!record_photo_district(
+            &photos_dir,
+            "absinth-20261214-120000-001.png"
+        ));
+        assert!(!photos_dir.join(PHOTOS_META_FILE).exists());
+
+        set_current_photo_district("Ocean Beach");
+        assert!(record_photo_district(
+            &photos_dir,
+            "absinth-20261214-120000-001.png"
+        ));
+        // Second call for the same file is a no-op and preserves existing tag.
+        set_current_photo_district("Vice Beach");
+        assert!(!record_photo_district(
+            &photos_dir,
+            "absinth-20261214-120000-001.png"
+        ));
+        assert!(record_photo_district(
+            &photos_dir,
+            "absinth-20261214-120005-250.png"
+        ));
+
+        let parsed = parse_photos_meta_json(
+            &fs::read_to_string(photos_dir.join(PHOTOS_META_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed["absinth-20261214-120000-001.png"].district.as_deref(),
+            Some("Ocean Beach")
+        );
+        assert_eq!(
+            parsed["absinth-20261214-120005-250.png"].district.as_deref(),
+            Some("Vice Beach")
+        );
+        assert!(!parsed["absinth-20261214-120000-001.png"].favorite);
         set_current_photo_district("");
     }
 }

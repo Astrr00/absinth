@@ -10938,15 +10938,16 @@ impl Host {
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
-    /// others. The caller keeps the list and does not reset it before the
-    /// submission whose number comes back has finished ([`FINISHED`]); 0 if
-    /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList) -> u64 {
+    /// others. Returns `(submission_number, graphics_fence_value)` where
+    /// `submission_number` is 0 if it ran synchronously after all (in which
+    /// case `graphics_fence_value` is also 0 and GPU work is already done).
+    fn execute_own_fenced(&self, list: &HostList) -> (u64, u64) {
         late_threads();
         let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None) else {
-            return 0;
+            return (0, 0);
         };
         let number = sent.number;
+        let fence_value = sent.fence;
         {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -10991,7 +10992,7 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        (number, fence_value)
     }
 
     /// Waits until the thread that lands flights ([`relay_worker`]) has
@@ -15866,13 +15867,24 @@ impl Host {
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let screenshot_wanted = crate::screenshot::pending();
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
         // A DLSS-G UI mask may have taken a snapshot of panel visibility.
         let mut panel = None;
         let dlssfg_presented = !xefg
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, &mut panel);
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                shown,
+                &laid,
+                size,
+                size,
+                format,
+                read_now || screenshot_wanted,
+                &mut panel,
+            );
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);
@@ -15966,10 +15978,29 @@ impl Host {
                     crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
                 }
             }
+            // Lossless F12 screenshot readback: recorded strictly BEFORE Absinth's
+            // own overlay pass (F9/F10/Co-op/Toast) paints onto `back`, and after
+            // the title UI plane gate so F11 Clean HUD + F12 yields a spotless shot.
+            let screenshot = crate::screenshot::take_request()
+                .then(|| {
+                    if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    }
+                    crate::screenshot::record_copy(
+                        &self.device,
+                        list,
+                        &back,
+                        format,
+                        crate::hdr::hdr_active(),
+                    )
+                })
+                .flatten();
             let capture = crate::capture::wanted(frame)
                 .then(|| {
                     if drawn && !crate::capture::scene_only() {
-                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                            to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        }
                         crate::capture::read_back(&self.device, list, &back)
                     } else {
                         crate::capture::read_back(&self.device, list, texture)
@@ -15995,15 +16026,15 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
-            let flown = match slot {
+            let (flown, shot_fence) = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let (flown, fence_val) = self.execute_own_fenced(copy);
                     p.ahead[i].1 = flown;
-                    flown
+                    (flown, fence_val)
                 }
                 None => {
                     self.execute(&[copy]);
-                    0
+                    (0, 0)
                 }
             };
             #[cfg(feature = "diagnostics")]
@@ -16011,6 +16042,13 @@ impl Host {
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire(panel);
+            }
+            if let Some(shot) = screenshot {
+                crate::screenshot::submit(
+                    shot,
+                    self.fences[crate::queues::GRAPHICS].clone(),
+                    shot_fence,
+                );
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);

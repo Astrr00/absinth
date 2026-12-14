@@ -848,13 +848,178 @@ impl WorldTimeOverride {
     }
 }
 
+/// Iconic verified retail `1.0.2.1` Leonida / Vice City teleport presets in F10 `World`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorldLocationPreset {
+    #[default]
+    OceanBeach = 0,
+    ViceBeach = 1,
+    DowntownViceCity = 2,
+    VciaAirport = 3,
+    VcOceanarium = 4,
+    LeonidaKeys = 5,
+    PortGellhorn = 6,
+    MountKalaga = 7,
+}
+
+impl WorldLocationPreset {
+    pub const ALL: [Self; 8] = [
+        Self::OceanBeach,
+        Self::ViceBeach,
+        Self::DowntownViceCity,
+        Self::VciaAirport,
+        Self::VcOceanarium,
+        Self::LeonidaKeys,
+        Self::PortGellhorn,
+        Self::MountKalaga,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OceanBeach => "Ocean Beach",
+            Self::ViceBeach => "Vice Beach",
+            Self::DowntownViceCity => "Downtown Vice City",
+            Self::VciaAirport => "VCIA (Airport)",
+            Self::VcOceanarium => "VC Oceanarium",
+            Self::LeonidaKeys => "Leonida Keys",
+            Self::PortGellhorn => "Port Gellhorn",
+            Self::MountKalaga => "Mount Kalaga",
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::ViceBeach,
+            2 => Self::DowntownViceCity,
+            3 => Self::VciaAirport,
+            4 => Self::VcOceanarium,
+            5 => Self::LeonidaKeys,
+            6 => Self::PortGellhorn,
+            7 => Self::MountKalaga,
+            _ => Self::OceanBeach,
+        }
+    }
+}
+
+/// Free-Cam movement speed multiplier presets selectable in F10 `World`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorldFreeCamSpeed {
+    Slow = 0,
+    #[default]
+    Normal = 1,
+    Fast = 2,
+    Turbo = 3,
+}
+
+impl WorldFreeCamSpeed {
+    pub const ALL: [Self; 4] = [Self::Slow, Self::Normal, Self::Fast, Self::Turbo];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Slow => "0.5x",
+            Self::Normal => "1.0x",
+            Self::Fast => "2.0x",
+            Self::Turbo => "4.0x",
+        }
+    }
+
+    pub const fn multiplier(self) -> f32 {
+        match self {
+            Self::Slow => 0.5,
+            Self::Normal => 1.0,
+            Self::Fast => 2.0,
+            Self::Turbo => 4.0,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Slow,
+            2 => Self::Fast,
+            3 => Self::Turbo,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// Free-Cam vertical field-of-view presets (degrees) selectable in F10 `World`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorldFreeCamFov {
+    Fov35 = 0,
+    #[default]
+    Fov50 = 1,
+    Fov65 = 2,
+    Fov80 = 3,
+    Fov95 = 4,
+}
+
+impl WorldFreeCamFov {
+    pub const ALL: [Self; 5] = [
+        Self::Fov35,
+        Self::Fov50,
+        Self::Fov65,
+        Self::Fov80,
+        Self::Fov95,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fov35 => "35",
+            Self::Fov50 => "50",
+            Self::Fov65 => "65",
+            Self::Fov80 => "80",
+            Self::Fov95 => "95",
+        }
+    }
+
+    pub const fn degrees(self) -> f32 {
+        match self {
+            Self::Fov35 => 35.0,
+            Self::Fov50 => 50.0,
+            Self::Fov65 => 65.0,
+            Self::Fov80 => 80.0,
+            Self::Fov95 => 95.0,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Fov35,
+            1 => Self::Fov50,
+            2 => Self::Fov65,
+            3 => Self::Fov80,
+            4 => Self::Fov95,
+            _ => Self::Fov50,
+        }
+    }
+
+    pub fn nearest(fov_deg: f32) -> Self {
+        if !fov_deg.is_finite() {
+            return Self::Fov50;
+        }
+        Self::ALL
+            .into_iter()
+            .min_by(|a, b| {
+                (a.degrees() - fov_deg)
+                    .abs()
+                    .total_cmp(&(b.degrees() - fov_deg).abs())
+            })
+            .unwrap_or(Self::Fov50)
+    }
+}
+
 /// Live World Tools status and toggle state displayed in the F10 `World` tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorldMenuSnapshot {
     pub status_line: String,
     pub weather: WorldWeatherOverride,
     pub time: WorldTimeOverride,
+    pub freeze_time: bool,
     pub clean_hud: bool,
+    pub freecam: bool,
+    pub freecam_speed: WorldFreeCamSpeed,
+    pub freecam_fov: WorldFreeCamFov,
+    pub location: WorldLocationPreset,
     pub script_vm_ready: bool,
 }
 
@@ -864,7 +1029,16 @@ pub struct WorldMenuHooks {
     pub snapshot: fn() -> WorldMenuSnapshot,
     pub set_weather: fn(WorldWeatherOverride) -> String,
     pub set_time: fn(WorldTimeOverride) -> String,
+    pub set_freeze_time: fn(bool) -> String,
     pub set_clean_hud: fn(bool) -> String,
+    pub set_freecam: fn(bool) -> String,
+    pub set_freecam_speed: fn(WorldFreeCamSpeed) -> String,
+    pub set_freecam_fov: fn(WorldFreeCamFov) -> String,
+    pub take_screenshot: fn() -> String,
+    pub teleport_waypoint: fn() -> String,
+    pub teleport_location: fn(WorldLocationPreset) -> String,
+    pub repair_vehicle: fn() -> String,
+    pub clear_wanted: fn() -> String,
 }
 
 static WORLD_MENU: Mutex<Option<WorldMenuHooks>> = Mutex::new(None);
@@ -885,6 +1059,15 @@ pub(crate) fn world_menu() -> Option<WorldMenuHooks> {
 
 /// Clean HUD live hotkey label (F11: conflict-free; F5-F10 are all taken).
 pub const CLEAN_HUD_HOTKEY_LABEL: &str = "F11";
+
+/// Lossless screenshot live hotkey label (`F12`, verified conflict-free).
+pub const SCREENSHOT_HOTKEY_LABEL: &str = larp_gpu::screenshot::HOTKEY_LABEL;
+
+/// Triggers a lossless full-resolution PNG screenshot on the next present
+/// (captured strictly before Absinth's F9/F10/Co-op/Toast overlays are drawn).
+pub fn trigger_screenshot_hotkey() {
+    larp_gpu::screenshot::request();
+}
 
 /// Toggles Clean HUD via the live hotkey (`F11`), displays a brief 1.5s toast
 /// that vanishes cleanly before screenshots, and refreshes F10 if open.

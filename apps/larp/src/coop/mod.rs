@@ -1,4 +1,4 @@
-//! Absinth Native Free-Roam Co-op (Stage 1 Proof-of-Concept).
+//! Absinth Native Free-Roam Co-op (Stage 2).
 //!
 //! Strictly opt-in via `LARP_COOP_MODE=host|join|loopback`: when unset or
 //! `off`, zero hooks, zero sockets, and zero background threads are created.
@@ -6,6 +6,7 @@
 mod net;
 mod protocol;
 pub(crate) mod script_vm;
+mod stage2_natives;
 mod sync;
 
 use std::sync::Mutex;
@@ -253,6 +254,7 @@ mod tests {
             peer_id: id,
             name: format!("P{id}"),
             state: None,
+            waypoint: None,
             updated_at: now,
         };
         let host = presence_from_snapshot(&net::NetSnapshot {
