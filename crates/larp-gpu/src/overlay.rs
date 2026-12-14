@@ -23,6 +23,7 @@ pub use temps::shutdown as shutdown_temps;
 
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +241,187 @@ pub(crate) fn opacity_to_alpha(percent: u32) -> u8 {
     ((clamped * 255 + 50) / 100) as u8
 }
 
+/// Whether the F9 performance overlay shows an optional live location row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LocationMode {
+    #[default]
+    Off = 0,
+    District = 1,
+    Coords = 2,
+}
+
+impl LocationMode {
+    /// All supported modes in menu order.
+    pub const ALL: [Self; 3] = [Self::Off, Self::District, Self::Coords];
+
+    /// Parses a `LARP_PERF_OVERLAY_LOC` / `settings.ini` mode string (case-insensitive, trimmed).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "none" | "false" => Some(Self::Off),
+            "district" | "zone" | "name" | "1" => Some(Self::District),
+            "coords" | "coord" | "xyz" | "xy" | "2" => Some(Self::Coords),
+            _ => None,
+        }
+    }
+
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::District,
+            2 => Self::Coords,
+            _ => Self::Off,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::District => "district",
+            Self::Coords => "coords",
+        }
+    }
+}
+
+/// Maximum ASCII characters for the F9 `Loc` value column (`COLUMNS = 30`, `"Loc"` = 3, gap >= 2).
+const MAX_LOC_VALUE_LEN: usize = 25;
+
+fn sanitize_ascii_location(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let mapped = match ch {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '\'' | '.' | '/' | '&' | ',' => Some(ch),
+            'ä' | 'á' | 'à' | 'â' | 'ã' => Some('a'),
+            'Ä' | 'Á' | 'À' | 'Â' | 'Ã' => Some('A'),
+            'é' | 'è' | 'ê' | 'ë' => Some('e'),
+            'É' | 'È' | 'Ê' | 'Ë' => Some('E'),
+            'í' | 'ì' | 'î' | 'ï' => Some('i'),
+            'Í' | 'Ì' | 'Î' | 'Ï' => Some('I'),
+            'ö' | 'ó' | 'ò' | 'ô' | 'õ' => Some('o'),
+            'Ö' | 'Ó' | 'Ò' | 'Ô' | 'Õ' => Some('O'),
+            'ü' | 'ú' | 'ù' | 'û' => Some('u'),
+            'Ü' | 'Ú' | 'Ù' | 'Û' => Some('U'),
+            'ñ' => Some('n'),
+            'Ñ' => Some('N'),
+            'ß' => Some('s'),
+            c if c.is_whitespace() => Some(' '),
+            _ => None,
+        };
+        if let Some(c) = mapped {
+            if c == ' ' {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                out.push(c);
+                prev_space = false;
+            }
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn truncate_ascii(text: &str, max_len: usize) -> String {
+    if text.len() <= max_len {
+        return text.to_owned();
+    }
+    if max_len <= 1 {
+        return text.chars().take(max_len).collect();
+    }
+    let trimmed = text[..max_len].trim_end();
+    if trimmed.len() == max_len {
+        let mut s = text[..max_len - 1].trim_end().to_owned();
+        s.push('.');
+        s
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn format_location_value(
+    mode: LocationMode,
+    district: &str,
+    coords: Option<[i32; 2]>,
+) -> Option<String> {
+    let clean = sanitize_ascii_location(district);
+    match mode {
+        LocationMode::Off => None,
+        LocationMode::District => (!clean.is_empty()).then(|| truncate_ascii(&clean, MAX_LOC_VALUE_LEN)),
+        LocationMode::Coords => match (clean.is_empty(), coords) {
+            (true, None) => None,
+            (false, None) => Some(truncate_ascii(&clean, MAX_LOC_VALUE_LEN)),
+            (true, Some([x, y])) => Some(truncate_ascii(&format!("{x},{y}"), MAX_LOC_VALUE_LEN)),
+            (false, Some([x, y])) => {
+                let xy = format!("{x},{y}");
+                if clean.len() + 1 + xy.len() <= MAX_LOC_VALUE_LEN {
+                    Some(format!("{clean} {xy}"))
+                } else if xy.len() + 4 <= MAX_LOC_VALUE_LEN {
+                    let avail = MAX_LOC_VALUE_LEN - xy.len() - 1;
+                    let short = truncate_ascii(&clean, avail);
+                    Some(format!("{short} {xy}"))
+                } else {
+                    Some(truncate_ascii(&xy, MAX_LOC_VALUE_LEN))
+                }
+            }
+        },
+    }
+}
+
+#[derive(Default)]
+struct LiveLocation {
+    district_raw: String,
+    coords_xy: Option<[i32; 2]>,
+    district_text: Option<String>,
+    coords_text: Option<String>,
+}
+
+static LIVE_LOCATION: Mutex<LiveLocation> = Mutex::new(LiveLocation {
+    district_raw: String::new(),
+    coords_xy: None,
+    district_text: None,
+    coords_text: None,
+});
+static LIVE_LOCATION_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Updates the live player district and world coordinates displayed by the
+/// optional F9 `Loc` row. Lock-brief and allocation-free when unchanged.
+pub fn set_live_location(district: &str, coords: Option<[f32; 3]>) {
+    let rounded = coords.and_then(|[x, y, z]| {
+        (x.is_finite() && y.is_finite() && z.is_finite())
+            .then_some([x.round() as i32, y.round() as i32])
+    });
+    let trimmed = district.trim();
+    let mut loc = LIVE_LOCATION.lock().unwrap_or_else(|e| e.into_inner());
+    if loc.district_raw == trimmed && loc.coords_xy == rounded {
+        return;
+    }
+    loc.district_raw.clear();
+    loc.district_raw.push_str(trimmed);
+    loc.coords_xy = rounded;
+    loc.district_text = format_location_value(LocationMode::District, trimmed, rounded);
+    loc.coords_text = format_location_value(LocationMode::Coords, trimmed, rounded);
+    LIVE_LOCATION_GEN.fetch_add(1, Ordering::Release);
+}
+
+pub(crate) fn live_location_gen() -> u64 {
+    LIVE_LOCATION_GEN.load(Ordering::Acquire)
+}
+
+pub(crate) fn live_location_text(mode: LocationMode) -> Option<String> {
+    if mode == LocationMode::Off {
+        return None;
+    }
+    let loc = LIVE_LOCATION.lock().unwrap_or_else(|e| e.into_inner());
+    match mode {
+        LocationMode::Off => None,
+        LocationMode::District => loc.district_text.clone(),
+        LocationMode::Coords => loc.coords_text.clone(),
+    }
+}
+
 /// Sentinel meaning the corresponding env var has not been lazily loaded yet.
 const UNSET_U32: u32 = u32::MAX;
 
@@ -250,6 +432,62 @@ static PANEL_PERCENT: AtomicU32 = AtomicU32::new(100);
 static PANEL_POS: AtomicU32 = AtomicU32::new(UNSET_U32);
 /// F9 panel background/border opacity in percent `25..=100` (`UNSET_U32` before first env read).
 static PANEL_OPACITY: AtomicU32 = AtomicU32::new(UNSET_U32);
+/// F9 optional live location row mode (`LocationMode as u32`, or `UNSET_U32` before first env read).
+static PANEL_LOC: AtomicU32 = AtomicU32::new(UNSET_U32);
+
+/// Clean HUD toggle: hides the title's UI/HUD plane during active gameplay
+/// for clean screenshots and clips while keeping Pause/Map menus and Absinth's
+/// F10 overlay usable.
+static CLEAN_HUD: AtomicBool = AtomicBool::new(false);
+/// True while active gameplay is on screen (or when no presence hook tracks
+/// pause/frontend state); false on Pause Menu, Map, Main Menu, or Loading.
+static CLEAN_HUD_GAMEPLAY_ACTIVE: AtomicBool = AtomicBool::new(true);
+
+/// Enables or disables Clean HUD mode.
+pub fn set_clean_hud(enabled: bool) {
+    CLEAN_HUD.store(enabled, Ordering::Release);
+}
+
+/// Returns whether Clean HUD mode is enabled.
+pub fn clean_hud() -> bool {
+    CLEAN_HUD.load(Ordering::Acquire)
+}
+
+/// Toggles Clean HUD mode and returns the new state (`true` = HUD hidden).
+pub fn toggle_clean_hud() -> bool {
+    !CLEAN_HUD.fetch_xor(true, Ordering::AcqRel)
+}
+
+/// Reports whether the title is currently in unpaused active gameplay so Clean
+/// HUD automatically reveals the title's UI plane on Pause/Map/Main Menu.
+pub fn set_clean_hud_gameplay_active(active: bool) {
+    CLEAN_HUD_GAMEPLAY_ACTIVE.store(active, Ordering::Release);
+}
+
+/// True when `Host::present` should omit the title's UI/HUD overlay plane(s).
+pub(crate) fn clean_hud_suppressing() -> bool {
+    CLEAN_HUD.load(Ordering::Acquire) && CLEAN_HUD_GAMEPLAY_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Sets the F9 performance overlay location row mode for the next refresh.
+pub fn ask_panel_loc(mode: LocationMode) {
+    PANEL_LOC.store(mode as u32, Ordering::Relaxed);
+}
+
+/// The active F9 performance overlay location row mode (defaults to `Off`,
+/// reading `LARP_PERF_OVERLAY_LOC` if not explicitly configured).
+pub fn panel_loc() -> LocationMode {
+    let cur = PANEL_LOC.load(Ordering::Relaxed);
+    if cur != UNSET_U32 {
+        return LocationMode::from_u32(cur);
+    }
+    let parsed = std::env::var("LARP_PERF_OVERLAY_LOC")
+        .ok()
+        .and_then(|v| LocationMode::parse(&v))
+        .unwrap_or(LocationMode::Off);
+    let _ = PANEL_LOC.compare_exchange(UNSET_U32, parsed as u32, Ordering::AcqRel, Ordering::Relaxed);
+    LocationMode::from_u32(PANEL_LOC.load(Ordering::Relaxed))
+}
 
 /// Resize the F9 panel on its next drawing, within 75% to 200%.
 pub fn ask_panel_scale(percent: u32) {
@@ -315,14 +553,81 @@ pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
 
+/// Optional auto-hide deadline for ephemeral bottom toasts (e.g. Clean HUD
+/// toggle confirmation). Fast-gated by `HAS_TOAST_EXPIRY` so normal presents
+/// never touch the mutex.
+static HAS_TOAST_EXPIRY: AtomicBool = AtomicBool::new(false);
+static TOAST_EXPIRES_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn clear_toast_expiry() {
+    if HAS_TOAST_EXPIRY.swap(false, Ordering::AcqRel) {
+        *TOAST_EXPIRES_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+pub(crate) fn expire_timed_toast_at(now: Instant) {
+    if !HAS_TOAST_EXPIRY.load(Ordering::Acquire) {
+        return;
+    }
+    let expired = {
+        let mut guard = TOAST_EXPIRES_AT.lock().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            Some(deadline) if now >= deadline => {
+                *guard = None;
+                HAS_TOAST_EXPIRY.store(false, Ordering::Release);
+                true
+            }
+            None => {
+                HAS_TOAST_EXPIRY.store(false, Ordering::Release);
+                false
+            }
+            Some(_) => false,
+        }
+    };
+    if expired {
+        take_away(Place::Toast);
+    }
+}
+
 /// Shows `panel` centered near the bottom edge from the next present on, in
 /// place of any previous toast there.
 pub fn show_toast(panel: Panel) {
+    clear_toast_expiry();
     put(Place::Toast, panel);
+}
+
+/// Shows an ephemeral bottom toast that hides automatically after `duration`
+/// without any background thread or persistent overlay artifacts.
+pub fn show_timed_toast(panel: Panel, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    *TOAST_EXPIRES_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(deadline);
+    HAS_TOAST_EXPIRY.store(true, Ordering::Release);
+    put(Place::Toast, panel);
+}
+
+/// Shows a crisp 1.5-second Clean HUD status toast that vanishes cleanly so
+/// subsequent screenshots have zero overlay.
+pub fn show_clean_hud_toast(hidden: bool, hotkey: &str) {
+    let text = if hidden {
+        format!("HUD hidden ({hotkey})")
+    } else {
+        "HUD restored".to_owned()
+    };
+    let tone = if hidden { Tone::Value } else { Tone::Now };
+    let columns = (text.chars().count() as u16).saturating_add(4).max(18);
+    let panel = Panel {
+        columns,
+        rows: vec![Row {
+            band: Band::Plain,
+            spans: vec![Span { column: 2, text, tone }],
+        }],
+    };
+    show_timed_toast(panel, Duration::from_millis(1500));
 }
 
 /// Hides the bottom toast panel from the next present on.
 pub fn hide_toast() {
+    clear_toast_expiry();
     take_away(Place::Toast);
 }
 
@@ -339,6 +644,7 @@ pub fn hide_coop() {
 
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
+    expire_timed_toast_at(Instant::now());
     SHOWN.load(Ordering::Acquire)
 }
 
@@ -1719,6 +2025,7 @@ float4 ps_main(VertexOut v) : SV_Target {
         width: u32,
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
+        super::expire_timed_toast_at(std::time::Instant::now());
         let texel = texel(format)?;
         // All panels in this present share one snapshot, even during a live adjustment.
         let hdr_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
@@ -2138,5 +2445,60 @@ mod theme_tests {
         assert_eq!(custom.accent, [0xff, 0x55, 0x00]);
         assert_eq!(custom.ok, [0x00, 0xff, 0x88]);
         assert_eq!(custom.fg, OverlayPalette::OBSIDIAN.fg);
+    }
+
+    #[test]
+    fn location_mode_parses_and_caches_without_bumping_when_unchanged() {
+        assert_eq!(LocationMode::parse("off"), Some(LocationMode::Off));
+        assert_eq!(LocationMode::parse(" district "), Some(LocationMode::District));
+        assert_eq!(LocationMode::parse("COORDS"), Some(LocationMode::Coords));
+        assert_eq!(LocationMode::parse("bogus"), None);
+
+        set_live_location("Vice Beach", Some([412.2, -890.4, 15.0]));
+        let g1 = live_location_gen();
+        assert_eq!(
+            live_location_text(LocationMode::District).as_deref(),
+            Some("Vice Beach")
+        );
+        assert_eq!(
+            live_location_text(LocationMode::Coords).as_deref(),
+            Some("Vice Beach 412,-890")
+        );
+        // Sub-meter jitter that rounds to the same integer coords must not bump generation.
+        set_live_location("Vice Beach", Some([412.4, -889.6, 15.2]));
+        assert_eq!(live_location_gen(), g1);
+        // Moving across a meter boundary updates cleanly.
+        set_live_location("Vice Beach", Some([413.1, -890.0, 15.0]));
+        assert!(live_location_gen() > g1);
+        assert_eq!(
+            live_location_text(LocationMode::Coords).as_deref(),
+            Some("Vice Beach 413,-890")
+        );
+        set_live_location("", None);
+        assert_eq!(live_location_text(LocationMode::District), None);
+        assert_eq!(live_location_text(LocationMode::Coords), None);
+    }
+
+    #[test]
+    fn clean_hud_respects_gameplay_pause_gate_and_timed_toast_expires() {
+        set_clean_hud(false);
+        set_clean_hud_gameplay_active(true);
+        assert!(!clean_hud_suppressing());
+
+        assert!(toggle_clean_hud());
+        assert!(clean_hud_suppressing());
+        // Opening pause menu / map / main menu must immediately reveal title UI.
+        set_clean_hud_gameplay_active(false);
+        assert!(!clean_hud_suppressing());
+        set_clean_hud_gameplay_active(true);
+        assert!(clean_hud_suppressing());
+        assert!(!toggle_clean_hud());
+        assert!(!clean_hud_suppressing());
+
+        // Timed toast shows and auto-hides past its deadline.
+        show_clean_hud_toast(true, "F11");
+        assert!(SLOTS[Place::Toast as usize].shown.load(Ordering::Acquire));
+        expire_timed_toast_at(Instant::now() + Duration::from_secs(2));
+        assert!(!SLOTS[Place::Toast as usize].shown.load(Ordering::Acquire));
     }
 }

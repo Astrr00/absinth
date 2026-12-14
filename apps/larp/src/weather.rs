@@ -1661,8 +1661,9 @@ extern "system" fn hook_update_dynamic() {
             }
 
             // Fix 7: Free-roam orphaned-lock / freeze watchdog.
-            // The hurricane (F10 option) is held on purpose; it lets itself go.
-            let has_lock = (force_type >= 0 && !climate::holds(force_type)) || frozen != 0;
+            // The hurricane (F10 option) and user World override are held on purpose.
+            let has_lock = !crate::world_tools::weather_override_active()
+                && ((force_type >= 0 && !climate::holds(force_type)) || frozen != 0);
             let in_freeroam =
                 on_mission == 0 && active_presets == 0 && !release_in_flight && !script_trans_active;
             if has_lock && in_freeroam {

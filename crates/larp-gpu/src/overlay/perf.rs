@@ -406,6 +406,10 @@ mod sampler {
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
         present_ms: Option<f64>,
+        /// Cached live location row (refreshed only when mode or live generation changes).
+        loc_mode: super::super::LocationMode,
+        loc_gen: u64,
+        loc_text: Option<String>,
     }
 
     impl Sampler {
@@ -419,6 +423,9 @@ mod sampler {
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
                 present_ms: None,
+                loc_mode: super::super::LocationMode::Off,
+                loc_gen: u64::MAX,
+                loc_text: None,
             }
         }
 
@@ -426,6 +433,17 @@ mod sampler {
             self.toggles = toggles;
             // Force refresh on the very next present without discarding samples.
             self.refreshed = Some(self.last.checked_sub(REFRESH).unwrap_or(self.last));
+        }
+
+        fn refresh_location(&mut self) {
+            let mode = super::super::panel_loc();
+            let generation = super::super::live_location_gen();
+            if self.loc_mode == mode && self.loc_gen == generation {
+                return;
+            }
+            self.loc_mode = mode;
+            self.loc_gen = generation;
+            self.loc_text = super::super::live_location_text(mode);
         }
 
         /// Copies into previously used buffers when the worker has returned them.
@@ -438,6 +456,9 @@ mod sampler {
             self.minute.clone_from(&from.minute);
             self.presents.clone_from(&from.presents);
             self.present_ms = from.present_ms;
+            self.loc_mode = from.loc_mode;
+            self.loc_gen = from.loc_gen;
+            self.loc_text.clone_from(&from.loc_text);
         }
     }
 
@@ -611,6 +632,7 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
+        s.refresh_location();
         if start_worker() {
             stage(s);
         } else {
@@ -749,12 +771,25 @@ mod sampler {
         Some(line("Temp", text, tone))
     }
 
+    fn location_row(loc: Option<&str>) -> Option<Row> {
+        let text = loc.filter(|s| !s.is_empty())?;
+        Some(line("Loc", text, Tone::Value))
+    }
+
     impl Sampler {
         fn panel(&self) -> Panel {
             self.panel_with_temps(super::super::temps::latest())
         }
 
         fn panel_with_temps(&self, temps: super::super::temps::Readings) -> Panel {
+            self.panel_with_temps_and_loc(temps, self.loc_text.as_deref())
+        }
+
+        fn panel_with_temps_and_loc(
+            &self,
+            temps: super::super::temps::Readings,
+            loc: Option<&str>,
+        ) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
@@ -807,6 +842,9 @@ mod sampler {
                     rows.push(line("1% low", "-", Tone::Dim));
                 }
                 if let Some(row) = temp_row(temps) {
+                    rows.push(row);
+                }
+                if let Some(row) = location_row(loc) {
                     rows.push(row);
                 }
                 return Panel { columns: COLUMNS, rows };
@@ -864,6 +902,9 @@ mod sampler {
                 }
             }
             if let Some(row) = temp_row(temps) {
+                rows.push(row);
+            }
+            if let Some(row) = location_row(loc) {
                 rows.push(row);
             }
             // Memory: the process's private memory in the PC's physical
@@ -1080,6 +1121,40 @@ mod sampler {
                 assert!(value.text.bytes().all(|b| b.is_ascii_graphic() || b == b' '));
                 assert!(label.text.len() < value.column as usize);
                 assert_eq!(value.column as usize + value.text.len(), COLUMNS as usize);
+            }
+        }
+
+        #[test]
+        fn location_row_renders_in_simple_and_full_and_fits_columns() {
+            use super::super::super::temps::Readings;
+            use super::super::super::{LocationMode, format_location_value};
+
+            let s_simple = Sampler::new(Size::Simple as u32, Instant::now());
+            let off_panel = s_simple.panel_with_temps_and_loc(Readings::default(), None);
+            assert!(off_panel.rows.iter().all(|r| r.spans.first().map(|s| s.text.as_str()) != Some("Loc")));
+
+            for (mode, district, coords) in [
+                (LocationMode::District, "Vice Beach", Some([412, -890])),
+                (LocationMode::Coords, "Vice Beach", Some([412, -890])),
+                (LocationMode::Coords, "Port Gellhorn Industrial District", Some([-12450, 9876])),
+                (LocationMode::Coords, "", Some([412, -890])),
+                (LocationMode::District, "Café Leonida — Vice", None),
+            ] {
+                let val = format_location_value(mode, district, coords).expect("non-empty formatted location");
+                assert!(val.bytes().all(|b| b.is_ascii_graphic() || b == b' '), "{val:?}");
+                for size in [Size::Simple, Size::Full] {
+                    let s = Sampler::new(size as u32, Instant::now());
+                    let panel = s.panel_with_temps_and_loc(Readings::default(), Some(&val));
+                    let row = panel
+                        .rows
+                        .iter()
+                        .find(|r| r.spans.first().is_some_and(|sp| sp.text == "Loc"))
+                        .expect("Loc row present");
+                    let label = &row.spans[0];
+                    let value = &row.spans[1];
+                    assert!(label.text.len() + 2 <= value.column as usize, "overlap for {val:?}");
+                    assert_eq!(value.column as usize + value.text.len(), COLUMNS as usize);
+                }
             }
         }
     }

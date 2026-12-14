@@ -35,6 +35,7 @@ use larp_game::settings::{
     UPSCALER_SCALE_MIN_PERCENT, When, parse_upscaler_percent, parse_upscaler_scale, size, size_of,
 };
 
+pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, SCRIPT_BACK, input_with_pad_ids};
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
     input_with_keys,
@@ -170,6 +171,10 @@ struct State {
     path: PathBuf,
     file: file::File,
     opts: Vec<Opt>,
+    /// Saved `perf_overlay_loc` choice from `settings.ini` (`None` = default/`off`).
+    perf_loc_wanted: Option<larp_gpu::overlay::LocationMode>,
+    /// `LARP_PERF_OVERLAY_LOC` environment override, if valid.
+    perf_loc_env: Option<(String, larp_gpu::overlay::LocationMode)>,
     menu: menu::Menu,
     /// The title's settings manager as the hooks found it, and whether its
     /// update is hooked (changes at once).
@@ -652,10 +657,11 @@ fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> 
 
 /// A launcher edit or a temporary sharing violation at startup can make the
 /// in-memory file stale. Apply only the F10 choice to the latest readable text.
-fn save_choice(
+fn save_key(
     path: &Path,
     file: &mut file::File,
-    def: &Setting,
+    key: &str,
+    page: larp_game::settings::Page,
     value: &str,
 ) -> std::io::Result<()> {
     let previous = read_settings(path)?;
@@ -663,10 +669,35 @@ fn save_choice(
         Some(text) => file::File::parse(text),
         None => file::File::parse(&file.text()),
     };
-    pending.set(def.key, value, def.page);
+    pending.set(key, value, page);
     save(path, previous.as_deref(), &pending.text())?;
     *file = pending;
     Ok(())
+}
+
+fn save_choice(
+    path: &Path,
+    file: &mut file::File,
+    def: &Setting,
+    value: &str,
+) -> std::io::Result<()> {
+    save_key(path, file, def.key, def.page, value)
+}
+
+/// Offline translation needs the same screen effects as gameplay before
+/// the first cache lookup. Do not create settings, initialize the F10 menu,
+/// or apply unrelated options when preparing shaders.
+pub fn prepare_screen_effects(path: &Path) {
+    let text = read_settings(path).unwrap_or_else(|e| {
+        tracing::warn!(error = ?e.kind(), "settings: could not read the screen effects for shader preparation, using defaults");
+        None
+    });
+    let file = file::File::parse(text.as_deref().unwrap_or_default());
+    for o in options(path, &file) {
+        if matches!(o.def.target, Target::ScreenEffect(_)) {
+            ours(o.def.target, o.written());
+        }
+    }
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -727,6 +758,188 @@ pub(crate) fn coop_menu() -> Option<CoopMenuHooks> {
     *COOP_MENU.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Weather override presets selectable in the F10 `World` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorldWeatherOverride {
+    #[default]
+    Auto = 0,
+    Sunny = 1,
+    Clear = 2,
+    Overcast = 3,
+    Rain = 4,
+    Thunder = 5,
+    Foggy = 6,
+}
+
+impl WorldWeatherOverride {
+    pub const ALL: [Self; 7] = [
+        Self::Auto,
+        Self::Sunny,
+        Self::Clear,
+        Self::Overcast,
+        Self::Rain,
+        Self::Thunder,
+        Self::Foggy,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Sunny => "Sunny",
+            Self::Clear => "Clear",
+            Self::Overcast => "Overcast",
+            Self::Rain => "Rain",
+            Self::Thunder => "Thunder",
+            Self::Foggy => "Foggy",
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Sunny,
+            2 => Self::Clear,
+            3 => Self::Overcast,
+            4 => Self::Rain,
+            5 => Self::Thunder,
+            6 => Self::Foggy,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Time-of-day override presets selectable in the F10 `World` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorldTimeOverride {
+    #[default]
+    Auto = 0,
+    Dawn = 1,
+    Noon = 2,
+    Golden = 3,
+    Night = 4,
+}
+
+impl WorldTimeOverride {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Dawn,
+        Self::Noon,
+        Self::Golden,
+        Self::Night,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Dawn => "Dawn (06:00)",
+            Self::Noon => "Noon (12:00)",
+            Self::Golden => "Golden (18:30)",
+            Self::Night => "Night (23:00)",
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Dawn,
+            2 => Self::Noon,
+            3 => Self::Golden,
+            4 => Self::Night,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Live World Tools status and toggle state displayed in the F10 `World` tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldMenuSnapshot {
+    pub status_line: String,
+    pub weather: WorldWeatherOverride,
+    pub time: WorldTimeOverride,
+    pub clean_hud: bool,
+    pub script_vm_ready: bool,
+}
+
+/// Runtime callbacks wired by `apps/larp::world_tools` for both Singleplayer and Co-op.
+#[derive(Clone, Copy)]
+pub struct WorldMenuHooks {
+    pub snapshot: fn() -> WorldMenuSnapshot,
+    pub set_weather: fn(WorldWeatherOverride) -> String,
+    pub set_time: fn(WorldTimeOverride) -> String,
+    pub set_clean_hud: fn(bool) -> String,
+}
+
+static WORLD_MENU: Mutex<Option<WorldMenuHooks>> = Mutex::new(None);
+
+/// Exposes the live `World` tab inside the F10 menu.
+pub fn register_world_menu(hooks: WorldMenuHooks) {
+    *WORLD_MENU.lock().unwrap_or_else(|e| e.into_inner()) = Some(hooks);
+}
+
+/// Removes the `World` tab from the F10 menu on shutdown.
+pub fn unregister_world_menu() {
+    *WORLD_MENU.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub(crate) fn world_menu() -> Option<WorldMenuHooks> {
+    *WORLD_MENU.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Clean HUD live hotkey label (F11: conflict-free; F5-F10 are all taken).
+pub const CLEAN_HUD_HOTKEY_LABEL: &str = "F11";
+
+/// Toggles Clean HUD via the live hotkey (`F11`), displays a brief 1.5s toast
+/// that vanishes cleanly before screenshots, and refreshes F10 if open.
+pub fn toggle_clean_hud_hotkey() -> bool {
+    let hidden = larp_gpu::overlay::toggle_clean_hud();
+    if let Some(hooks) = world_menu() {
+        let _ = (hooks.set_clean_hud)(hidden);
+    }
+    larp_gpu::overlay::show_clean_hud_toast(hidden, CLEAN_HUD_HOTKEY_LABEL);
+    if let Some(s) = state().as_mut() {
+        menu::refresh_if_open(s);
+    }
+    hidden
+}
+
+fn perf_loc_env() -> Option<(String, larp_gpu::overlay::LocationMode)> {
+    let text = std::env::var("LARP_PERF_OVERLAY_LOC").ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match larp_gpu::overlay::LocationMode::parse(trimmed) {
+        Some(mode) => Some((trimmed.to_owned(), mode)),
+        None => {
+            tracing::warn!(
+                "settings: LARP_PERF_OVERLAY_LOC={trimmed} is not a valid mode (off, district, coords), not used"
+            );
+            None
+        }
+    }
+}
+
+fn parse_perf_loc_from_file(path: &Path, file: &file::File) -> Option<larp_gpu::overlay::LocationMode> {
+    let mut found = None;
+    for e in file.entries() {
+        if e.key != "perf_overlay_loc" {
+            continue;
+        }
+        if e.value.eq_ignore_ascii_case("default") {
+            found = None;
+            continue;
+        }
+        match larp_gpu::overlay::LocationMode::parse(e.value) {
+            Some(mode) => found = Some(mode),
+            None => tracing::warn!(
+                "settings: {} line {}: `{}` is not a value of perf_overlay_loc (default, off, district, coords), ignored",
+                path.display(),
+                e.line,
+                e.value
+            ),
+        }
+    }
+    found
+}
+
 fn load_file(path: PathBuf) {
     let text = match read_settings(&path) {
         Ok(Some(text)) => text,
@@ -753,6 +966,28 @@ fn load_file(path: PathBuf) {
         }
     };
     let file = file::File::parse(&text);
+    let opts = options(&path, &file);
+    let perf_loc_wanted = parse_perf_loc_from_file(&path, &file);
+    let perf_loc_env = perf_loc_env();
+    larp_gpu::overlay::ask_panel_loc(
+        perf_loc_env
+            .as_ref()
+            .map(|(_, m)| *m)
+            .or(perf_loc_wanted)
+            .unwrap_or(larp_gpu::overlay::LocationMode::Off),
+    );
+    for o in &opts {
+        ours(o.def.target, o.written());
+        if o.def.key == "frame_rate" {
+            larp_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
+        }
+    }
+    install(path, file, opts, perf_loc_wanted, perf_loc_env);
+}
+
+/// The last valid file choice wins, with environment overrides taking
+/// precedence through `Opt::written` on both startup paths.
+fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -773,6 +1008,9 @@ fn load_file(path: PathBuf) {
     let mut explicit_display_sync = false;
     let mut legacy_vsync: Option<bool> = None;
     for e in file.entries() {
+        if e.key == "perf_overlay_loc" {
+            continue;
+        }
         if e.key == "vsync" {
             match e.value.trim().to_ascii_lowercase().as_str() {
                 "1" | "on" | "true" | "yes" => legacy_vsync = Some(true),
@@ -833,8 +1071,17 @@ fn load_file(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
-        ours(o.def.target, o.written());
     }
+    opts
+}
+
+fn install(
+    path: PathBuf,
+    file: file::File,
+    opts: Vec<Opt>,
+    perf_loc_wanted: Option<larp_gpu::overlay::LocationMode>,
+    perf_loc_env: Option<(String, larp_gpu::overlay::LocationMode)>,
+) {
     let set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())
@@ -878,6 +1125,8 @@ fn load_file(path: PathBuf) {
         path,
         file,
         opts,
+        perf_loc_wanted,
+        perf_loc_env,
         menu: menu::Menu::default(),
         manager: None,
         live: false,
@@ -1532,13 +1781,16 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
-    let mut live_frame_rate: Option<Option<u32>> = None;
+    let mut live_frame_rate = None;
     let mut recalc_draw_scale = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
+        if o.def.key == "frame_rate" {
+            live_frame_rate = Some((o.written(), o.title));
+        }
         if o.def.target == Target::DrawScale {
             recalc_draw_scale = true;
             given.push(format!(
@@ -1551,14 +1803,9 @@ pub unsafe fn asking(manager: usize) {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
-            if o.def.key == "frame_rate" {
-                live_frame_rate = Some(Some(v.round() as u32));
-            }
             if is_draw_scale_controlled(o.def.key) && pick.is_none() {
                 recalc_draw_scale = true;
             }
-        } else if o.def.key == "frame_rate" {
-            live_frame_rate = Some(None);
         }
     }
     if recalc_draw_scale {
@@ -1568,11 +1815,17 @@ pub unsafe fn asking(manager: usize) {
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
+    // Clearing the cap also clears the clock override when the title has
+    // supplied no value to write back to its settings block.
+    if let Some((configured, title)) = live_frame_rate {
+        if let Some(fps) = configured {
+            larp_gpu::frame::apply_live_fps(Some(fps.round() as u32));
+        } else {
+            larp_gpu::frame::restore_title_fps(title.map(|v| v.round() as u32));
+        }
+    }
     if given.is_empty() {
         return;
-    }
-    if let Some(fps) = live_frame_rate {
-        larp_gpu::frame::apply_live_fps(fps);
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does
@@ -1772,6 +2025,41 @@ mod tests {
             }
             other => panic!("unexpected case {other}"),
         }
+    }
+
+    #[test]
+    fn frame_rate_uses_the_effective_setting_and_keeps_the_title_default_separate() {
+        let file = file::File::parse("[picture]\nframe_rate = 30\nframe_rate = 40\nframe_rate = 45\n");
+        let mut opts = options(Path::new("settings.ini"), &file);
+        let rate = opts.iter_mut().find(|o| o.def.key == "frame_rate").unwrap();
+        rate.env = None;
+        assert_eq!(rate.written(), Some(40.0));
+        rate.env = Some(("60".to_owned(), 60.0));
+        assert_eq!(rate.written(), Some(60.0));
+        rate.env = Some(("40".to_owned(), 40.0));
+        rate.running = parse(rate.def, "30").unwrap();
+        assert_eq!(rate.written(), Some(40.0));
+        rate.env = None;
+        rate.title = Some(40.0);
+        rate.running = parse(rate.def, "default").unwrap();
+        assert_eq!(rate.written(), None);
+        assert_eq!(rate.title, Some(40.0));
+    }
+
+    #[test]
+    fn offline_screen_effects_use_the_runtime_file_and_override_precedence() {
+        let file = file::File::parse(
+            "[picture]\nvignette = on\nvignette = OFF\nvignette = typo\nheat_haze = off\nheat_haze = default\n",
+        );
+        let mut opts = options(Path::new("settings.ini"), &file);
+        let vignette = opts.iter_mut().find(|o| o.def.key == "vignette").unwrap();
+        vignette.env = None;
+        assert_eq!(vignette.written(), Some(0.0));
+        vignette.env = Some(("on".to_owned(), 1.0));
+        assert_eq!(vignette.written(), Some(1.0));
+        let haze = opts.iter_mut().find(|o| o.def.key == "heat_haze").unwrap();
+        haze.env = None;
+        assert_eq!(haze.written(), None);
     }
 
     #[test]
@@ -2144,6 +2432,8 @@ mod tests {
             path: path.clone(),
             file: file::File::parse(contents),
             opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None }],
+            perf_loc_wanted: None,
+            perf_loc_env: None,
             menu: menu::Menu::default(),
             manager: None,
             live: false,

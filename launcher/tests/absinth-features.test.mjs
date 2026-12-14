@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { launchFields } from '../src/controls.ts'
+import { graphicsTabFields, icons, launchFields } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
 
@@ -37,6 +37,8 @@ const {
   revokeStalePhotoUrls,
   clearAllPhotoUrls,
   copyPhotoToClipboard,
+  filterPhotos,
+  getPhotoDistricts,
   renderPhotos,
 } = await import('../src/photos.ts')
 const { formatSessionTags, renderSessionHistoryCard } = await import('../src/sessionHistory.ts')
@@ -278,10 +280,17 @@ test('Photo Gallery renders grid items, resolution badges, dates, empty & disabl
     tab: 'Photos',
     photosPayload: { folder: 'X:\\Isolated\\7952987A\\Photos', photos: samplePhotos },
     photoBusyFile: null,
+    photoBatchBusy: false,
     photoConfirmDelete: 'photo_20261213_210500.jpg',
+    photoConfirmBatchDelete: false,
     photoLightboxFile: 'photo_20261213_210500.jpg',
+    photoFilter: 'all',
+    photoDistrictFilter: '',
+    photoSelectMode: false,
+    photoSelected: new Set(),
     photoCache: new Map(),
     photoLoadGeneration: 0,
+    filterPhotos,
     revokeStalePhotoUrls,
     loadMissingPhotoBlobs: async () => {},
     renderPane() { calls.push('renderPane') },
@@ -1136,4 +1145,424 @@ test('Co-op Connection Test, Host Firewall helper, and Play-tab Co-op banner ren
   assert.equal(vmState.config.launch.coopMode, 'off')
   assert.equal(vmState.coopPingResult, null)
   assert.equal(vmState.coopFirewallResult, null)
+})
+
+test('Photo Gallery v2 renders favorites, district tags/filter, multi-select bar, and wires favorite/ZIP/batch-delete IPC', async () => {
+  globalThis.document = { documentElement: {} }
+  await setLanguage('en', null)
+
+  const photos = [
+    {
+      fileName: 'photo_001.jpg',
+      sizeBytes: 1_500_000,
+      width: 3440,
+      height: 1440,
+      modifiedAt: 1_765_660_000,
+      createdAt: 1_765_660_000,
+      district: 'Vice Beach',
+      favorite: true,
+    },
+    {
+      fileName: 'photo_002.jpg',
+      sizeBytes: 900_000,
+      width: 1920,
+      height: 1080,
+      modifiedAt: 1_765_650_000,
+      createdAt: 1_765_650_000,
+      district: 'Downtown',
+      favorite: false,
+    },
+    {
+      fileName: 'photo_003.png',
+      sizeBytes: 800_000,
+      width: 1920,
+      height: 1080,
+      modifiedAt: 1_765_640_000,
+      createdAt: 1_765_640_000,
+      district: null,
+      favorite: false,
+    },
+  ]
+
+  // Helper checks
+  assert.deepEqual(getPhotoDistricts(photos), ['Downtown', 'Vice Beach'])
+  assert.deepEqual(filterPhotos(photos, 'favorites', '').map(p => p.fileName), ['photo_001.jpg'])
+  assert.deepEqual(filterPhotos(photos, 'all', 'Downtown').map(p => p.fileName), ['photo_002.jpg'])
+  assert.deepEqual(filterPhotos(photos, 'favorites', 'Downtown'), [])
+
+  // District selector is hidden when no photo has a district tag.
+  const noDistrictHtml = renderPhotos({
+    payload: { folder: 'X:\\Photos', photos: [photos[2]] },
+    loading: false,
+    busyFile: null,
+    confirmDelete: null,
+    lightboxFile: null,
+    urls: new Map(),
+    photoExportEnabled: true,
+  })
+  assert.ok(!noDistrictHtml.includes('id="photos-district-filter"'))
+  assert.ok(noDistrictHtml.includes('id="photos-select-toggle"'))
+  assert.ok(noDistrictHtml.includes('data-photo-filter="favorites"'))
+
+  // Full v2 view: filter counts, district select, district chip, favorite active state, lightbox favorite & district chip.
+  const fullHtml = renderPhotos({
+    payload: { folder: 'X:\\Photos', photos },
+    loading: false,
+    busyFile: null,
+    confirmDelete: null,
+    lightboxFile: 'photo_001.jpg',
+    urls: new Map(),
+    photoExportEnabled: true,
+    filter: 'all',
+    districtFilter: '',
+  })
+  assert.ok(fullHtml.includes('id="photos-district-filter"'))
+  assert.ok(fullHtml.includes('<option value="Vice Beach">Vice Beach</option>'))
+  assert.ok(fullHtml.includes('<option value="Downtown">Downtown</option>'))
+  assert.ok(fullHtml.includes('class="photo-district-chip"'))
+  assert.match(fullHtml, /class="photo-fav-btn is-favorite"[^>]*data-photo-favorite="photo_001\.jpg"[^>]*aria-pressed="true"/)
+  assert.match(fullHtml, /class="btn sm photo-lightbox-fav is-favorite"[^>]*data-photo-favorite="photo_001\.jpg"/)
+
+  // Filtered empty state shows clear-filters CTA.
+  const filteredEmpty = renderPhotos({
+    payload: { folder: 'X:\\Photos', photos },
+    loading: false,
+    busyFile: null,
+    confirmDelete: null,
+    lightboxFile: null,
+    urls: new Map(),
+    photoExportEnabled: true,
+    filter: 'favorites',
+    districtFilter: 'Downtown',
+  })
+  assert.ok(filteredEmpty.includes('No photos match the current filter.'))
+  assert.ok(filteredEmpty.includes('data-action="photos-clear-filters"'))
+
+  // Multi-select mode renders checkboxes, selection bar, Export ZIP ({0}), and two-step batch delete.
+  const selectHtml = renderPhotos({
+    payload: { folder: 'X:\\Photos', photos },
+    loading: false,
+    busyFile: null,
+    confirmDelete: null,
+    confirmBatchDelete: false,
+    lightboxFile: null,
+    urls: new Map(),
+    photoExportEnabled: true,
+    selectMode: true,
+    selected: new Set(['photo_001.jpg', 'photo_002.jpg']),
+  })
+  assert.ok(selectHtml.includes('id="photos-selection-bar"'))
+  assert.ok(selectHtml.includes('2 selected'))
+  assert.ok(selectHtml.includes('data-photo-select-check="photo_001.jpg"'))
+  assert.ok(selectHtml.includes('data-action="photos-select-all"'))
+  assert.ok(selectHtml.includes('data-action="photos-select-clear"'))
+  assert.ok(selectHtml.includes('Export ZIP (2)'))
+  assert.ok(selectHtml.includes('Delete (2)'))
+
+  const confirmBatchHtml = renderPhotos({
+    payload: { folder: 'X:\\Photos', photos },
+    loading: false,
+    busyFile: null,
+    confirmDelete: null,
+    confirmBatchDelete: true,
+    lightboxFile: null,
+    urls: new Map(),
+    photoExportEnabled: true,
+    selectMode: true,
+    selected: new Set(['photo_001.jpg', 'photo_002.jpg']),
+  })
+  assert.ok(confirmBatchHtml.includes('id="photos-batch-delete-confirm"'))
+  assert.ok(confirmBatchHtml.includes('Confirm delete (2)'))
+  assert.ok(confirmBatchHtml.includes('id="photos-batch-delete-cancel"'))
+
+  // German translations render cleanly for Photo Gallery v2.
+  await setLanguage('de', null)
+  const deHtml = renderPhotos({
+    payload: { folder: 'X:\\Photos', photos },
+    loading: false,
+    busyFile: null,
+    confirmDelete: null,
+    lightboxFile: null,
+    urls: new Map(),
+    photoExportEnabled: true,
+    selectMode: true,
+    selected: new Set(['photo_001.jpg']),
+  })
+  assert.ok(deHtml.includes('Favoriten'))
+  assert.ok(deHtml.includes('Alle Bezirke'))
+  assert.ok(deHtml.includes('ZIP exportieren (1)'))
+  await setLanguage('en', null)
+
+  // VM-sandboxed main.ts handlers: togglePhotoFavorite, exportSelectedPhotosZip, deleteSelectedPhotos.
+  const calls = []
+  const notices = []
+  const vmState = {
+    config: { paths: { dataDir: 'X:\\Isolated' } },
+    tab: 'Photos',
+    photosPayload: { folder: 'X:\\Isolated\\7952987A\\Photos', photos: photos.map(p => ({ ...p })) },
+    photoBusyFile: null,
+    photoBatchBusy: false,
+    photoConfirmDelete: null,
+    photoConfirmBatchDelete: true,
+    photoLightboxFile: 'photo_002.jpg',
+    photoFilter: 'all',
+    photoDistrictFilter: 'Downtown',
+    photoSelectMode: true,
+    photoSelected: new Set(['photo_001.jpg', 'photo_002.jpg']),
+    photoCache: new Map(),
+    photoLoadGeneration: 0,
+    revokeStalePhotoUrls,
+    getPhotoDistricts,
+    loadMissingPhotoBlobs: async () => {},
+    renderPane() { calls.push('renderPane') },
+    el: id => (id === 'topbar-meta' ? { textContent: '' } : null),
+    getTopbarSubtitle: () => '1 photo',
+    t,
+    setNotice: (msg, err = false) => notices.push([msg, err]),
+    save: async opts => {
+      calls.push(['dialog_save', opts.defaultPath, [...opts.filters[0].extensions]])
+      return 'X:\\Exports\\absinth-photos.zip'
+    },
+    async invoke(cmd, args) {
+      calls.push([cmd, args ? { ...args } : undefined])
+      if (cmd === 'toggle_photo_favorite') {
+        const nextPhotos = vmState.photosPayload.photos.map(p =>
+          p.fileName === args.fileName ? { ...p, favorite: !p.favorite } : p,
+        )
+        return { folder: vmState.photosPayload.folder, photos: nextPhotos }
+      }
+      if (cmd === 'export_photos_zip') {
+        return args.fileNames.length
+      }
+      if (cmd === 'delete_photos') {
+        return {
+          folder: vmState.photosPayload.folder,
+          photos: vmState.photosPayload.photos.filter(p => !args.fileNames.includes(p.fileName)),
+        }
+      }
+      return null
+    },
+  }
+  runInNewContext(
+    compileMainFunctions(['togglePhotoFavorite', 'exportSelectedPhotosZip', 'deleteSelectedPhotos']),
+    vmState,
+  )
+
+  await vmState.togglePhotoFavorite('photo_002.jpg')
+  assert.equal(vmState.photosPayload.photos.find(p => p.fileName === 'photo_002.jpg').favorite, true)
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'toggle_photo_favorite' && c[1].fileName === 'photo_002.jpg'))
+
+  await vmState.exportSelectedPhotosZip()
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'dialog_save' && c[1] === 'absinth-photos.zip'))
+  assert.ok(
+    calls.some(
+      c =>
+        Array.isArray(c) &&
+        c[0] === 'export_photos_zip' &&
+        c[1].destination === 'X:\\Exports\\absinth-photos.zip' &&
+        c[1].fileNames.length === 2,
+    ),
+  )
+  assert.deepEqual(notices.at(-1), ['Exported 2 photos to X:\\Exports\\absinth-photos.zip.', false])
+
+  await vmState.deleteSelectedPhotos()
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'delete_photos' && c[1].fileNames.length === 2))
+  assert.equal(vmState.photosPayload.photos.length, 1)
+  assert.equal(vmState.photoSelected.size, 0)
+  assert.equal(vmState.photoConfirmBatchDelete, false)
+  assert.equal(vmState.photoLightboxFile, null)
+  assert.equal(vmState.photoDistrictFilter, '')
+  assert.deepEqual(notices.at(-1), ['Deleted 2 photos.', false])
+})
+
+test('Settings & Keybinds Backup renders controls and wires portable export + .bak restore confirmation flow', async () => {
+  globalThis.document = { documentElement: {} }
+  await setLanguage('en', null)
+
+  const calls = []
+  const notices = []
+  const dialogs = []
+  const restoredConfig = {
+    paths: { dataDir: 'X:\\Isolated\\Data' },
+    launch: { console: 'series-x', perfOverlayLoc: 'coords' },
+    theme: { preset: 'obsidian', colors: { accent: '#9d4edd' } },
+    language: 'de',
+    window: { maximized: false },
+  }
+  const vmState = {
+    document: {
+      documentElement: {},
+      querySelector: () => null,
+      createElement: () => {
+        const d = createFakeDialogElement()
+        dialogs.push(d)
+        return d
+      },
+    },
+    app: { append() {} },
+    boot: { systemLanguage: 'en-US' },
+    config: {
+      paths: { dataDir: 'X:\\Isolated\\Data' },
+      launch: { console: 'series-s', perfOverlayLoc: 'off' },
+      theme: { preset: 'ember', colors: {} },
+      language: 'en',
+      window: { maximized: false },
+    },
+    tab: 'Settings',
+    settingsTab: 'game',
+    configBackupBusy: false,
+    updateInstalling: false,
+    bindingsRevision: 0,
+    bindingsState: { sensitivity: 0.135 },
+    bindingsSource: { path: 'X:\\bindings.ini', digest: 'abc' },
+    bindingsLoading: false,
+    capturingBind: null,
+    paletteOpen: true,
+    icons,
+    t,
+    esc,
+    tx: (...args) => esc(t(...args)),
+    isBusyProcess: () => false,
+    flushPendingWrites: async () => { calls.push('flushPendingWrites') },
+    applyThemeToDocument: theme => { calls.push(['applyThemeToDocument', theme.preset]) },
+    setLanguage: async (lang, sys) => { calls.push(['setLanguage', lang, sys]); return lang },
+    mountShell: () => { calls.push('mountShell') },
+    renderPane: () => { calls.push('renderPane') },
+    drawSettingsTabContent: () => { calls.push('drawSettingsTabContent') },
+    updateChrome: () => { calls.push('updateChrome') },
+    updateSetupBadge: () => { calls.push('updateSetupBadge') },
+    syncWindowMaxState: async () => { calls.push('syncWindowMaxState') },
+    refreshSettings: async () => { calls.push('refreshSettings') },
+    refreshBindings: async () => { calls.push('refreshBindings') },
+    refreshReady: async () => { calls.push('refreshReady') },
+    setNotice: (msg, err = false) => notices.push([msg, err]),
+    save: async opts => {
+      calls.push(['dialog_save', opts.defaultPath])
+      return 'X:\\Backups\\absinth-settings-backup.json'
+    },
+    open: async opts => {
+      calls.push(['dialog_open', [...opts.filters[0].extensions]])
+      return 'X:\\Backups\\absinth-settings-backup.json'
+    },
+    async invoke(cmd, args) {
+      calls.push([cmd, args ? { ...args } : undefined])
+      if (cmd === 'export_config_bundle') {
+        return {
+          destination: args.destination,
+          includedPaths: args.includePaths,
+          includedSettingsIni: true,
+          includedBindingsIni: true,
+        }
+      }
+      if (cmd === 'import_config_bundle') {
+        return {
+          config: restoredConfig,
+          restoredConfig: true,
+          restoredSettingsIni: true,
+          restoredBindingsIni: true,
+          restoredCount: 3,
+          backupsCreated: 3,
+        }
+      }
+      return null
+    },
+  }
+  runInNewContext(
+    compileMainFunctions(['renderConfigBackupSection', 'exportConfigBackup', 'importConfigBackup']),
+    vmState,
+  )
+
+  const sectionHtml = vmState.renderConfigBackupSection()
+  assert.ok(sectionHtml.includes('id="config-backup-section"'))
+  assert.ok(sectionHtml.includes('Settings &amp; Keybinds Backup'))
+  assert.ok(sectionHtml.includes('id="config-backup-export"'))
+  assert.ok(sectionHtml.includes('data-action="config-backup-export"'))
+  assert.ok(sectionHtml.includes('id="config-backup-import"'))
+  assert.ok(sectionHtml.includes('data-action="config-backup-import"'))
+  assert.ok(sectionHtml.includes('.bak'))
+
+  await vmState.exportConfigBackup()
+  assert.ok(calls.includes('flushPendingWrites'))
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'dialog_save' && c[1] === 'absinth-settings-backup.json'))
+  assert.ok(
+    calls.some(
+      c =>
+        Array.isArray(c) &&
+        c[0] === 'export_config_bundle' &&
+        c[1].includePaths === false &&
+        c[1].destination === 'X:\\Backups\\absinth-settings-backup.json',
+    ),
+  )
+  assert.deepEqual(notices.at(-1), ['Exported settings backup to X:\\Backups\\absinth-settings-backup.json.', false])
+
+  calls.length = 0
+  await vmState.importConfigBackup()
+  assert.equal(dialogs.length, 1)
+  assert.ok(dialogs[0].innerHTML.includes('.bak'))
+  assert.ok(dialogs[0].innerHTML.includes('launcher-config.json'))
+  assert.ok(dialogs[0].innerHTML.includes('settings.ini'))
+  assert.ok(dialogs[0].innerHTML.includes('bindings.ini'))
+
+  await dialogs[0].querySelector('[data-dialog-submit]').onclick()
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'import_config_bundle'))
+  assert.equal(vmState.config.language, 'de')
+  assert.equal(vmState.config.launch.perfOverlayLoc, 'coords')
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'applyThemeToDocument' && c[1] === 'obsidian'))
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'setLanguage' && c[1] === 'de'))
+  assert.ok(calls.includes('mountShell'))
+  assert.ok(calls.includes('refreshSettings'))
+  assert.ok(calls.includes('refreshBindings'))
+  assert.ok(calls.includes('refreshReady'))
+  assert.equal(vmState.paletteOpen, false)
+  assert.deepEqual(notices.at(-1), ['Restored settings backup (3 files updated).', false])
+})
+
+test('F9 Overlay Location selector is grouped beside Position & Opacity and localized across all 12 locales', async () => {
+  globalThis.document = { documentElement: {} }
+  const locField = launchFields.find(f => f.key === 'perfOverlayLoc')
+  assert.ok(locField)
+  assert.equal(locField.control, 'select')
+  assert.deepEqual(locField.choices, [
+    ['off', 'Off'],
+    ['district', 'District'],
+    ['coords', 'District + Coords'],
+  ])
+  assert.equal(graphicsTabFields.filter(k => k === 'perfOverlayLoc').length, 1)
+  assert.equal(graphicsTabFields[graphicsTabFields.indexOf('perfOverlayOpacity') + 1], 'perfOverlayLoc')
+
+  const config = { launch: { perfOverlayLoc: 'off' } }
+  const vmState = {
+    config,
+    boot: { defaultLaunch: { perfOverlayLoc: 'off' } },
+    launchFields,
+    getLanguage,
+    t,
+    esc,
+    tx: (...args) => esc(t(...args)),
+    icons: {},
+    HTMLInputElement: class {},
+    isNvidiaGpu: () => false,
+    settingValue: () => 'default',
+    setLaunchOptionValue(key, value) { config.launch[key] = value },
+  }
+  runInNewContext(
+    compileMainFunctions(['renderLaunchFieldRow', 'getFieldDimState', 'isLaunchModified', 'handleLaunchInput', 'launchChoiceLabel']),
+    vmState,
+  )
+
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') {
+      assert.notEqual(t(locField.label), locField.label, code)
+      assert.notEqual(t(locField.description), locField.description, code)
+    }
+    for (const [value, label] of locField.choices) {
+      vmState.handleLaunchInput({ value, reportValidity: () => true }, 'perfOverlayLoc')
+      const html = vmState.renderLaunchFieldRow(locField)
+      assert.match(html, /<select [^>]*data-option="perfOverlayLoc">/)
+      assert.ok(html.includes(`<option value="${value}" selected>${esc(t(label))}</option>`), code)
+      assert.equal(config.launch.perfOverlayLoc, value)
+    }
+  }
+  await setLanguage('en', null)
 })

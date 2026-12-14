@@ -5,6 +5,8 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+mod nonuniform;
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -24,7 +26,8 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
 /// [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i` the bytes per
-/// element of the buffer view at heap slot `i` (0: none or not a buffer).
+/// element of the buffer view at heap slot `i` (0: none or not a buffer,
+/// [`SLOT_STRIDE_CBV`]: a constant buffer on Radeon).
 /// The console's descriptor holds that stride and its hardware multiplies
 /// the element index by it; the program's code does not say it, and the
 /// used-resource list only names what tables hold. A shader that has this
@@ -35,6 +38,10 @@ pub const SLOT_STRIDES: u8 = 255;
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// Low bits of each [`SLOT_STRIDES`] dword holding the element stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// A genuine Radeon CBV must be distinct from a texture or null slot.
+/// This value survives the stride mask, leaves both format flags clear,
+/// and lies above the D3D12 maximum buffer element stride (2048).
+pub const SLOT_STRIDE_CBV: u32 = VIEW_STRIDE_BITS;
 /// High bit of a [`SLOT_STRIDES`] dword: typed integer buffer view (`UINT`/`SINT`).
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) integer buffer format.
@@ -475,12 +482,19 @@ impl Shader {
     /// then requires waves of 32 and declares half the console's threads, in one row (a
     /// width that is a multiple of the wave size, so the host fills its waves). A group of
     /// several console waves gets one dword of group memory, from which its host waves take
-    /// their console wave's number behind a group barrier of `mode` in the entry block.
+    /// their console wave's number behind a group barrier of `mode` in the entry block, and
+    /// can have no other group memory. A group of one console wave may have it: that group is
+    /// one host wave, which holds all of the wave's lanes.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let no_memory = self.lds_dwords == 0 && self.lds.is_none();
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 && (no_memory || g == 64) => g,
+            _ => {
+                return Err(
+                    "lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave",
+                );
+            }
         };
         let counter = if group > 64 {
             self.lds_dwords = 1;
@@ -746,20 +760,19 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        let compute = self.threads.is_some() && self.mesh.is_none();
-        let (index, nonuniform) = if nonuniform || matches!(index, V::Const(_)) {
-            (index, nonuniform)
-        } else if super::lower::heap_nonuniform().matches(compute, super::by_hash::current_hash()) {
-            (index, true)
-        } else if self.pixel
+        // Decide before lane scalarization so the descriptor index survives on every lane.
+        let nonuniform = nonuniform::for_index(index, nonuniform);
+        let index = if self.pixel
+            && !nonuniform
+            && !matches!(index, V::Const(_))
             && !super::lower::in_lane_pairs()
             && super::lower::heap_first_lane_enabled()
         {
             self.flags |= flags::WAVE_OPS;
             let i32t = self.t.i32;
-            (self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index]), false)
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
         } else {
-            (index, false)
+            index
         };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
@@ -1473,77 +1486,5 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
-    }
-
-    #[test]
-    fn heap_handle_applies_heap_nonuniform_only_where_configured() {
-        struct ResetOverride(Option<super::super::lower::HeapNonuniform>);
-        impl Drop for ResetOverride {
-            fn drop(&mut self) {
-                super::super::lower::TEST_HEAP_NONUNIFORM.set(self.0);
-            }
-        }
-        let with_mode = |mode| {
-            let prev = super::super::lower::TEST_HEAP_NONUNIFORM.replace(Some(mode));
-            ResetOverride(prev)
-        };
-
-        let probe = |pixel: bool, threads: Option<[u32; 3]>, mesh: bool, hash: u64, constant: bool| -> bool {
-            let mut s = Shader::new(pixel);
-            s.threads = threads;
-            if mesh {
-                s.mesh = Some(Mesh { max_vertices: 64, max_primitives: 64, topology: 2 });
-            }
-            let b = s.entry;
-            let idx = if constant {
-                s.m.i32(7)
-            } else {
-                let z = s.m.i32(0);
-                let o = s.m.i32(1);
-                s.m.bin(b, Bin::Add, z, o)
-            };
-            HEAP_HANDLES.with(|h| h.borrow_mut().clear());
-            let _entered = super::super::by_hash::enter_hash(hash);
-            s.heap_handle(b, idx, false, false, (11, 0));
-            HEAP_HANDLES.with(|h| h.borrow().last().copied().expect("recorded handle").1)
-        };
-
-        use super::super::lower::{HeapNonuniform, RDNA2_NONUNIFORM};
-        let target_a = 0x3e28_ebd6_128b_d351;
-        let target_b = 0x3e7c_51f5_a390_d0f0;
-        let other = 0xdead_beef_cafe_babe;
-
-        // Default on NVIDIA / RDNA 3 (None): never marks non-uniform.
-        {
-            let _g = with_mode(HeapNonuniform::None);
-            assert!(!probe(false, Some([64, 1, 1]), false, target_a, false));
-            assert!(!probe(false, Some([64, 1, 1]), false, target_b, false));
-        }
-
-        // Default on RDNA 2 (Programs(RDNA2_NONUNIFORM)): only listed hashes with dynamic index.
-        {
-            let _g = with_mode(HeapNonuniform::Programs(RDNA2_NONUNIFORM));
-            assert!(probe(false, Some([64, 1, 1]), false, target_a, false));
-            assert!(probe(false, Some([64, 1, 1]), false, target_b, false));
-            assert!(!probe(false, Some([64, 1, 1]), false, target_a, true));
-            assert!(!probe(false, Some([64, 1, 1]), false, other, false));
-        }
-
-        // Compute mode: marks compute, not mesh or pixel.
-        {
-            let _g = with_mode(HeapNonuniform::Compute);
-            assert!(probe(false, Some([64, 1, 1]), false, other, false));
-            assert!(!probe(false, Some([32, 1, 1]), true, other, false));
-            assert!(!probe(true, None, false, other, false));
-        }
-
-        // All mode: marks dynamic indices across compute, mesh, and pixel, still skips constants.
-        {
-            let _g = with_mode(HeapNonuniform::All);
-            assert!(probe(false, Some([64, 1, 1]), false, other, false));
-            assert!(probe(false, Some([32, 1, 1]), true, other, false));
-            assert!(probe(true, None, false, other, false));
-            assert!(!probe(true, None, false, other, true));
-        }
     }
 }

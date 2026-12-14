@@ -5,7 +5,7 @@
 
 mod net;
 mod protocol;
-mod script_vm;
+pub(crate) mod script_vm;
 mod sync;
 
 use std::sync::Mutex;

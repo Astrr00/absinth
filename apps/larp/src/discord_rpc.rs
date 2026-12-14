@@ -102,6 +102,34 @@ const MISSION_ID_MAX: u64 = 0x3FF;
 struct HookContext {
     spec: Presence,
     base: usize,
+    weather_clock_rva: Option<usize>,
+}
+
+/// Live ambient world metadata decoded alongside [`PresenceSnapshot`] for
+/// Discord Rich Presence v2 (in-game clock time-of-day and active weather).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct WorldAmbientInfo {
+    clock_hm: Option<(u8, u8)>,
+    weather_en: Option<&'static str>,
+}
+
+struct SampledTitleState {
+    snapshot: PresenceSnapshot,
+    ambient: WorldAmbientInfo,
+    coords: Option<[f32; 3]>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GameDateTime {
+    weekday: i32,
+    day: i32,
+    month: i32,
+    year: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+    ms: i32,
 }
 
 static RUNTIME: OnceLock<Arc<RpcRuntime>> = OnceLock::new();
@@ -109,6 +137,7 @@ static HOOK_CTX: OnceLock<HookContext> = OnceLock::new();
 static SAMPLE_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_CHAPTER: AtomicU8 = AtomicU8::new(0);
+static LAST_CLEAN_HUD_GAMEPLAY: AtomicBool = AtomicBool::new(true);
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -140,6 +169,7 @@ struct WorkerConfig {
 
 struct SharedState {
     latest: PresenceSnapshot,
+    ambient: WorldAmbientInfo,
     generation: u64,
     shutdown: bool,
     finished: bool,
@@ -157,6 +187,7 @@ impl RpcRuntime {
         let rt = Arc::new(Self {
             shared: Mutex::new(SharedState {
                 latest: PresenceSnapshot::default(),
+                ambient: WorldAmbientInfo::default(),
                 generation: 1,
                 shutdown: false,
                 finished: false,
@@ -182,7 +213,12 @@ impl RpcRuntime {
         rt
     }
 
+    #[cfg(test)]
     fn update(&self, snapshot: PresenceSnapshot) {
+        self.update_with_ambient(snapshot, WorldAmbientInfo::default());
+    }
+
+    fn update_with_ambient(&self, snapshot: PresenceSnapshot, ambient: WorldAmbientInfo) {
         if self.shutdown_flag.load(Ordering::Acquire) {
             return;
         }
@@ -191,6 +227,7 @@ impl RpcRuntime {
             return;
         }
         state.latest = snapshot;
+        state.ambient = ambient;
         state.generation = state.generation.wrapping_add(1);
         self.wake.notify_one();
     }
@@ -234,45 +271,47 @@ impl RpcRuntime {
 
 /// Starts the background Discord Rich Presence worker unless disabled via
 /// `LARP_DISCORD_RPC=0`, and replaces `CNetworkPresence::Update` when verified
-/// build hooks are provided so live gameplay state feeds Rich Presence.
-pub fn install(base: usize, presence_hooks: Option<&Presence>) {
-    if !rpc_enabled() {
-        tracing::info!("discord: disabled via LARP_DISCORD_RPC=0");
-        return;
+/// build hooks are provided so live gameplay state feeds Rich Presence, the
+/// optional F9 location row, photo district tagging, and Clean HUD pause auto-reveal.
+pub fn install(base: usize, presence_hooks: Option<&Presence>, weather_clock_rva: Option<usize>) {
+    if rpc_enabled() {
+        if RUNTIME.get().is_none() {
+            let (app_id, fell_back) = resolve_app_id();
+            if fell_back {
+                tracing::warn!(
+                    app_id = %app_id,
+                    "discord: invalid LARP_DISCORD_APP_ID; falling back to built-in app id"
+                );
+            }
+            let locale = detect_locale();
+            let cfg = WorkerConfig {
+                app_id: app_id.clone(),
+                locale,
+                pipe_names: default_pipe_names(),
+                min_update_interval: DEFAULT_MIN_UPDATE_INTERVAL,
+                backoff_schedule: BACKOFF_SCHEDULE,
+                handshake_timeout: HANDSHAKE_TIMEOUT,
+                poll_interval: CONNECTED_POLL_INTERVAL,
+                log_stdout: true,
+            };
+            let rt = RpcRuntime::start(cfg);
+            if RUNTIME.set(rt).is_ok() {
+                println!("discord        enabled (app {app_id})");
+                let mut reg = 0usize;
+                let _ = larp_hle::modules::lifecycle::RegisterAppStateChangeNotification(
+                    Some(on_app_suspend),
+                    std::ptr::null_mut(),
+                    &raw mut reg,
+                );
+            }
+        }
+    } else {
+        tracing::info!("discord: disabled via LARP_DISCORD_RPC=0 (live location/photo sampler stays active)");
     }
-    if RUNTIME.get().is_some() {
-        return;
-    }
-    let (app_id, fell_back) = resolve_app_id();
-    if fell_back {
-        tracing::warn!(
-            app_id = %app_id,
-            "discord: invalid LARP_DISCORD_APP_ID; falling back to built-in app id"
-        );
-    }
-    let locale = detect_locale();
-    let cfg = WorkerConfig {
-        app_id: app_id.clone(),
-        locale,
-        pipe_names: default_pipe_names(),
-        min_update_interval: DEFAULT_MIN_UPDATE_INTERVAL,
-        backoff_schedule: BACKOFF_SCHEDULE,
-        handshake_timeout: HANDSHAKE_TIMEOUT,
-        poll_interval: CONNECTED_POLL_INTERVAL,
-        log_stdout: true,
-    };
-    let rt = RpcRuntime::start(cfg);
-    if RUNTIME.set(rt).is_err() {
-        return;
-    }
-    println!("discord        enabled (app {app_id})");
-    let mut reg = 0usize;
-    let _ = larp_hle::modules::lifecycle::RegisterAppStateChangeNotification(
-        Some(on_app_suspend),
-        std::ptr::null_mut(),
-        &raw mut reg,
-    );
 
+    if HOOK_CTX.get().is_some() {
+        return;
+    }
     let Some(&spec) = presence_hooks else {
         tracing::debug!("hook: none for this build (discord presence); using basic session presence");
         return;
@@ -292,7 +331,11 @@ pub fn install(base: usize, presence_hooks: Option<&Presence>) {
         return;
     }
     let _ = SAMPLE_EPOCH.set(Instant::now());
-    let _ = HOOK_CTX.set(HookContext { spec, base });
+    let _ = HOOK_CTX.set(HookContext {
+        spec,
+        base,
+        weather_clock_rva,
+    });
     // SAFETY: entry bytes verified above and no title thread runs yet.
     match unsafe {
         larp_loader::replace(
@@ -302,7 +345,7 @@ pub fn install(base: usize, presence_hooks: Option<&Presence>) {
         )
     } {
         Ok(()) => tracing::info!(
-            "hook: CNetworkPresence::Update at title+{:#x} hooked for live Discord Rich Presence",
+            "hook: CNetworkPresence::Update at title+{:#x} hooked for live presence, F9 location, and photo tagging",
             spec.update_presence.rva
         ),
         Err(error) => tracing::warn!(
@@ -320,14 +363,16 @@ extern "system" fn on_app_suspend(quiesced: u8, _context: *mut std::ffi::c_void)
 
 /// Publishes the latest gameplay state snapshot to the background RPC thread.
 /// Lock-brief and non-blocking: safe to invoke from title threads without pipe I/O.
-pub fn update(snapshot: PresenceSnapshot) {
+fn update_with_ambient(snapshot: PresenceSnapshot, ambient: WorldAmbientInfo) {
     if let Some(rt) = RUNTIME.get() {
-        rt.update(snapshot);
+        rt.update_with_ambient(snapshot, ambient);
     }
 }
 
 /// Clears Rich Presence and shuts down the background IPC worker (bounded to `<= 150ms`).
 pub fn shutdown() {
+    larp_gpu::overlay::set_live_location("", None);
+    larp_hle::set_current_photo_district("");
     if let Some(rt) = RUNTIME.get() {
         rt.shutdown_bounded(SHUTDOWN_TIMEOUT);
     }
@@ -716,12 +761,71 @@ unsafe fn resolve_active_mission(
     None
 }
 
+/// Decodes retail GTA VI 1.0.2.1's 16-byte sector-relative entity position
+/// (`[CEntity + 0x70]`, verified via `GET_ENTITY_COORDS` -> `0x3501b0` -> `0x4dc3790`):
+/// `world_x = sector_x * 32.0 + local_x`, `world_y = sector_y * 32.0 + local_y`, `world_z = z`.
+fn decode_sector_world_coords(
+    local_x: f32,
+    local_y: f32,
+    world_z: f32,
+    sector_x: i16,
+    sector_y: i16,
+) -> Option<[f32; 3]> {
+    let x = f32::from(sector_x) * 32.0 + local_x;
+    let y = f32::from(sector_y) * 32.0 + local_y;
+    let z = world_z;
+    (x.is_finite()
+        && y.is_finite()
+        && z.is_finite()
+        && x.abs() < 100_000.0
+        && y.abs() < 100_000.0
+        && z.abs() < 20_000.0)
+        .then_some([x, y, z])
+}
+
+/// Reads world coordinates directly from a validated `CEntity` pointer on 1.0.2.1
+/// with zero locks and zero script native calls.
+unsafe fn read_entity_world_coords(entity: u64) -> Option<[f32; 3]> {
+    if !ptr_ok(entity) {
+        return None;
+    }
+    // SAFETY: validated `CEntity` pointer; `[+0x70..+0x80]` holds `(local_x, local_y, z, sector_x, sector_y)`.
+    unsafe {
+        let local_x = ((entity + 0x70) as *const f32).read_unaligned();
+        let local_y = ((entity + 0x74) as *const f32).read_unaligned();
+        let world_z = ((entity + 0x78) as *const f32).read_unaligned();
+        let sector_x = ((entity + 0x7C) as *const i16).read_unaligned();
+        let sector_y = ((entity + 0x7E) as *const i16).read_unaligned();
+        decode_sector_world_coords(local_x, local_y, world_z, sector_x, sector_y)
+    }
+}
+
+fn parse_game_clock(dt: GameDateTime) -> Option<(u8, u8)> {
+    (dt.year >= 1970
+        && (0..=11).contains(&dt.month)
+        && (1..=31).contains(&dt.day)
+        && (0..=23).contains(&dt.hour)
+        && (0..=59).contains(&dt.minute))
+    .then_some((dt.hour as u8, dt.minute as u8))
+}
+
+unsafe fn sample_world_ambient(ctx: &HookContext) -> WorldAmbientInfo {
+    let Some(clock_rva) = ctx.weather_clock_rva else {
+        return WorldAmbientInfo::default();
+    };
+    // SAFETY: verified retail 1.0.2.1 clock global (`0x0AB5_CDC0`) and weather table on title thread.
+    let dt = unsafe { ((ctx.base + clock_rva) as *const GameDateTime).read_unaligned() };
+    let clock_hm = parse_game_clock(dt);
+    let weather_en = unsafe { crate::rain::current_weather_name(ctx.base) };
+    WorldAmbientInfo { clock_hm, weather_en }
+}
+
 /// Samples live title state on the main title thread.
 ///
 /// # Safety
 /// Must be called ONLY from `update_presence_hook` on the main title thread,
 /// with valid `gs:[0x58]` static TLS and no title locks held on entry.
-unsafe fn sample_title_state(ctx: &HookContext) -> PresenceSnapshot {
+unsafe fn sample_title_state(ctx: &HookContext) -> SampledTitleState {
     // 1. Copy built-in Rich Presence singleton under `presence_lock`, then unlock immediately.
     let presence_init = unsafe { ((ctx.base + ctx.spec.presence_init) as *const u8).read() };
     let rp = if presence_init != 0 {
@@ -785,19 +889,25 @@ unsafe fn sample_title_state(ctx: &HookContext) -> PresenceSnapshot {
     };
 
     if !player_valid {
-        return PresenceSnapshot {
-            mode,
-            chapter,
-            character: rp.character,
-            ..Default::default()
+        return SampledTitleState {
+            snapshot: PresenceSnapshot {
+                mode,
+                chapter,
+                character: rp.character,
+                ..Default::default()
+            },
+            ambient: WorldAmbientInfo::default(),
+            coords: None,
         };
     }
 
-    // 3. PED ECS reads (zero title locks needed; pointer- and bounds-checked).
+    // 3. PED ECS reads + world coords + live clock/weather (zero title locks needed).
     let ped_handle = unsafe { ((local_player + 0x9C) as *const u32).read_unaligned() };
     let character = unsafe { read_character(ctx, local_player, ped_handle, rp.character) };
     let wanted_level = unsafe { read_wanted_level(ctx, ped_handle) };
     let travel = Some(unsafe { read_travel_mode(ctx, ped_handle) });
+    let coords = unsafe { read_entity_world_coords(local_player) };
+    let ambient = unsafe { sample_world_ambient(ctx) };
 
     // 4. Cached player zone hashes under `zone_lock`, unlocked BEFORE `TheText::Get`.
     let mut zone_hashes = [0u32; 7];
@@ -841,19 +951,23 @@ unsafe fn sample_title_state(ctx: &HookContext) -> PresenceSnapshot {
         None
     };
 
-    PresenceSnapshot {
-        mode,
-        district,
-        region,
-        mission,
-        chapter,
-        on_mission,
-        random_event,
-        activity: rp.activity,
-        character,
-        wanted_level,
-        travel,
-        raw_presence: None,
+    SampledTitleState {
+        snapshot: PresenceSnapshot {
+            mode,
+            district,
+            region,
+            mission,
+            chapter,
+            on_mission,
+            random_event,
+            activity: rp.activity,
+            character,
+            wanted_level,
+            travel,
+            raw_presence: None,
+        },
+        ambient,
+        coords,
     }
 }
 
@@ -862,6 +976,24 @@ extern "system" fn update_presence_hook() {
     let Some(ctx) = HOOK_CTX.get() else {
         return;
     };
+    // Instant (~2ns) gameplay-vs-pause check so Clean HUD immediately reveals the
+    // title's UI plane whenever the Pause Menu, Map, or Main Menu opens.
+    // SAFETY: static `.data` byte flags on retail build 1.0.2.1.
+    let gameplay_active = unsafe {
+        let ui_frontend = ((ctx.base + ctx.spec.ui_frontend_active) as *const u8).read() != 0;
+        let paused = ((ctx.base + ctx.spec.user_pause) as *const u8).read() != 0
+            || ((ctx.base + ctx.spec.menu_pause) as *const u8).read() != 0
+            || ((ctx.base + ctx.spec.sys_pause) as *const u8).read() != 0
+            || ((ctx.base + ctx.spec.extra_pause) as *const u8).read() != 0;
+        let local_player = ((ctx.base + ctx.spec.local_player) as *const u64).read_unaligned();
+        let player_valid = ptr_ok(local_player)
+            && ((local_player + 0x30) as *const u8).read() == ENTITY_TYPE_PED;
+        player_valid && !paused && !ui_frontend
+    };
+    if LAST_CLEAN_HUD_GAMEPLAY.swap(gameplay_active, Ordering::Relaxed) != gameplay_active {
+        larp_gpu::overlay::set_clean_hud_gameplay_active(gameplay_active);
+    }
+
     let now_ms = SAMPLE_EPOCH
         .get_or_init(Instant::now)
         .elapsed()
@@ -879,8 +1011,21 @@ extern "system" fn update_presence_hook() {
     }
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: invoked on the main title thread in place of `CNetworkPresence::Update`.
-        let snapshot = unsafe { sample_title_state(ctx) };
-        update(snapshot);
+        let sampled = unsafe { sample_title_state(ctx) };
+        if matches!(sampled.snapshot.mode, GameMode::InWorld | GameMode::Paused) {
+            let loc_name = sampled
+                .snapshot
+                .district
+                .as_deref()
+                .or(sampled.snapshot.region.as_deref())
+                .unwrap_or("");
+            larp_gpu::overlay::set_live_location(loc_name, sampled.coords);
+            larp_hle::set_current_photo_district(loc_name);
+        } else {
+            larp_gpu::overlay::set_live_location("", None);
+            larp_hle::set_current_photo_district("");
+        }
+        update_with_ambient(sampled.snapshot, sampled.ambient);
     });
 }
 
@@ -958,23 +1103,122 @@ fn format_coop_badge(coop: &crate::coop::CoopPresence, locale: PresenceLocale) -
     }
 }
 
+fn time_of_day_period(hour: u8, locale: PresenceLocale) -> &'static str {
+    match (hour, locale) {
+        (5..=11, PresenceLocale::En) => "Morning",
+        (12..=16, PresenceLocale::En) => "Afternoon",
+        (17..=20, PresenceLocale::En) => "Evening",
+        (_, PresenceLocale::En) => "Night",
+        (5..=11, PresenceLocale::De) => "Morgen",
+        (12..=16, PresenceLocale::De) => "Nachmittag",
+        (17..=20, PresenceLocale::De) => "Abend",
+        (_, PresenceLocale::De) => "Nacht",
+    }
+}
+
+fn localize_weather_name(weather_en: &str, locale: PresenceLocale) -> &str {
+    if locale == PresenceLocale::En {
+        return weather_en;
+    }
+    match weather_en {
+        "Extra sunny" => "Sehr sonnig",
+        "Sunny" => "Sonnig",
+        "Clear" => "Klar",
+        "Clearing" => "Aufklarend",
+        "Fair" => "Heiter",
+        "Pastel sky" => "Pastellhimmel",
+        "Partly cloudy" => "Teils bewölkt",
+        "Scattered clouds" => "Aufgelockert",
+        "Clouds" | "Cloudy" => "Bewölkt",
+        "Light overcast" => "Leicht bedeckt",
+        "Overcast" => "Bedeckt",
+        "Dark overcast" => "Stark bedeckt",
+        "Fog" | "Foggy" => "Neblig",
+        "Mist" | "Misty" => "Dunstig",
+        "Haze" => "Diesig",
+        "Smog" => "Smog",
+        "Windy" | "Wind" => "Windig",
+        "Dust" => "Staubig",
+        "Sandstorm" => "Sandsturm",
+        "Drizzle" => "Nieselregen",
+        "Shower" | "Showers" => "Schauer",
+        "Rain" => "Regen",
+        "Heavy rain" => "Starkregen",
+        "Thunder" => "Donner",
+        "Storm" => "Sturm",
+        "Thunderstorm" | "Thunder & lightning" => "Gewitter",
+        "Tropical storm" => "Tropensturm",
+        "Hurricane" => "Hurrikan",
+        "Hail" => "Hagel",
+        "Frost" => "Frost",
+        "Cold" => "Kalt",
+        "Light snow" => "Leichter Schnee",
+        "Snow" | "Christmas snow" => "Schnee",
+        "Heavy snow" => "Starker Schnee",
+        "Blizzard" => "Schneesturm",
+        "Heat wave" => "Hitzewelle",
+        "Hot" => "Heiß",
+        other => other,
+    }
+}
+
+fn format_ambient_suffix(ambient: &WorldAmbientInfo, locale: PresenceLocale) -> Option<String> {
+    let mut parts: Vec<String> = Vec::with_capacity(2);
+    if let Some(w) = ambient.weather_en
+        && !w.trim().is_empty()
+    {
+        parts.push(localize_weather_name(w.trim(), locale).to_owned());
+    }
+    if let Some((h, m)) = ambient.clock_hm
+        && h < 24
+        && m < 60
+    {
+        parts.push(format!("{} {:02}:{:02}", time_of_day_period(h, locale), h, m));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn format_activity_v2(
+    snapshot: &PresenceSnapshot,
+    coop: Option<&crate::coop::CoopPresence>,
+    ambient: &WorldAmbientInfo,
+    start_timestamp: u64,
+    locale: PresenceLocale,
+) -> ActivityPayload {
+    let mut activity = format_activity(snapshot, start_timestamp, locale);
+    let mut state_parts: Vec<String> = Vec::with_capacity(3);
+    if let Some(coop) = coop {
+        state_parts.push(format_coop_badge(coop, locale));
+    }
+    if let Some(existing) = activity.state.take() {
+        state_parts.push(existing);
+    }
+    if matches!(snapshot.mode, GameMode::InWorld | GameMode::Paused)
+        && let Some(amb) = format_ambient_suffix(ambient, locale)
+    {
+        state_parts.push(amb);
+    }
+    if !state_parts.is_empty() {
+        let combined = state_parts.join(" · ");
+        activity.state = clamp_discord_field(&combined);
+    }
+    activity
+}
+
+#[cfg(test)]
 fn format_activity_with_coop(
     snapshot: &PresenceSnapshot,
     coop: Option<&crate::coop::CoopPresence>,
     start_timestamp: u64,
     locale: PresenceLocale,
 ) -> ActivityPayload {
-    let mut activity = format_activity(snapshot, start_timestamp, locale);
-    let Some(coop) = coop else {
-        return activity;
-    };
-    let badge = format_coop_badge(coop, locale);
-    let enriched = match activity.state.take() {
-        Some(existing) => format!("{badge} · {existing}"),
-        None => badge,
-    };
-    activity.state = clamp_discord_field(&enriched);
-    activity
+    format_activity_v2(
+        snapshot,
+        coop,
+        &WorldAmbientInfo::default(),
+        start_timestamp,
+        locale,
+    )
 }
 
 fn run_worker(rt: Arc<RpcRuntime>, cfg: WorkerConfig) {
@@ -989,6 +1233,7 @@ fn run_worker(rt: Arc<RpcRuntime>, cfg: WorkerConfig) {
     let mut logged_unavailable = false;
     let mut last_gen: u64 = 0;
     let mut latest_snapshot = PresenceSnapshot::default();
+    let mut latest_ambient = WorldAmbientInfo::default();
     let mut last_coop: Option<crate::coop::CoopPresence> = None;
 
     let mut next_nonce = || {
@@ -997,22 +1242,23 @@ fn run_worker(rt: Arc<RpcRuntime>, cfg: WorkerConfig) {
     };
 
     loop {
-        // 1. Pull latest snapshot & Co-op session state without holding the lock across pipe I/O.
-        let new_snapshot = {
+        // 1. Pull latest snapshot, ambient weather/time & Co-op session state without holding the lock across pipe I/O.
+        let new_update = {
             let state = rt.shared.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutdown {
                 break;
             }
             if state.generation != last_gen {
                 last_gen = state.generation;
-                Some(state.latest.clone())
+                Some((state.latest.clone(), state.ambient.clone()))
             } else {
                 None
             }
         };
         let mut dirty = false;
-        if let Some(snapshot) = new_snapshot {
+        if let Some((snapshot, ambient)) = new_update {
             latest_snapshot = snapshot;
+            latest_ambient = ambient;
             dirty = true;
         }
         let coop_now = crate::coop::presence_summary();
@@ -1021,9 +1267,10 @@ fn run_worker(rt: Arc<RpcRuntime>, cfg: WorkerConfig) {
             dirty = true;
         }
         if dirty {
-            let activity = format_activity_with_coop(
+            let activity = format_activity_v2(
                 &latest_snapshot,
                 last_coop.as_ref(),
+                &latest_ambient,
                 start_ts,
                 cfg.locale,
             );
@@ -2116,5 +2363,121 @@ mod tests {
         let state = clamped.state.expect("clamped state");
         assert!(state.chars().count() <= MAX_FIELD_CHARS);
         assert!(state.starts_with("Co-op Host (2/8) · "));
+    }
+
+    #[test]
+    fn sector_world_coords_and_game_clock_decode_match_retail_1021() {
+        assert_eq!(
+            decode_sector_world_coords(12.5, -4.0, 18.25, 13, -28),
+            Some([13.0 * 32.0 + 12.5, -28.0 * 32.0 - 4.0, 18.25])
+        );
+        assert_eq!(decode_sector_world_coords(f32::NAN, 0.0, 0.0, 0, 0), None);
+        assert_eq!(decode_sector_world_coords(0.0, 0.0, 50_000.0, 0, 0), None);
+
+        let valid_dt = GameDateTime {
+            weekday: 2,
+            day: 14,
+            month: 6,
+            year: 2026,
+            hour: 18,
+            minute: 30,
+            second: 45,
+            ms: 120,
+        };
+        assert_eq!(parse_game_clock(valid_dt), Some((18, 30)));
+        assert_eq!(parse_game_clock(GameDateTime::default()), None);
+        assert_eq!(
+            parse_game_clock(GameDateTime { hour: 24, ..valid_dt }),
+            None
+        );
+        assert_eq!(
+            parse_game_clock(GameDateTime { minute: 60, ..valid_dt }),
+            None
+        );
+    }
+
+    #[test]
+    fn discord_rich_presence_v2_enriches_weather_and_time_in_en_and_de_within_128_chars() {
+        use crate::coop::{CoopPresence, CoopPresenceMode};
+        use larp_game::discord_rpc::MAX_FIELD_CHARS;
+
+        let in_world = PresenceSnapshot {
+            mode: GameMode::InWorld,
+            district: Some("Vice Beach".into()),
+            region: Some("Vice City".into()),
+            mission: Some("Gone Fishing".into()),
+            on_mission: true,
+            character: Some(Character::Lucia),
+            wanted_level: 3,
+            travel: Some(TravelMode::Driving),
+            ..Default::default()
+        };
+        let host = CoopPresence {
+            mode: CoopPresenceMode::Host,
+            connected: true,
+            player_count: 2,
+            max_players: 8,
+        };
+
+        // Morning + Sunny (EN & DE)
+        let morning_sun = WorldAmbientInfo {
+            clock_hm: Some((8, 15)),
+            weather_en: Some("Sunny"),
+        };
+        let en_m = format_activity_v2(&in_world, None, &morning_sun, 100, PresenceLocale::En);
+        assert_eq!(
+            en_m.state.as_deref(),
+            Some("Vice Beach, Vice City · Lucia · Sunny · Morning 08:15")
+        );
+        let de_m = format_activity_v2(&in_world, None, &morning_sun, 100, PresenceLocale::De);
+        assert_eq!(
+            de_m.state.as_deref(),
+            Some("Vice Beach, Vice City · Lucia · Sonnig · Morgen 08:15")
+        );
+
+        // Afternoon + Overcast, Evening + Rain, Night + Thunderstorm + Co-op (EN & DE)
+        for (hm, weather_en, exp_en, exp_de) in [
+            ((14, 5), "Overcast", "Overcast · Afternoon 14:05", "Bedeckt · Nachmittag 14:05"),
+            ((18, 30), "Rain", "Rain · Evening 18:30", "Regen · Abend 18:30"),
+            ((23, 0), "Thunderstorm", "Thunderstorm · Night 23:00", "Gewitter · Nacht 23:00"),
+            ((2, 45), "Foggy", "Foggy · Night 02:45", "Neblig · Nacht 02:45"),
+        ] {
+            let amb = WorldAmbientInfo {
+                clock_hm: Some(hm),
+                weather_en: Some(weather_en),
+            };
+            let en = format_activity_v2(&in_world, Some(&host), &amb, 100, PresenceLocale::En);
+            let st_en = en.state.as_deref().unwrap();
+            assert!(st_en.contains("Co-op Host (2/8)"), "{st_en}");
+            assert!(st_en.contains("Vice Beach, Vice City"), "{st_en}");
+            assert!(st_en.ends_with(exp_en), "{st_en}");
+            assert!(st_en.chars().count() <= MAX_FIELD_CHARS);
+
+            let de = format_activity_v2(&in_world, Some(&host), &amb, 100, PresenceLocale::De);
+            let st_de = de.state.as_deref().unwrap();
+            assert!(st_de.contains("Koop-Host (2/8)"), "{st_de}");
+            assert!(st_de.ends_with(exp_de), "{st_de}");
+            assert!(st_de.chars().count() <= MAX_FIELD_CHARS);
+        }
+
+        // MainMenu / Loading must NEVER leak world time or weather.
+        let menu = PresenceSnapshot {
+            mode: GameMode::MainMenu,
+            ..Default::default()
+        };
+        let menu_en = format_activity_v2(&menu, None, &morning_sun, 100, PresenceLocale::En);
+        assert_eq!(menu_en.details.as_deref(), Some("Main Menu"));
+        assert_eq!(menu_en.state, None);
+
+        // Extremely long district + Co-op + weather + time stays strictly within Discord's 128-char cap.
+        let long_world = PresenceSnapshot {
+            mode: GameMode::InWorld,
+            district: Some("Very Long District Name ".repeat(6)),
+            ..Default::default()
+        };
+        let clamped = format_activity_v2(&long_world, Some(&host), &morning_sun, 100, PresenceLocale::En);
+        let clamped_state = clamped.state.unwrap();
+        assert!(clamped_state.chars().count() <= MAX_FIELD_CHARS);
+        assert!(clamped_state.starts_with("Co-op Host (2/8) · "));
     }
 }

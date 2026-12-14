@@ -1,6 +1,6 @@
 import { icons } from './controls'
 import { getLanguage, t } from './i18n'
-import type { PhotoItem, PhotosPayload } from './types'
+import type { PhotoFilter, PhotoItem, PhotosPayload } from './types'
 import { esc } from './ui'
 
 export interface PhotoCacheEntry {
@@ -13,10 +13,38 @@ export interface PhotosViewState {
   payload: PhotosPayload | null
   loading: boolean
   busyFile: string | null
+  busyBatch?: boolean
   confirmDelete: string | null
+  confirmBatchDelete?: boolean
   lightboxFile: string | null
   urls: ReadonlyMap<string, string>
   photoExportEnabled: boolean
+  filter?: PhotoFilter
+  districtFilter?: string
+  selectMode?: boolean
+  selected?: ReadonlySet<string>
+}
+
+export function getPhotoDistricts(photos: readonly PhotoItem[]): string[] {
+  const seen = new Set<string>()
+  for (const item of photos) {
+    const d = item.district?.trim()
+    if (d) seen.add(d)
+  }
+  return [...seen].sort((a, b) => a.localeCompare(b))
+}
+
+export function filterPhotos(
+  photos: readonly PhotoItem[],
+  filter: PhotoFilter = 'all',
+  districtFilter = '',
+): PhotoItem[] {
+  const district = districtFilter.trim()
+  return photos.filter(item => {
+    if (filter === 'favorites' && !item.favorite) return false
+    if (district && item.district?.trim() !== district) return false
+    return true
+  })
 }
 
 export function photoMimeType(fileName: string): string {
@@ -79,6 +107,12 @@ function renderResolution(item: PhotoItem): string {
   return `<span class="photo-res-badge" dir="ltr">${item.width}×${item.height}</span>`
 }
 
+function renderDistrictChip(district: string | null | undefined): string {
+  const clean = district?.trim()
+  if (!clean) return ''
+  return `<span class="photo-district-chip" title="${esc(clean)}">${icons.pin}<span>${esc(clean)}</span></span>`
+}
+
 function toPngBlob(blob: Blob): Promise<Blob> {
   if (blob.type === 'image/png') return Promise.resolve(blob)
   return new Promise((resolve, reject) => {
@@ -136,22 +170,45 @@ export async function copyPhotoToClipboard(
 function renderPhotoCard(item: PhotoItem, state: PhotosViewState, lang: string): string {
   const url = state.urls.get(item.fileName)
   const confirming = state.confirmDelete === item.fileName
-  const busy = state.busyFile === item.fileName
+  const busy = state.busyFile === item.fileName || !!state.busyBatch
+  const selectMode = !!state.selectMode
+  const isSelected = selectMode && !!state.selected?.has(item.fileName)
+  const isFav = !!item.favorite
   const dateText = formatDate(item.modifiedAt, lang)
   const sizeText = formatBytes(item.sizeBytes)
+  const favLabel = isFav ? tx('Remove {0} from favorites', item.fileName) : tx('Add {0} to favorites', item.fileName)
+  const favTitle = isFav ? tx('Remove from favorites') : tx('Add to favorites')
 
   return `
-    <article class="photo-card${confirming ? ' is-confirming' : ''}" data-photo-card="${esc(item.fileName)}">
-      <button type="button" class="photo-thumb-btn" data-photo-open="${esc(item.fileName)}" aria-label="${tx('View {0}', item.fileName)}">
+    <article class="photo-card${confirming ? ' is-confirming' : ''}${isSelected ? ' is-selected' : ''}${isFav ? ' is-favorite' : ''}" data-photo-card="${esc(item.fileName)}">
+      <div class="photo-thumb-wrap">
+        <button type="button" class="photo-thumb-btn" ${
+          selectMode
+            ? `data-photo-select="${esc(item.fileName)}" aria-pressed="${isSelected}" aria-label="${tx('Select {0}', item.fileName)}"`
+            : `data-photo-open="${esc(item.fileName)}" aria-label="${tx('View {0}', item.fileName)}"`
+        }>
+          ${
+            url
+              ? `<img class="photo-thumb-img" data-photo-img="${esc(item.fileName)}" src="${esc(url)}" alt="${esc(item.fileName)}" loading="lazy">`
+              : `<div class="photo-thumb-placeholder" data-photo-placeholder="${esc(item.fileName)}">${icons.photos}</div>`
+          }
+          ${renderResolution(item)}
+        </button>
         ${
-          url
-            ? `<img class="photo-thumb-img" data-photo-img="${esc(item.fileName)}" src="${esc(url)}" alt="${esc(item.fileName)}" loading="lazy">`
-            : `<div class="photo-thumb-placeholder" data-photo-placeholder="${esc(item.fileName)}">${icons.photos}</div>`
+          selectMode
+            ? `<label class="photo-select-badge">
+                <input type="checkbox" class="photo-select-check" data-photo-select-check="${esc(item.fileName)}"${isSelected ? ' checked' : ''}${busy ? ' disabled' : ''} aria-label="${tx('Select {0}', item.fileName)}">
+              </label>`
+            : ''
         }
-        ${renderResolution(item)}
-      </button>
+        <button type="button" class="photo-fav-btn${isFav ? ' is-favorite' : ''}" data-photo-favorite="${esc(item.fileName)}"
+          aria-pressed="${isFav}" aria-label="${favLabel}" title="${favTitle}"${busy ? ' disabled' : ''}>
+          ${isFav ? icons.starFilled : icons.star}
+        </button>
+      </div>
       <div class="photo-card-body">
         <div class="photo-name" title="${esc(item.fileName)}">${esc(item.fileName)}</div>
+        ${item.district?.trim() ? `<div class="photo-district-row">${renderDistrictChip(item.district)}</div>` : ''}
         <div class="photo-meta">
           ${dateText ? `<span>${esc(dateText)}</span>` : ''}
           <span class="photo-size" dir="ltr">${esc(sizeText)}</span>
@@ -176,10 +233,12 @@ function renderLightbox(photos: PhotoItem[], state: PhotosViewState, lang: strin
   const item = photos[index]
   const url = state.urls.get(item.fileName)
   const confirming = state.confirmDelete === item.fileName
-  const busy = state.busyFile === item.fileName
+  const busy = state.busyFile === item.fileName || !!state.busyBatch
+  const isFav = !!item.favorite
   const resText = item.width && item.height ? `${item.width}×${item.height}` : ''
   const dateText = formatDate(item.modifiedAt, lang)
   const sizeText = formatBytes(item.sizeBytes)
+  const favTitle = isFav ? tx('Remove from favorites') : tx('Add to favorites')
 
   return `
     <div class="photo-lightbox" id="photo-lightbox" role="dialog" aria-modal="true" aria-label="${tx('Photo preview')}">
@@ -206,6 +265,7 @@ function renderLightbox(photos: PhotoItem[], state: PhotosViewState, lang: strin
           <div class="photo-lightbox-meta">
             <strong class="photo-lightbox-name" title="${esc(item.fileName)}">${esc(item.fileName)}</strong>
             <div class="photo-lightbox-tags">
+              ${renderDistrictChip(item.district)}
               ${resText ? `<span class="runtime-tag" dir="ltr">${esc(resText)}</span>` : ''}
               <span class="runtime-tag" dir="ltr">${esc(sizeText)}</span>
               ${dateText ? `<span class="photo-lightbox-date">${esc(dateText)}</span>` : ''}
@@ -216,7 +276,8 @@ function renderLightbox(photos: PhotoItem[], state: PhotosViewState, lang: strin
               confirming
                 ? `<button type="button" class="btn sm danger" data-photo-confirm-delete="${esc(item.fileName)}"${busy ? ' disabled' : ''}>${tx('Confirm delete')}</button>
                    <button type="button" class="btn sm" data-photo-cancel-delete="1"${busy ? ' disabled' : ''}>${tx('Cancel')}</button>`
-                : `<button type="button" class="btn sm primary" data-photo-copy="${esc(item.fileName)}"${busy ? ' disabled' : ''}>${icons.copy}<span>${tx('Copy')}</span></button>
+                : `<button type="button" class="btn sm photo-lightbox-fav${isFav ? ' is-favorite' : ''}" data-photo-favorite="${esc(item.fileName)}" aria-pressed="${isFav}" title="${favTitle}"${busy ? ' disabled' : ''}>${isFav ? icons.starFilled : icons.star}<span>${tx('Favorite')}</span></button>
+                   <button type="button" class="btn sm primary" data-photo-copy="${esc(item.fileName)}"${busy ? ' disabled' : ''}>${icons.copy}<span>${tx('Copy')}</span></button>
                    <button type="button" class="btn sm" data-photo-delete="${esc(item.fileName)}"${busy ? ' disabled' : ''}>${icons.trash}<span>${tx('Delete')}</span></button>`
             }
           </div>
@@ -229,6 +290,24 @@ export function renderPhotos(state: PhotosViewState): string {
   const lang = getLanguage()
   const photos = state.payload?.photos ?? []
   const folder = state.payload?.folder ?? ''
+  const filter: PhotoFilter = state.filter ?? 'all'
+  const districtFilter = state.districtFilter ?? ''
+  const selectMode = !!state.selectMode
+  const selected = state.selected ?? new Set<string>()
+  const busyBatch = !!state.busyBatch
+  const confirmBatchDelete = !!state.confirmBatchDelete
+
+  const districts = getPhotoDistricts(photos)
+  const activeDistrict = districts.includes(districtFilter) ? districtFilter : ''
+  const favoriteCount = photos.filter(p => !!p.favorite).length
+  const visiblePhotos = filterPhotos(photos, filter, activeDistrict)
+  const existingNames = new Set(photos.map(p => p.fileName))
+  let selectedCount = 0
+  for (const name of selected) {
+    if (existingNames.has(name)) selectedCount++
+  }
+  const allVisibleSelected = visiblePhotos.length > 0 && visiblePhotos.every(p => selected.has(p.fileName))
+
   const countLabel =
     photos.length === 0
       ? t('No photos exported yet')
@@ -249,6 +328,61 @@ export function renderPhotos(state: PhotosViewState): string {
       </div>`
     : ''
 
+  const filterBar = `
+    <div class="photos-toolbar">
+      <div class="photos-filters" role="group" aria-label="${tx('Photo Gallery')}">
+        <button type="button" class="photos-filter-btn${filter === 'all' ? ' is-active' : ''}"
+          data-photo-filter="all" aria-pressed="${filter === 'all'}">
+          <span>${tx('All')}</span>
+          <span class="photos-filter-count">${photos.length.toLocaleString(lang)}</span>
+        </button>
+        <button type="button" class="photos-filter-btn${filter === 'favorites' ? ' is-active' : ''}"
+          data-photo-filter="favorites" aria-pressed="${filter === 'favorites'}">
+          ${icons.starFilled}
+          <span>${tx('Favorites')}</span>
+          <span class="photos-filter-count">${favoriteCount.toLocaleString(lang)}</span>
+        </button>
+      </div>
+      ${
+        districts.length > 0
+          ? `<div class="photos-district-wrap">
+              ${icons.pin}
+              <select class="select photos-district-select" id="photos-district-filter" data-photo-district-filter="1" aria-label="${tx('Filter by district')}">
+                <option value=""${activeDistrict === '' ? ' selected' : ''}>${tx('All districts')}</option>
+                ${districts
+                  .map(d => `<option value="${esc(d)}"${activeDistrict === d ? ' selected' : ''}>${esc(d)}</option>`)
+                  .join('')}
+              </select>
+            </div>`
+          : ''
+      }
+    </div>`
+
+  const selectionBar =
+    selectMode && photos.length > 0
+      ? `
+        <div class="photos-selection-bar" id="photos-selection-bar" role="region" aria-label="${tx('Select')}">
+          <div class="photos-selection-info">
+            <span class="photos-selection-count">${tx('{0} selected', selectedCount.toLocaleString(lang))}</span>
+            <button type="button" class="btn sm ghost" id="photos-select-all" data-action="photos-select-all"${allVisibleSelected || visiblePhotos.length === 0 || busyBatch ? ' disabled' : ''}>${tx('Select all')}</button>
+            <button type="button" class="btn sm ghost" id="photos-select-clear" data-action="photos-select-clear"${selectedCount === 0 || busyBatch ? ' disabled' : ''}>${tx('Clear')}</button>
+          </div>
+          <div class="photos-selection-actions">
+            <button type="button" class="btn sm primary" id="photos-export-zip" data-action="photos-export-zip"${selectedCount === 0 || busyBatch ? ' disabled' : ''}>
+              ${icons.download}<span>${tx('Export ZIP ({0})', selectedCount.toLocaleString(lang))}</span>
+            </button>
+            ${
+              confirmBatchDelete && selectedCount > 0
+                ? `<button type="button" class="btn sm danger" id="photos-batch-delete-confirm" data-action="photos-batch-delete-confirm"${busyBatch ? ' disabled' : ''}>${tx('Confirm delete ({0})', selectedCount.toLocaleString(lang))}</button>
+                   <button type="button" class="btn sm ghost" id="photos-batch-delete-cancel" data-action="photos-batch-delete-cancel"${busyBatch ? ' disabled' : ''}>${tx('Cancel')}</button>`
+                : `<button type="button" class="btn sm ghost photo-del-btn" id="photos-batch-delete" data-action="photos-batch-delete-ask"${selectedCount === 0 || busyBatch ? ' disabled' : ''}>
+                     ${icons.trash}<span>${tx('Delete ({0})', selectedCount.toLocaleString(lang))}</span>
+                   </button>`
+            }
+          </div>
+        </div>`
+      : ''
+
   let bodyHtml = ''
   if (state.loading && !state.payload) {
     bodyHtml = `<div class="empty-state card">${tx('Loading photos…')}</div>`
@@ -259,8 +393,15 @@ export function renderPhotos(state: PhotosViewState): string {
         <strong>${tx('No photos in your gallery yet')}</strong>
         <p>${tx('Take pictures with the in-game Phone Camera or Photo Mode. Exported JPEG files appear here automatically.')}</p>
       </div>`
+  } else if (visiblePhotos.length === 0) {
+    bodyHtml = `
+      <div class="photos-empty card" role="status">
+        <div class="photos-empty-icon">${icons.photos}</div>
+        <strong>${tx('No photos match the current filter.')}</strong>
+        <button type="button" class="btn sm" data-action="photos-clear-filters">${tx('Show all photos')}</button>
+      </div>`
   } else {
-    bodyHtml = `<div class="photos-grid">${photos.map(item => renderPhotoCard(item, state, lang)).join('')}</div>`
+    bodyHtml = `<div class="photos-grid">${visiblePhotos.map(item => renderPhotoCard(item, state, lang)).join('')}</div>`
   }
 
   return `
@@ -277,7 +418,10 @@ export function renderPhotos(state: PhotosViewState): string {
           ${folder ? `<div class="runtimes-dir"><span class="runtimes-dir-text" title="${esc(folder)}">${esc(folder)}</span></div>` : ''}
         </div>
         <div class="runtimes-top-actions">
-          <button type="button" class="btn sm" id="photos-refresh" data-action="photos-refresh"${state.loading ? ' disabled' : ''}>
+          <button type="button" class="btn sm${selectMode ? ' primary' : ''}" id="photos-select-toggle" data-action="photos-toggle-select" aria-pressed="${selectMode}"${photos.length === 0 || busyBatch ? ' disabled' : ''}>
+            ${icons.checkSquare}<span>${tx('Select')}</span>
+          </button>
+          <button type="button" class="btn sm" id="photos-refresh" data-action="photos-refresh"${state.loading || busyBatch ? ' disabled' : ''}>
             ${icons.refresh}<span>${tx('Refresh')}</span>
           </button>
           <button type="button" class="btn sm" data-action="open-photos-folder">
@@ -286,7 +430,9 @@ export function renderPhotos(state: PhotosViewState): string {
         </div>
       </section>
       ${exportBanner}
+      ${filterBar}
+      ${selectionBar}
       ${bodyHtml}
-      ${renderLightbox(photos, state, lang)}
+      ${renderLightbox(visiblePhotos.some(p => p.fileName === state.lightboxFile) ? visiblePhotos : photos, state, lang)}
     </div>`
 }

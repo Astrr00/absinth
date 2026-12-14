@@ -16,12 +16,39 @@
 //! All export I/O is strictly best-effort and atomic — errors are logged and
 //! never fail or mutate any `XGameSave` operation or existing `.jpg` file.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::layout::linked;
+
+const PHOTOS_META_FILE: &str = "photos-meta.json";
+
+static CURRENT_PHOTO_DISTRICT: Mutex<String> = Mutex::new(String::new());
+static PHOTOS_META_LOCK: Mutex<()> = Mutex::new(());
+
+/// Sets the active in-game district name used to tag newly exported photos in
+/// `<photos_dir>/photos-meta.json`. Pass `""` when outside the world.
+pub fn set_current_photo_district(district: &str) {
+    let trimmed = district.trim();
+    let mut cur = CURRENT_PHOTO_DISTRICT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cur.as_str() != trimmed {
+        cur.clear();
+        cur.push_str(trimmed);
+    }
+}
+
+fn current_photo_district() -> Option<String> {
+    let cur = CURRENT_PHOTO_DISTRICT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    (!cur.is_empty()).then(|| cur.clone())
+}
 
 /// Blob name inside a photo `XGameSave` container that holds the `CPhotoBuffer`.
 pub(super) const PHOTO_BLOB_NAME: &str = "Save Game Data";
@@ -487,6 +514,26 @@ pub(super) fn try_export_blob(
     container_name: &str,
     blob: &[u8],
 ) -> Option<ExportOutcome> {
+    try_export_blob_inner(photos_dir, container_name, blob, false)
+}
+
+/// Best-effort live export of a newly saved photo container blob. When a new
+/// `.jpg` is written and an active district is known, atomically upserts its
+/// `"district"` tag into `<photos_dir>/photos-meta.json`.
+pub(super) fn try_export_blob_live(
+    photos_dir: &Path,
+    container_name: &str,
+    blob: &[u8],
+) -> Option<ExportOutcome> {
+    try_export_blob_inner(photos_dir, container_name, blob, true)
+}
+
+fn try_export_blob_inner(
+    photos_dir: &Path,
+    container_name: &str,
+    blob: &[u8],
+    tag_district: bool,
+) -> Option<ExportOutcome> {
     let extracted = extract_full_photo(container_name, blob)?;
     match write_photo_atomic(photos_dir, &extracted.filename, extracted.jpeg) {
         Ok(outcome) => {
@@ -496,6 +543,17 @@ pub(super) fn try_export_blob(
                     bytes = extracted.jpeg.len(),
                     "photo export: saved in-game photo"
                 );
+                if tag_district
+                    && let Some(district) = current_photo_district()
+                    && let Err(e) =
+                        upsert_photo_district_meta(photos_dir, &extracted.filename, &district)
+                {
+                    tracing::warn!(
+                        error = %e,
+                        file = %extracted.filename,
+                        "photo export: could not update photos-meta.json (photo JPEG unaffected)"
+                    );
+                }
             }
             Some(outcome)
         }
@@ -508,6 +566,464 @@ pub(super) fn try_export_blob(
             None
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PhotoSidecarEntry {
+    district: Option<String>,
+    favorite: bool,
+    extra: BTreeMap<String, String>,
+}
+
+struct JsonCursor<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect(&mut self, byte: u8) -> Option<()> {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Some(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return None;
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            let cp = 0x10000
+                                + ((u32::from(code) - 0xD800) << 10)
+                                + (u32::from(low) - 0xDC00);
+                            out.push(char::from_u32(cp)?);
+                        } else {
+                            out.push(char::from_u32(u32::from(code))?);
+                        }
+                    }
+                    _ => return None,
+                }
+            } else {
+                let ch = self.src[self.pos..].chars().next()?;
+                if (ch as u32) < 0x20 {
+                    return None;
+                }
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        None
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let slice = self.src.get(self.pos..self.pos + 4)?;
+        let val = u16::from_str_radix(slice, 16).ok()?;
+        self.pos += 4;
+        Some(val)
+    }
+
+    fn skip_value(&mut self) -> Option<&'a str> {
+        self.skip_ws();
+        let start = self.pos;
+        match *self.bytes.get(self.pos)? {
+            b'"' => {
+                let _ = self.parse_string()?;
+            }
+            b'{' => {
+                self.pos += 1;
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                } else {
+                    loop {
+                        let _ = self.parse_string()?;
+                        self.expect(b':')?;
+                        let _ = self.skip_value()?;
+                        match self.peek()? {
+                            b',' => self.pos += 1,
+                            b'}' => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                } else {
+                    loop {
+                        let _ = self.skip_value()?;
+                        match self.peek()? {
+                            b',' => self.pos += 1,
+                            b']' => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            b't' => {
+                if self.bytes.get(self.pos..self.pos + 4) != Some(b"true") {
+                    return None;
+                }
+                self.pos += 4;
+            }
+            b'f' => {
+                if self.bytes.get(self.pos..self.pos + 5) != Some(b"false") {
+                    return None;
+                }
+                self.pos += 5;
+            }
+            b'n' => {
+                if self.bytes.get(self.pos..self.pos + 4) != Some(b"null") {
+                    return None;
+                }
+                self.pos += 4;
+            }
+            b'-' | b'0'..=b'9' => {
+                if self.bytes[self.pos] == b'-' {
+                    self.pos += 1;
+                }
+                let digits_start = self.pos;
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+                if self.pos == digits_start {
+                    return None;
+                }
+                if self.bytes.get(self.pos) == Some(&b'.') {
+                    self.pos += 1;
+                    let frac_start = self.pos;
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
+                    if self.pos == frac_start {
+                        return None;
+                    }
+                }
+                if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+                    self.pos += 1;
+                    if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                        self.pos += 1;
+                    }
+                    let exp_start = self.pos;
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
+                    if self.pos == exp_start {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(&self.src[start..self.pos])
+    }
+
+    fn parse_entry(&mut self) -> Option<PhotoSidecarEntry> {
+        self.expect(b'{')?;
+        let mut entry = PhotoSidecarEntry::default();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(entry);
+        }
+        loop {
+            let key = self.parse_string()?;
+            self.expect(b':')?;
+            match key.as_str() {
+                "district" => {
+                    if self.peek() == Some(b'n') {
+                        let raw = self.skip_value()?;
+                        if raw != "null" {
+                            return None;
+                        }
+                        entry.district = None;
+                    } else {
+                        let s = self.parse_string()?;
+                        let trimmed = s.trim();
+                        entry.district = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                    }
+                }
+                "favorite" => {
+                    let raw = self.skip_value()?;
+                    entry.favorite = match raw {
+                        "true" => true,
+                        "false" => false,
+                        _ => return None,
+                    };
+                }
+                _ => {
+                    let raw = self.skip_value()?;
+                    entry.extra.insert(key, raw.trim().to_owned());
+                }
+            }
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Some(entry);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_root(&mut self) -> Option<BTreeMap<String, PhotoSidecarEntry>> {
+        self.expect(b'{')?;
+        let mut map = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.skip_ws();
+            return (self.pos == self.bytes.len()).then_some(map);
+        }
+        loop {
+            let filename = self.parse_string()?;
+            self.expect(b':')?;
+            let entry = self.parse_entry()?;
+            map.insert(filename, entry);
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    return (self.pos == self.bytes.len()).then_some(map);
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn parse_photos_meta_json(raw: &str) -> Option<BTreeMap<String, PhotoSidecarEntry>> {
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    JsonCursor::new(trimmed).parse_root()
+}
+
+fn push_json_escaped(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn format_photos_meta_json(map: &BTreeMap<String, PhotoSidecarEntry>) -> String {
+    if map.is_empty() {
+        return "{}\n".to_owned();
+    }
+    let mut out = String::from("{\n");
+    for (idx, (filename, entry)) in map.iter().enumerate() {
+        out.push_str("  ");
+        push_json_escaped(&mut out, filename);
+        out.push_str(": { ");
+        let mut first_field = true;
+        if let Some(district) = entry.district.as_deref()
+            && !district.is_empty()
+        {
+            out.push_str("\"district\": ");
+            push_json_escaped(&mut out, district);
+            first_field = false;
+        }
+        if !first_field {
+            out.push_str(", ");
+        }
+        out.push_str("\"favorite\": ");
+        out.push_str(if entry.favorite { "true" } else { "false" });
+        for (k, v) in &entry.extra {
+            out.push_str(", ");
+            push_json_escaped(&mut out, k);
+            out.push_str(": ");
+            out.push_str(v);
+        }
+        out.push_str(" }");
+        if idx + 1 < map.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Atomically upserts `"district"` for `filename` inside `<photos_dir>/photos-meta.json`.
+///
+/// Preserves all existing entries and `favorite` flags, never overwrites a
+/// non-empty `"district"` or `favorite: true`, and refuses symlink targets.
+/// Returns `Ok(true)` if the file was updated, `Ok(false)` if no change was needed.
+pub(super) fn upsert_photo_district_meta(
+    photos_dir: &Path,
+    filename: &str,
+    district: &str,
+) -> io::Result<bool> {
+    let district = district.trim();
+    if district.is_empty()
+        || photos_dir.as_os_str().is_empty()
+        || filename.is_empty()
+        || filename.contains(['/', '\\', ':'])
+        || filename.contains("..")
+    {
+        return Ok(false);
+    }
+
+    let _guard = PHOTOS_META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(meta) = fs::symlink_metadata(photos_dir)
+        && linked(&meta)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "photos directory is a reparse point",
+        ));
+    }
+    fs::create_dir_all(photos_dir)?;
+    let dir_meta = fs::symlink_metadata(photos_dir)?;
+    if !dir_meta.is_dir() || linked(&dir_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "photos directory is not a regular directory",
+        ));
+    }
+
+    let meta_path = photos_dir.join(PHOTOS_META_FILE);
+    let mut entries = match fs::symlink_metadata(&meta_path) {
+        Ok(m) if linked(&m) || !m.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "photos-meta.json is not a regular file",
+            ));
+        }
+        Ok(_) => {
+            let raw = fs::read_to_string(&meta_path)?;
+            if raw.trim().is_empty() {
+                BTreeMap::new()
+            } else {
+                parse_photos_meta_json(&raw).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "existing photos-meta.json is invalid JSON; refusing to overwrite",
+                    )
+                })?
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => return Err(e),
+    };
+
+    let changed = match entries.get_mut(filename) {
+        Some(existing) => {
+            if existing
+                .district
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                existing.district = Some(district.to_owned());
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            entries.insert(
+                filename.to_owned(),
+                PhotoSidecarEntry {
+                    district: Some(district.to_owned()),
+                    favorite: false,
+                    extra: BTreeMap::new(),
+                },
+            );
+            true
+        }
+    };
+    if !changed {
+        return Ok(false);
+    }
+
+    let json = format_photos_meta_json(&entries);
+    static NEXT_META_TMP: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_META_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = photos_dir.join(format!(".photos-meta.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, &meta_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -703,5 +1219,98 @@ mod tests {
             })
         );
         assert_eq!(CivilTime::from_unix_secs(0), None);
+    }
+
+    #[test]
+    fn photos_meta_upserts_district_preserves_favorites_and_never_clobbers() {
+        let fixture = Fixture::new();
+        let photos_dir = fixture.0.join("Photos");
+        fs::create_dir_all(&photos_dir).unwrap();
+        let meta_path = photos_dir.join(PHOTOS_META_FILE);
+
+        // Pre-populate with a favorite photo that has no district yet and another
+        // photo that already has both a district and favorite: true.
+        fs::write(
+            &meta_path,
+            r#"{
+  "photo_001.jpg": { "district": "Ocean Beach", "favorite": true, "note": "Sunset \"vibes\"" },
+  "photo_002.jpg": { "favorite": true }
+}"#,
+        )
+        .unwrap();
+
+        // 1. Existing non-empty district + favorite: true must NEVER be overwritten.
+        assert!(!upsert_photo_district_meta(&photos_dir, "photo_001.jpg", "Vice Beach").unwrap());
+
+        // 2. Existing favorite: true with missing district gets district upserted while keeping favorite: true!
+        assert!(upsert_photo_district_meta(&photos_dir, "photo_002.jpg", "Vice Beach").unwrap());
+
+        // 3. Brand new photo gets district + favorite: false.
+        assert!(upsert_photo_district_meta(&photos_dir, "photo_003.jpg", "Café Leonida").unwrap());
+
+        // 4. Empty district does nothing.
+        assert!(!upsert_photo_district_meta(&photos_dir, "photo_004.jpg", "   ").unwrap());
+
+        let parsed = parse_photos_meta_json(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed["photo_001.jpg"].district.as_deref(), Some("Ocean Beach"));
+        assert!(parsed["photo_001.jpg"].favorite);
+        assert_eq!(
+            parsed["photo_001.jpg"].extra.get("note").map(String::as_str),
+            Some("\"Sunset \\\"vibes\\\"\"")
+        );
+        assert_eq!(parsed["photo_002.jpg"].district.as_deref(), Some("Vice Beach"));
+        assert!(parsed["photo_002.jpg"].favorite);
+        assert_eq!(parsed["photo_003.jpg"].district.as_deref(), Some("Café Leonida"));
+        assert!(!parsed["photo_003.jpg"].favorite);
+
+        // No leftover `.tmp` files remain.
+        let count = fs::read_dir(&photos_dir).unwrap().count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn live_export_tags_district_while_backfill_and_corrupt_meta_stay_safe() {
+        let fixture = Fixture::new();
+        let photos_dir = fixture.0.join("Photos");
+        let blob1 = make_test_photo_blob(SAMPLE_JPEG, Some(r#"{"uid":101,"creat":1773584736}"#));
+        let blob2 = make_test_photo_blob(SAMPLE_JPEG, Some(r#"{"uid":102,"creat":1773584737}"#));
+        let blob3 = make_test_photo_blob(SAMPLE_JPEG, Some(r#"{"uid":103,"creat":1773584738}"#));
+
+        // Backfill (`try_export_blob`) does NOT stamp active district onto historical photos.
+        set_current_photo_district("Vice Beach");
+        assert_eq!(
+            try_export_blob(&photos_dir, "GA401_101", &blob1),
+            Some(ExportOutcome::Exported)
+        );
+        assert!(!photos_dir.join(PHOTOS_META_FILE).exists());
+
+        // Live export (`try_export_blob_live`) writes photos-meta.json with active district.
+        assert_eq!(
+            try_export_blob_live(&photos_dir, "GA401_102", &blob2),
+            Some(ExportOutcome::Exported)
+        );
+        let parsed = parse_photos_meta_json(
+            &fs::read_to_string(photos_dir.join(PHOTOS_META_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed["GTA6_20260315_142537_102.jpg"].district.as_deref(),
+            Some("Vice Beach")
+        );
+        assert!(!parsed["GTA6_20260315_142537_102.jpg"].favorite);
+
+        // Corrupt photos-meta.json never blocks JPEG export and is never overwritten blindly.
+        fs::write(photos_dir.join(PHOTOS_META_FILE), "{corrupt").unwrap();
+        assert_eq!(
+            try_export_blob_live(&photos_dir, "GA401_103", &blob3),
+            Some(ExportOutcome::Exported)
+        );
+        assert!(photos_dir.join("GTA6_20260315_142538_103.jpg").is_file());
+        assert_eq!(
+            fs::read_to_string(photos_dir.join(PHOTOS_META_FILE)).unwrap(),
+            "{corrupt"
+        );
+        set_current_photo_district("");
     }
 }

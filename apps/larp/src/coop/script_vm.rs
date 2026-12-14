@@ -138,7 +138,18 @@ pub mod natives {
     pub const SET_CLOCK_TIME: u64 = 0x04D2_1127_C5AD_3A60;
     pub const GET_PREV_WEATHER_TYPE_HASH_NAME: u64 = 0x4358_CD16_B414_BD51;
     pub const GET_NEXT_WEATHER_TYPE_HASH_NAME: u64 = 0x09D5_557C_AEFD_E2C9;
+    /// Verified retail 1.0.2.1 (RVA 0x3e92010 -> 0x3e95200 -> 0x2370db0):
+    /// `[prev_hash: u32, next_hash: u32, interp: f32, p3: bool] -> void`.
     pub const SET_CURR_WEATHER_STATE: u64 = 0x5E21_92A2_05C1_C357;
+    /// Verified retail 1.0.2.1 (RVA 0x3e920d0 -> 0x3e950f0 -> 0x1cd5210 / 0x2371e60):
+    /// `[hash: u32, now: bool, persist: bool, overtime: bool, trans_sec: f32, freeze: bool, p6: bool] -> void`.
+    pub const SET_WEATHER_TYPE: u64 = 0x01F6_A4A5_A6E8_B0E5;
+    /// Verified retail 1.0.2.1 (RVA 0x3e83470 -> 0x3eb8510 -> 0x2370c10): `[] -> void`.
+    pub const CLEAR_WEATHER_TYPE_PERSIST: u64 = 0xECE1_B516_27A2_01A3;
+    /// Verified retail 1.0.2.1 (RVA 0x3e830b0 -> 0x3eb87d0 -> 0x2372030): `[] -> void`.
+    pub const CLEAR_OVERRIDE_WEATHER: u64 = 0x9001_C33C_7F5C_670E;
+    /// Verified retail 1.0.2.1 (RVA 0x3e91fc0 -> 0x3e95250 -> 0x23721a0): `[frozen: bool] -> void`.
+    pub const SET_WEATHER_TYPE_FROZEN: u64 = 0x247E_EB50_28B5_3208;
 }
 
 /// Record hashes (+0x10 inside 136-byte program type records) for async create tasks.
@@ -520,25 +531,36 @@ unsafe impl Send for ScriptVm {}
 unsafe impl Sync for ScriptVm {}
 
 static VM: OnceLock<ScriptVm> = OnceLock::new();
-static TICK_CB: OnceLock<TickCallback> = OnceLock::new();
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static COOP_TICK_CB: OnceLock<TickCallback> = OnceLock::new();
+static WORLD_TICK_CB: OnceLock<TickCallback> = OnceLock::new();
 static ELECTOR: Mutex<ThreadElector> = Mutex::new(ThreadElector::new());
 static TICKING: AtomicBool = AtomicBool::new(false);
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+static COOP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WORLD_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-pub fn install(blake3_hex: &str, base: usize, size_of_image: usize, on_tick: TickCallback) -> bool {
+fn ensure_installed(blake3_hex: &str, base: usize, size_of_image: usize) -> bool {
+    if HOOK_INSTALLED.load(Ordering::Acquire) {
+        return true;
+    }
+    let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if HOOK_INSTALLED.load(Ordering::Acquire) {
+        return true;
+    }
     if blake3_hex != RETAIL_BUILD_HASH {
-        tracing::warn!(hash = blake3_hex, "co-op vm: unsupported game build (requires retail 1.0.2.1)");
+        tracing::warn!(hash = blake3_hex, "script vm: unsupported game build (requires retail 1.0.2.1)");
         return false;
     }
     let natives = scan_natives_in_image(base, size_of_image);
     let Some(&player_ped_addr) = natives.get(&natives::PLAYER_PED_ID) else {
-        tracing::warn!("co-op vm: PLAYER_PED_ID native not found in .pdata");
+        tracing::warn!("script vm: PLAYER_PED_ID native not found in .pdata");
         return false;
     };
     if !natives.contains_key(&natives::GET_FRAME_COUNT)
         || !natives.contains_key(&natives::GET_ID_OF_THIS_THREAD)
     {
-        tracing::warn!("co-op vm: core tick natives missing");
+        tracing::warn!("script vm: core tick natives missing");
         return false;
     }
     let pin_addr = find_unique_pattern(base, size_of_image, PIN_PATTERN);
@@ -549,33 +571,67 @@ pub fn install(blake3_hex: &str, base: usize, size_of_image: usize, on_tick: Tic
         natives = natives.len(),
         pin = pin_addr.map(|a| format!("{:#x}", a - base)),
         unpin = unpin_addr.map(|a| format!("{:#x}", a - base)),
-        "co-op vm: bound retail 1.0.2.1 natives and GC helpers"
+        "script vm: bound retail 1.0.2.1 natives and GC helpers"
     );
 
     let vm = ScriptVm { base, end: base + size_of_image, natives, pin_fn, unpin_fn };
     let _ = VM.set(vm);
-    let _ = TICK_CB.set(on_tick);
 
     // SAFETY: mapped image before title threads start; exact 7-byte prologue verified.
     match unsafe { callhook::hook_entry(player_ped_addr, &PLAYER_PED_ID_PROLOGUE, player_ped_id_before) } {
         Ok(()) => {
-            ACTIVE.store(true, Ordering::Release);
-            tracing::info!(rva = format!("{:#x}", player_ped_addr - base), "co-op vm: hooked PLAYER_PED_ID");
+            HOOK_INSTALLED.store(true, Ordering::Release);
+            tracing::info!(rva = format!("{:#x}", player_ped_addr - base), "script vm: hooked PLAYER_PED_ID");
             true
         }
         Err(e) => {
-            tracing::warn!(error = %e, "co-op vm: failed to hook PLAYER_PED_ID");
+            tracing::warn!(error = %e, "script vm: failed to hook PLAYER_PED_ID");
             false
         }
     }
 }
 
+pub fn install(blake3_hex: &str, base: usize, size_of_image: usize, on_tick: TickCallback) -> bool {
+    if !ensure_installed(blake3_hex, base, size_of_image) {
+        return false;
+    }
+    let _ = COOP_TICK_CB.set(on_tick);
+    COOP_ACTIVE.store(true, Ordering::Release);
+    true
+}
+
+/// Registers the runtime World Tools tick subscriber on the shared retail
+/// `PLAYER_PED_ID` hook. Starts dormant (`WORLD_ACTIVE = false`) for zero
+/// overhead until an override is selected in F10.
+pub fn install_world_tools(
+    blake3_hex: &str,
+    base: usize,
+    size_of_image: usize,
+    on_tick: TickCallback,
+) -> bool {
+    if !ensure_installed(blake3_hex, base, size_of_image) {
+        return false;
+    }
+    let _ = WORLD_TICK_CB.set(on_tick);
+    true
+}
+
+pub fn set_world_tools_active(active: bool) {
+    WORLD_ACTIVE.store(active, Ordering::Release);
+}
+
 pub fn deactivate() {
-    ACTIVE.store(false, Ordering::Release);
+    COOP_ACTIVE.store(false, Ordering::Release);
+}
+
+pub fn deactivate_world_tools() {
+    WORLD_ACTIVE.store(false, Ordering::Release);
 }
 
 unsafe extern "C" fn player_ped_id_before(regs: *mut Regs) {
-    if !ACTIVE.load(Ordering::Acquire) {
+    let coop_on = COOP_ACTIVE.load(Ordering::Acquire);
+    let world_on = WORLD_ACTIVE.load(Ordering::Acquire);
+    if !coop_on && !world_on {
         return;
     }
     // SAFETY: `regs` is the saved register frame from `callhook::hook_entry`.
@@ -599,7 +655,7 @@ unsafe extern "C" fn player_ped_id_before(regs: *mut Regs) {
     }
     let _reset = Reset;
 
-    let (Some(vm), Some(&cb)) = (VM.get(), TICK_CB.get()) else {
+    let Some(vm) = VM.get() else {
         return;
     };
     let frame = vm.get_frame_count() as i64;
@@ -609,11 +665,23 @@ unsafe extern "C" fn player_ped_id_before(regs: *mut Regs) {
         elector.should_tick(frame, thread_id)
     };
     if should {
-        cb(vm);
+        if world_on
+            && let Some(&cb) = WORLD_TICK_CB.get()
+        {
+            cb(vm);
+        }
+        if coop_on
+            && let Some(&cb) = COOP_TICK_CB.get()
+        {
+            cb(vm);
+        }
     }
 }
 
 impl ScriptVm {
+    pub fn base(&self) -> usize {
+        self.base
+    }
     pub fn can_spawn(&self) -> bool {
         self.pin_fn.is_some()
             && self.unpin_fn.is_some()
@@ -1003,6 +1071,27 @@ impl ScriptVm {
             natives::SET_CURR_WEATHER_STATE,
             &[prev as u64, next as u64, interp, 0],
         );
+    }
+
+    /// Immediately switches to and persists `hash` via verified `SET_WEATHER_TYPE`
+    /// (`0x01F6_A4A5_A6E8_B0E5`), optionally freezing weather progression.
+    pub fn set_weather_type_now_persist(&self, hash: u32, freeze: bool) {
+        if hash == 0 {
+            return;
+        }
+        let trans_sec = 0.0f32.to_bits() as u64;
+        let _ = self.call_raw(
+            natives::SET_WEATHER_TYPE,
+            &[u64::from(hash), 1, 1, 0, trans_sec, u64::from(freeze), 0],
+        );
+    }
+
+    /// Releases any active persisted/frozen/overridden weather back to the game's
+    /// natural weather cycle.
+    pub fn clear_weather_override(&self) {
+        let _ = self.call_raw(natives::SET_WEATHER_TYPE_FROZEN, &[0]);
+        let _ = self.call_raw(natives::CLEAR_WEATHER_TYPE_PERSIST, &[]);
+        let _ = self.call_raw(natives::CLEAR_OVERRIDE_WEATHER, &[]);
     }
 }
 

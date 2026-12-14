@@ -414,6 +414,71 @@ pub(crate) unsafe fn base_type_named(base: usize, name: &str) -> Option<usize> {
     (0..FIRST_CYCLE_TYPE.min(types.count)).find(|&i| unsafe { types.kind(i) } == want)
 }
 
+/// Resolves the exact live weather-table record name hash (`[rec + 0]`) matching
+/// the first present candidate in `candidates`, preferring base types `0..17`,
+/// then exact record hashes, then cycle types whose kind hash matches.
+///
+/// # Safety
+/// `base` is the mapped retail 1.0.2.1 title image.
+pub(crate) unsafe fn resolve_weather_hash(base: usize, candidates: &[&str]) -> Option<u32> {
+    let types = unsafe { Types::now(base) }?;
+    let base_end = FIRST_CYCLE_TYPE.min(types.count);
+    for &name in candidates {
+        let want = joaat(name);
+        for i in 0..base_end {
+            if let Some(r) = types.rec(i)
+                && unsafe { get::<u32>(r) } == want
+            {
+                return Some(want);
+            }
+        }
+    }
+    for &name in candidates {
+        let want = joaat(name);
+        for i in base_end..types.count {
+            if let Some(r) = types.rec(i)
+                && unsafe { get::<u32>(r) } == want
+            {
+                return Some(want);
+            }
+        }
+    }
+    for &name in candidates {
+        let want = joaat(name);
+        for i in base_end..types.count {
+            if unsafe { types.kind(i) } == want
+                && let Some(r) = types.rec(i)
+            {
+                let rec_hash = unsafe { get::<u32>(r) };
+                if rec_hash != 0 {
+                    return Some(rec_hash);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns the dominant active weather's English display name on retail 1.0.2.1
+/// directly from the live weather globals (works even if `LARP_RAIN_FIX=0` and
+/// `LARP_WEATHER_FIX=0`).
+///
+/// # Safety
+/// `base` is the mapped retail 1.0.2.1 title image; call on the title thread.
+pub(crate) unsafe fn current_weather_name(base: usize) -> Option<&'static str> {
+    let types = unsafe { Types::now(base) }?;
+    let prev = unsafe { get::<i32>(base + PREV_TYPE_IDX) };
+    let next = unsafe { get::<i32>(base + NEXT_TYPE_IDX) };
+    let interp = unsafe { get::<f32>(base + INTERP) }.clamp(0.0, 1.0);
+    let active = if next >= 0 && (prev < 0 || interp >= 0.5) {
+        next
+    } else {
+        prev
+    };
+    let idx = usize::try_from(active).ok().filter(|&i| i < types.count)?;
+    name_of_hash(unsafe { types.kind(idx) })
+}
+
 /// The rain effect follows the wet weather, or is left to the game.
 ///
 /// # Safety

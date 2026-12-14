@@ -213,6 +213,8 @@ mod tests {
                 title: None,
                 env: None,
             }],
+            perf_loc_wanted: None,
+            perf_loc_env: None,
             menu: Menu {
                 open: true,
                 ..Menu::default()

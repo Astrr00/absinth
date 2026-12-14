@@ -131,6 +131,17 @@ export const launchFields: LaunchFieldMeta[] = [
     unit: '%',
   },
   {
+    key: 'perfOverlayLoc',
+    label: 'Overlay Location',
+    description: 'Show current district or coordinates inside the F9 performance overlay.',
+    control: 'select',
+    choices: [
+      ['off', 'Off'],
+      ['district', 'District'],
+      ['coords', 'District + Coords'],
+    ],
+  },
+  {
     key: 'hidePipelineBanner',
     label: 'Hide compilation progress',
     description: 'Hides the progress bar. Compilation continues in the background.',
@@ -439,6 +450,13 @@ export const autoCenterOptions: SegmentedOption[] = [
   { value: 'on', label: 'Stock' },
 ]
 
+// This changes how on-foot bindings are interpreted. It has no key capture.
+export const autoPadLayoutControl = {
+  key: 'autoPadLayout',
+  label: 'Automatic controller layout',
+  description: 'Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.',
+} as const
+
 export const keybindGroups: KeybindGroupMeta[] = [
   {
     title: 'Native PC Actions',
@@ -534,6 +552,7 @@ export const graphicsTabFields: string[] = [
   'panel_scale',
   'perfOverlayPos',
   'perfOverlayOpacity',
+  'perfOverlayLoc',
   'hidePipelineBanner',
 ]
 
@@ -790,6 +809,10 @@ export const icons = {
   chevronRight: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.2 3.8 10.4 8l-4.2 4.2"/></svg>`,
   edit: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.8 3.4 12.6 6.2M3.2 12.8l.7-2.9 6.6-6.6a1.1 1.1 0 0 1 1.6 0l.6.6a1.1 1.1 0 0 1 0 1.6l-6.6 6.6-2.9.7Z"/></svg>`,
   plus: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>`,
+  star: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 2.2 1.75 3.55 3.92.57-2.84 2.76.67 3.9L8 11.14 4.5 12.98l.67-3.9-2.84-2.76 3.92-.57L8 2.2Z"/></svg>`,
+  starFilled: `<svg viewBox="0 0 16 16" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 2.2 1.75 3.55 3.92.57-2.84 2.76.67 3.9L8 11.14 4.5 12.98l.67-3.9-2.84-2.76 3.92-.57L8 2.2Z"/></svg>`,
+  pin: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13.8s4.2-3.7 4.2-7a4.2 4.2 0 1 0-8.4 0c0 3.3 4.2 7 4.2 7Z"/><circle cx="8" cy="6.8" r="1.4"/></svg>`,
+  checkSquare: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.4" y="2.4" width="11.2" height="11.2" rx="2"/><path d="m5.3 8.1 1.9 1.9 3.6-3.8"/></svg>`,
 }
 
 // Mirror the title presets. Runtime eligibility also requires working DLSS and

@@ -99,6 +99,8 @@ pub struct LaunchOptions {
     pub perf_overlay: bool,
     pub perf_overlay_pos: String,
     pub perf_overlay_opacity: u8,
+    #[serde(default = "default_perf_overlay_loc")]
+    pub perf_overlay_loc: String,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
     /// Start the game as `larp.exe` (a hard link to absinth.exe) so recorders
@@ -161,6 +163,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_perf_overlay_loc() -> String {
+    "off".into()
+}
+
 fn default_coop_mode() -> String {
     "off".into()
 }
@@ -197,6 +203,7 @@ impl Default for LaunchOptions {
             perf_overlay: false,
             perf_overlay_pos: "top-left".into(),
             perf_overlay_opacity: 85,
+            perf_overlay_loc: default_perf_overlay_loc(),
             hide_pipeline_banner: false,
             auto_minimize: true,
             recording_alias: false,
@@ -283,6 +290,7 @@ pub const SUPPORTED_OVERLAY_POSITIONS: &[&str] = &[
     "bottom-left",
     "bottom-right",
 ];
+pub const SUPPORTED_OVERLAY_LOCATIONS: &[&str] = &["off", "district", "coords"];
 pub const MIN_OVERLAY_OPACITY: u8 = 25;
 pub const MAX_OVERLAY_OPACITY: u8 = 100;
 pub const SUPPORTED_COOP_MODES: &[&str] = &["off", "host", "join", "loopback"];
@@ -599,6 +607,16 @@ impl Config {
                     config.launch.perf_overlay_opacity = clamped_opacity;
                     dirty = true;
                 }
+                if !SUPPORTED_OVERLAY_LOCATIONS.contains(&config.launch.perf_overlay_loc.as_str()) {
+                    let normalized = config.launch.perf_overlay_loc.trim().to_ascii_lowercase();
+                    config.launch.perf_overlay_loc =
+                        if SUPPORTED_OVERLAY_LOCATIONS.contains(&normalized.as_str()) {
+                            normalized
+                        } else {
+                            default_perf_overlay_loc()
+                        };
+                    dirty = true;
+                }
                 if !SUPPORTED_COOP_MODES.contains(&config.launch.coop_mode.as_str()) {
                     let normalized = config.launch.coop_mode.trim().to_ascii_lowercase();
                     config.launch.coop_mode = if SUPPORTED_COOP_MODES.contains(&normalized.as_str()) {
@@ -717,6 +735,10 @@ impl Config {
             "Overlay opacity must be between 25 and 100"
         );
         ensure!(
+            SUPPORTED_OVERLAY_LOCATIONS.contains(&options.perf_overlay_loc.as_str()),
+            "Choose a supported overlay location mode"
+        );
+        ensure!(
             options.mip_bias.is_none_or(f32::is_finite),
             "Mip bias must be a finite number"
         );
@@ -829,22 +851,36 @@ pub fn data_dir(path: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub fn is_launcher_exe(path: &Path) -> bool {
-    let by_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| {
-            n.eq_ignore_ascii_case("absinth-launcher.exe")
-                || n.eq_ignore_ascii_case("vodka-launcher.exe")
-                || n.eq_ignore_ascii_case("larp-launcher.exe")
-        });
-    if by_name {
-        return true;
+/// A custom runner may have any name, including in the title directory.
+/// Check both the saved name and the file it points at before launching (#1456).
+pub fn validate_runner_target(path: &Path) -> Result<()> {
+    let resolved = path.canonicalize().ok();
+    check_runner_names(path, resolved.as_deref())
+}
+
+fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
+    const LAUNCHER: &str =
+        "That is the launcher itself (vodka-launcher.exe). Select vodka.exe instead.";
+    for candidate in std::iter::once(path).chain(resolved) {
+        if let Some(name) = candidate.file_name() {
+            ensure!(
+                !name.eq_ignore_ascii_case(GAME_EXE),
+                "Select the VODKA executable (vodka.exe)"
+            );
+            ensure!(
+                !name.eq_ignore_ascii_case("absinth-launcher.exe")
+                    && !name.eq_ignore_ascii_case("vodka-launcher.exe")
+                    && !name.eq_ignore_ascii_case("larp-launcher.exe"),
+                LAUNCHER
+            );
+        }
     }
-    if let (Ok(given), Ok(current)) = (path.canonicalize(), std::env::current_exe().and_then(|p| p.canonicalize())) {
-        return given == current;
+    if let Some(given) = resolved
+        && let Ok(current) = env::current_exe().and_then(|p| p.canonicalize())
+    {
+        ensure!(given != current, LAUNCHER);
     }
-    false
+    Ok(())
 }
 
 pub fn validate_path(key: &str, path: &Path) -> Result<()> {
@@ -863,10 +899,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
                 "Select the VODKA executable (vodka.exe)"
             );
-            ensure!(
-                !is_launcher_exe(path),
-                "That is the launcher itself (vodka-launcher.exe). Select vodka.exe instead."
-            );
+            validate_runner_target(path)?;
         }
         "dataDir" => {
             data_dir(path)?;
@@ -932,6 +965,18 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_check_uses_both_selected_and_resolved_names() {
+        let alias = Path::new("custom-runner.exe");
+        let game = Path::new(GAME_EXE);
+        let launcher = Path::new("VODKA-Launcher.exe");
+        assert!(check_runner_names(alias, Some(game)).is_err());
+        assert!(check_runner_names(game, Some(alias)).is_err());
+        assert!(check_runner_names(alias, Some(launcher)).is_err());
+        assert!(check_runner_names(launcher, None).is_err());
+        assert!(check_runner_names(alias, Some(Path::new("vodka.exe"))).is_ok());
+    }
 
     #[test]
     fn playstation_input_migrates_the_checkbox_and_round_trips_one_choice() {
@@ -1576,5 +1621,43 @@ mod tests {
         let mut bad_name = config.clone();
         bad_name.launch.coop_name = "x".repeat(25);
         assert!(bad_name.validate().is_err());
+    }
+
+    #[test]
+    fn perf_overlay_loc_defaults_without_rewriting_validates_and_normalizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        let legacy = r#"{"launch":{"console":"series-x"}}"#;
+        fs::write(&path, legacy).unwrap();
+
+        let mut config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.launch.perf_overlay_loc, "off");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            legacy,
+            "loading a legacy config without perfOverlayLoc must not rewrite the file"
+        );
+
+        for loc in SUPPORTED_OVERLAY_LOCATIONS {
+            config.launch.perf_overlay_loc = (*loc).into();
+            config.validate().unwrap();
+        }
+        config.launch.perf_overlay_loc = "coords".into();
+        config.save(dir.path()).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["launch"]["perfOverlayLoc"], "coords");
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+
+        let mut invalid = config.clone();
+        invalid.launch.perf_overlay_loc = "compass".into();
+        assert!(invalid.validate().is_err());
+
+        fs::write(&path, r#"{"launch":{"perfOverlayLoc":"  DISTRICT  "}}"#).unwrap();
+        let normalized = Config::load(dir.path()).unwrap();
+        assert_eq!(normalized.launch.perf_overlay_loc, "district");
+
+        fs::write(&path, r#"{"launch":{"perfOverlayLoc":"invalid"}}"#).unwrap();
+        let fallback = Config::load(dir.path()).unwrap();
+        assert_eq!(fallback.launch.perf_overlay_loc, "off");
     }
 }

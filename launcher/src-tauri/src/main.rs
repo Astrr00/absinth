@@ -3,6 +3,7 @@
 mod achievements;
 mod bindings;
 mod config;
+mod config_backup;
 mod coop_net;
 mod cpu;
 mod graphics_profiles;
@@ -26,7 +27,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -41,9 +42,28 @@ use tauri::{AppHandle, Manager, State, WindowEvent, async_runtime};
 struct Launcher {
     base: PathBuf,
     operations: Arc<Mutex<()>>,
+    pc_checks: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<bool>>,
     runner: process::Runner,
     auto_play: Arc<AtomicBool>,
+}
+
+impl Launcher {
+    #[cfg(test)]
+    fn new(base: PathBuf) -> Self {
+        Self::with_auto_play(base, false)
+    }
+
+    fn with_auto_play(base: PathBuf, auto_play: bool) -> Self {
+        Self {
+            base,
+            operations: Arc::default(),
+            pc_checks: Arc::default(),
+            settings_io: Arc::default(),
+            runner: process::Runner::default(),
+            auto_play: Arc::new(AtomicBool::new(auto_play)),
+        }
+    }
 }
 
 type Reply<T> = std::result::Result<T, String>;
@@ -77,9 +97,30 @@ where
 }
 
 #[tauri::command]
-fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
+async fn bootstrap(state: State<'_, Launcher>) -> Reply<Bootstrap> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || load_bootstrap(&state))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn load_bootstrap(state: &Launcher) -> Reply<Bootstrap> {
+    load_when_available(state, || {})
+}
+
+fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootstrap> {
+    // A reload during an update must not persist migrations. If the update
+    // fails, resume bootstrap after rollback instead of leaving an unwired UI.
+    let _settings = match settings_write(&state.settings_io) {
+        Ok(guard) => guard,
+        Err(_) => {
+            waiting();
+            let _operation = state.operations.lock().unwrap();
+            settings_write(&state.settings_io)?
+        }
+    };
     let (config, notice) = startup_config(&state.base);
-    Bootstrap {
+    Ok(Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
         system_language: config::system_language(),
         config,
@@ -89,7 +130,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         definitions: settings::definitions(),
         notice,
         auto_play: state.auto_play.swap(false, Ordering::SeqCst),
-    }
+    })
 }
 
 /// The saved config, or the first-run defaults and the reason when it does not load.
@@ -208,7 +249,7 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
 // The mutex serializes saves. A transition to frozen waits for the last
 // writer, then releases the mutex so a late IPC cannot block the UI thread
 // (including CloseRequested) during a download.
-fn settings_write(io: &Mutex<bool>) -> Reply<std::sync::MutexGuard<'_, bool>> {
+fn settings_write(io: &Mutex<bool>) -> Reply<MutexGuard<'_, bool>> {
     let frozen = io.lock().unwrap();
     if *frozen {
         return Err("An update is in progress".into());
@@ -216,32 +257,140 @@ fn settings_write(io: &Mutex<bool>) -> Reply<std::sync::MutexGuard<'_, bool>> {
     Ok(frozen)
 }
 
-fn freeze_for_update<T>(io: &Mutex<bool>, update: impl FnOnce() -> Result<T>) -> Result<T> {
-    *io.lock().unwrap() = true;
+// Adapted from pLexiiCoGrapher's skuza-oss/vodka#1394. Always take operations
+// first. While it is held, no update can freeze the launcher, so operations
+// that don't touch settings can release the second guard immediately.
+fn begin_operation<'a>(
+    state: &'a Launcher,
+    busy: &str,
+) -> Reply<(MutexGuard<'a, ()>, MutexGuard<'a, bool>)> {
+    let operation = state.operations.try_lock().map_err(|_| busy.to_owned())?;
+    let settings = settings_write(&state.settings_io)?;
+    Ok((operation, settings))
+}
+
+fn freeze_for_update<T>(state: &Launcher, update: impl FnOnce() -> Result<T>) -> Result<T> {
+    let (_operation, mut frozen) =
+        begin_operation(state, "Another installation or update is already in progress")
+            .map_err(anyhow::Error::msg)?;
+    ensure!(!state.runner.busy(), "Stop VODKA before installing an update");
+    // A PC probe may be waiting on the NVIDIA driver. Never freeze editing
+    // behind it. New probes must pass the settings gate after taking this lock.
+    let checks = state.pc_checks.try_lock()
+        .map_err(|_| anyhow::anyhow!("Checking your PC…"))?;
+    *frozen = true;
+    drop(checks);
+    drop(frozen);
     let result = update();
     // On success the replacement process owns settings from now on.
     if result.is_err() {
-        *io.lock().unwrap() = false;
+        *state.settings_io.lock().unwrap() = false;
     }
     result
 }
 
 #[test]
-fn updater_drains_saves_rejects_late_writes_and_reopens_only_on_failure() {
-    let io = Mutex::new(false);
-    let writer = settings_write(&io).unwrap();
-    std::thread::scope(|scope| {
-        let child = scope.spawn(|| freeze_for_update(&io, || -> Result<()> {
-            assert!(settings_write(&io).is_err());
-            anyhow::bail!("simulated update failure")
+fn updater_rejects_a_busy_pc_probe_without_freezing_settings() {
+    let state = Launcher::new(PathBuf::new());
+    guarded_pc_checks(&state, || {
+        let update = freeze_for_update(&state, || -> Result<()> { panic!("overlapped probe") });
+        assert_eq!(update.unwrap_err().to_string(), "Checking your PC…");
+        assert!(settings_write(&state.settings_io).is_ok());
+    }).unwrap();
+    freeze_for_update(&state, || Ok(())).unwrap();
+}
+
+#[test]
+fn updater_webview_reload_can_bootstrap_after_a_failed_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = Launcher::new(temp.path().to_owned());
+    let replacement = state.clone();
+    let mut reloaded = None;
+    let failure = freeze_for_update(&state, || -> Result<()> {
+        let (notify, pending) = std::sync::mpsc::channel();
+        reloaded = Some(std::thread::spawn(move || {
+            load_when_available(&replacement, || notify.send(()).unwrap())
         }));
+        pending.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        anyhow::bail!("failed to restart")
+    });
+    assert_eq!(failure.unwrap_err().to_string(), "failed to restart");
+    let boot = reloaded.unwrap().join().unwrap().unwrap();
+    assert_eq!(boot.config_path, state.base.join("launcher-config.json"));
+}
+
+#[test]
+fn updater_drains_saves_rejects_late_writes_and_reopens_only_on_failure() {
+    let state = Launcher::new(PathBuf::new());
+    let writer = settings_write(&state.settings_io).unwrap();
+    std::thread::scope(|scope| {
+        let child = scope.spawn(|| {
+            freeze_for_update(&state, || -> Result<()> {
+                assert!(state.operations.try_lock().is_err());
+                assert!(*state.settings_io.try_lock().unwrap());
+                assert!(settings_write(&state.settings_io).is_err());
+                anyhow::bail!("simulated update failure")
+            })
+        });
         assert!(!child.is_finished());
         drop(writer);
-        assert!(child.join().unwrap().is_err());
+        assert_eq!(
+            child.join().unwrap().unwrap_err().to_string(),
+            "simulated update failure"
+        );
     });
-    assert!(settings_write(&io).is_ok());
-    freeze_for_update(&io, || Ok(())).unwrap();
-    assert!(settings_write(&io).is_err());
+    assert!(settings_write(&state.settings_io).is_ok());
+    assert!(change_mod(&state, || Ok(())).is_ok());
+    guarded_pc_checks(&state, || {
+        assert!(state.operations.try_lock().is_ok());
+        assert!(state.settings_io.try_lock().is_ok());
+    })
+    .unwrap();
+    freeze_for_update(&state, || Ok(())).unwrap();
+    assert!(settings_write(&state.settings_io).is_err());
+}
+
+#[test]
+fn updater_success_rejects_late_operations_and_cannot_be_thawed_by_a_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = Launcher::new(temp.path().to_owned());
+    let path = state.base.join("launcher-config.json");
+    let original = br#"{"language":"obsolete"}"#;
+    fs::write(&path, original).unwrap();
+
+    freeze_for_update(&state, || Ok(())).unwrap();
+    let frozen = "An update is in progress";
+    let retry = freeze_for_update(&state, || -> Result<()> { panic!("ran a second update") });
+    assert_eq!(retry.unwrap_err().to_string(), frozen);
+    assert_eq!(load_bootstrap(&state).err().as_deref(), Some(frozen));
+    assert_eq!(fs::read(path).unwrap().as_slice(), original);
+    let change = change_mod(&state, || -> Result<()> { panic!("changed mods") });
+    assert_eq!(change.unwrap_err(), frozen);
+    assert_eq!(guarded_pc_checks(&state, || ()).unwrap_err(), frozen);
+    let install = runtime_operation(&state, &state.base.join("vodka.exe"), |_| panic!("installed"));
+    assert_eq!(install.err().unwrap().to_string(), frozen);
+    assert!(*state.settings_io.try_lock().unwrap());
+    assert!(state.operations.try_lock().is_ok());
+}
+
+#[test]
+fn updater_runtime_install_keeps_operations_exclusive_and_settings_available() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = Launcher::new(temp.path().to_owned());
+    let exe = state.base.join("vodka.exe");
+    fs::write(&exe, b"fixture").unwrap();
+    runtime_operation(&state, &exe, |_| {
+        assert!(!*state.settings_io.try_lock().unwrap());
+        assert!(state.operations.try_lock().is_err());
+        let update = freeze_for_update(&state, || -> Result<()> { panic!("overlapped install") });
+        assert_eq!(
+            update.unwrap_err().to_string(),
+            "Another installation or update is already in progress"
+        );
+        Ok(())
+    })
+    .unwrap();
+    freeze_for_update(&state, || Ok(())).unwrap();
 }
 
 #[tauri::command]
@@ -312,9 +461,10 @@ fn load_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
     game_dir: PathBuf,
+    data_dir: PathBuf,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = state.settings_io.lock().unwrap();
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
+    let target = bindings::resolve_path(&bindings_path, &game_dir, &data_dir, &state.base);
     reply(bindings::load(&target))
 }
 
@@ -323,11 +473,15 @@ fn save_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
     game_dir: PathBuf,
+    data_dir: PathBuf,
+    expected: bindings::Source,
     bindings: bindings::Bindings,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = settings_write(&state.settings_io)?;
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::save(&target, bindings))
+    reply(bindings::write_resolved(
+        &bindings_path, &game_dir, &data_dir, &state.base, Some(&expected),
+        |path| bindings::edit(path, &expected, Some(bindings.clone())),
+    ))
 }
 
 #[tauri::command]
@@ -335,10 +489,14 @@ fn reset_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
     game_dir: PathBuf,
+    data_dir: PathBuf,
+    expected: bindings::Source,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = settings_write(&state.settings_io)?;
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::reset(&target))
+    reply(bindings::write_resolved(
+        &bindings_path, &game_dir, &data_dir, &state.base, Some(&expected),
+        |path| bindings::edit(path, &expected, None),
+    ))
 }
 
 #[tauri::command]
@@ -349,16 +507,13 @@ fn start_process(
     kind: process::Kind,
     changes: Values,
 ) -> Reply<()> {
-    let _operation = state
-        .operations
-        .try_lock()
-        .map_err(|_| "Runtime installation is in progress".to_owned())?;
-    let _settings = state.settings_io.lock().unwrap();
+    let (_operation, _settings) = begin_operation(&state, "Runtime installation is in progress")?;
     reply(state.runner.start(app, &state.base, config, kind, changes))
 }
 
 #[tauri::command]
 fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
+    let _settings = settings_write(&state.settings_io)?;
     reply(state.runner.stop())
 }
 
@@ -377,10 +532,9 @@ fn runtime_operation(
     exe: &Path,
     action: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Vec<runtimes::Status>> {
-    let _operation = state
-        .operations
-        .try_lock()
-        .map_err(|_| anyhow::anyhow!("An installation is already in progress"))?;
+    let (_operation, settings) = begin_operation(state, "An installation is already in progress")
+        .map_err(anyhow::Error::msg)?;
+    drop(settings);
     ensure!(
         !state.runner.busy(),
         "Stop the current LARP operation before installing runtimes"
@@ -448,19 +602,9 @@ async fn install_update(
 ) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        reply((|| {
-            let _operation = state
-                .operations
-                .try_lock()
-                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
-            ensure!(
-                !state.runner.busy(),
-                "Stop VODKA before installing an update"
-            );
-            freeze_for_update(&state.settings_io, || {
-                updater::install_and_restart(&app, &state.base, &larp_exe, version.as_deref())
-            })
-        })())
+        reply(freeze_for_update(&state, || {
+            updater::install_and_restart(&app, &state.base, &larp_exe, version.as_deref())
+        }))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -480,21 +624,39 @@ fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
     process::runtime_dir(&config.paths.larp_exe).unwrap_or_else(|_| state.base.clone())
 }
 
+// The NVIDIA check runs the nvprofile command, which can save driver settings.
+// This automatic startup task must not reserve Play's operation lock.
+fn guarded_pc_checks<T>(state: &Launcher, check: impl FnOnce() -> T) -> Reply<T> {
+    let _checks = state.pc_checks.lock().unwrap();
+    drop(settings_write(&state.settings_io)?);
+    Ok(check())
+}
+
 #[tauri::command]
 async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, texture: String) -> Reply<Vec<pcsetup::Check>> {
-    let root = runtime_root(&state, &config);
-    async_runtime::spawn_blocking(move || pcsetup::run_checks(&config, &root, &console, &texture))
-        .await
-        .map_err(|error| error.to_string())
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        guarded_pc_checks(&state, || {
+            let root = runtime_root(&state, &config);
+            pcsetup::run_checks(&config, &root, &console, &texture)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply<String> {
-    let root = runtime_root(&state, &config);
-    let result = async_runtime::spawn_blocking(move || pcsetup::apply(&id, &config, &root))
-        .await
-        .map_err(|error| error.to_string())?;
-    reply(result)
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, settings) =
+            begin_operation(&state, "Another launcher operation is in progress")?;
+        drop(settings);
+        let root = runtime_root(&state, &config);
+        reply(pcsetup::apply(&id, &config, &root))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -504,12 +666,8 @@ fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSou
 
 #[tauri::command]
 fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
-    // Match start_process's lock order and hold both locks through the swap.
-    let _operation = state
-        .operations
-        .try_lock()
-        .map_err(|_| "Another launcher operation is in progress".to_owned())?;
-    let _settings = state.settings_io.lock().unwrap();
+    let (_operation, _settings) =
+        begin_operation(&state, "Another launcher operation is in progress")?;
     if state.runner.busy() {
         return Err("Stop the current operation before importing saves.".into());
     }
@@ -619,8 +777,8 @@ fn list_mods(config: Config) -> mods::ModList {
 
 // Serialize changes with Play, shader preparation, save imports and updates.
 fn change_mod<T>(state: &Launcher, change: impl FnOnce() -> Result<T>) -> Reply<T> {
-    let _operation = state.operations.try_lock()
-        .map_err(|_| "Another launcher operation is in progress".to_owned())?;
+    let (_operation, _settings) =
+        begin_operation(state, "Another launcher operation is in progress")?;
     if state.runner.busy() {
         return Err("Stop the current operation before changing mods.".into());
     }
@@ -648,11 +806,12 @@ fn toggle_vise_item(state: State<'_, Launcher>, config: Config, kind: String, na
 }
 
 #[tauri::command]
-fn open_mods_folder(config: Config, kind: String) -> Reply<()> {
-    reply((|| {
-        let dir = mods::open_target(&config, &kind)?;
-        open_directory(&dir)
-    })())
+fn open_mods_folder(state: State<'_, Launcher>, config: Config, kind: String) -> Reply<()> {
+    let dir = {
+        let _settings = settings_write(&state.settings_io)?;
+        reply(mods::open_target(&config, &kind))? // May create the folder.
+    };
+    reply(open_directory(&dir))
 }
 
 fn open_directory(path: &Path) -> Result<()> {
@@ -670,7 +829,11 @@ fn open_directory(path: &Path) -> Result<()> {
 #[tauri::command]
 fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     let logs = state.base.join("logs");
-    reply(fs::create_dir_all(&logs).context("Creating the logs folder").and_then(|_| open_directory(&logs)))
+    if !logs.is_dir() {
+        let _settings = settings_write(&state.settings_io)?;
+        reply(fs::create_dir_all(&logs).context("Creating the logs folder"))?;
+    }
+    reply(open_directory(&logs))
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -756,6 +919,89 @@ fn delete_photo(
         &config.paths.data_dir,
         &state.base,
         &file_name,
+    ))
+}
+
+#[tauri::command]
+fn delete_photos(
+    state: State<'_, Launcher>,
+    config: Config,
+    file_names: Vec<String>,
+) -> Reply<photos::PhotosPayload> {
+    reply(photos::delete_photos(
+        &config.paths.data_dir,
+        &state.base,
+        &file_names,
+    ))
+}
+
+#[tauri::command]
+fn toggle_photo_favorite(
+    state: State<'_, Launcher>,
+    config: Config,
+    file_name: String,
+) -> Reply<photos::PhotosPayload> {
+    reply(photos::toggle_favorite(
+        &config.paths.data_dir,
+        &state.base,
+        &file_name,
+    ))
+}
+
+#[tauri::command]
+async fn export_photos_zip(
+    state: State<'_, Launcher>,
+    config: Config,
+    file_names: Vec<String>,
+    destination: PathBuf,
+) -> Reply<usize> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        reply(photos::export_zip(
+            &config.paths.data_dir,
+            &base,
+            &file_names,
+            &destination,
+        ))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn export_config_bundle(
+    state: State<'_, Launcher>,
+    config: Config,
+    include_paths: bool,
+    destination: PathBuf,
+) -> Reply<config_backup::ConfigBackupSummary> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config_backup::export_config_bundle(
+        &state.base,
+        &config,
+        include_paths,
+        &destination,
+    ))
+}
+
+#[tauri::command]
+fn import_config_bundle(
+    state: State<'_, Launcher>,
+    config: Config,
+    source: PathBuf,
+) -> Reply<config_backup::ConfigRestoreResult> {
+    let _operation = state
+        .operations
+        .try_lock()
+        .map_err(|_| "Another launcher operation is in progress".to_owned())?;
+    let _settings = settings_write(&state.settings_io)?;
+    if state.runner.busy() || vram_check::is_game_process_running() {
+        return Err("Close Absinth before restoring settings.".into());
+    }
+    reply(config_backup::import_config_bundle(
+        &state.base,
+        &config,
+        &source,
     ))
 }
 
@@ -961,13 +1207,7 @@ fn main() {
             // Read before the window exists, so a maximized window never flashes at its normal size (#1150).
             let maximized = config::saved_maximized(&base);
             let auto_play = has_play_flag(std::env::args_os());
-            app.manage(Launcher {
-                base,
-                operations: Arc::default(),
-                settings_io: Arc::default(),
-                runner: process::Runner::default(),
-                auto_play: Arc::new(AtomicBool::new(auto_play)),
-            });
+            app.manage(Launcher::with_auto_play(base, auto_play));
             let window = &app.config().app.windows[0];
             let result = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .data_directory(webview_data)
@@ -1027,6 +1267,11 @@ fn main() {
             read_photo,
             copy_photo,
             delete_photo,
+            delete_photos,
+            toggle_photo_favorite,
+            export_photos_zip,
+            export_config_bundle,
+            import_config_bundle,
             session_history_list,
             session_history_clear,
             graphics_profiles_list,

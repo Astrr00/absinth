@@ -1,16 +1,20 @@
 use std::{
+    collections::HashSet,
     fs::{self, File},
-    io::Read,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
     time::SystemTime,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
+use serde_json::{Map, Value};
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-use crate::{save_import, save_profiles};
+use crate::{config, save_import, save_profiles, settings};
 
 const MAX_HEADER_BYTES: u64 = 1024 * 1024;
+pub const META_FILE_NAME: &str = "photos-meta.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +25,8 @@ pub struct PhotoItem {
     pub height: Option<u32>,
     pub modified_at: u64,
     pub created_at: Option<u64>,
+    pub district: Option<String>,
+    pub favorite: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -251,6 +257,84 @@ fn read_photo_dimensions(path: &Path) -> Option<(u32, u32)> {
     parse_dimensions(&buf)
 }
 
+fn meta_file_path(folder: &Path) -> PathBuf {
+    folder.join(META_FILE_NAME)
+}
+
+/// Reads `<photos_dir>/photos-meta.json`, gracefully returning an empty map if missing,
+/// unreadable, symlinked, or corrupt JSON.
+fn load_meta_map(folder: &Path) -> Map<String, Value> {
+    let path = meta_file_path(folder);
+    let Ok(Some(meta)) = ensure_not_linked_if_exists(&path) else {
+        return Map::new();
+    };
+    if !meta.is_file() {
+        return Map::new();
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return Map::new();
+    };
+    let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    match serde_json::from_slice::<Value>(stripped) {
+        Ok(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
+}
+
+fn save_meta_map(folder: &Path, map: &Map<String, Value>) -> Result<()> {
+    let path = meta_file_path(folder);
+    if let Some(meta) = ensure_not_linked_if_exists(&path)? {
+        ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    }
+    let mut bytes = serde_json::to_vec_pretty(&Value::Object(map.clone()))?;
+    bytes.push(b'\n');
+    settings::atomic_write(&path, &bytes)
+}
+
+fn extract_meta_fields(map: &Map<String, Value>, file_name: &str) -> (Option<String>, bool) {
+    let Some(entry) = map.get(file_name).and_then(Value::as_object) else {
+        return (None, false);
+    };
+    let district = entry
+        .get("district")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let favorite = entry
+        .get("favorite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    (district, favorite)
+}
+
+fn cleanup_meta_entries(folder: &Path, removed_files: &[String]) -> Result<()> {
+    let path = meta_file_path(folder);
+    let Some(meta) = ensure_not_linked_if_exists(&path)? else {
+        return Ok(());
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return Ok(());
+    };
+    let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let Ok(Value::Object(mut map)) = serde_json::from_slice::<Value>(stripped) else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for name in removed_files {
+        if map.remove(name).is_some() {
+            changed = true;
+        }
+    }
+    if changed {
+        save_meta_map(folder, &map)?;
+    }
+    Ok(())
+}
+
 pub fn list(data_dir: &Path, fallback_base: &Path) -> Result<PhotosPayload> {
     let folder = resolve_photos_folder(data_dir, fallback_base)?;
     if let Some(parent) = folder.parent()
@@ -264,6 +348,7 @@ pub fn list(data_dir: &Path, fallback_base: &Path) -> Result<PhotosPayload> {
         });
     }
 
+    let meta_map = load_meta_map(&folder);
     let mut photos = Vec::new();
     for entry in fs::read_dir(&folder).with_context(|| format!("Reading {}", folder.display()))? {
         let entry = entry?;
@@ -283,6 +368,7 @@ pub fn list(data_dir: &Path, fallback_base: &Path) -> Result<PhotosPayload> {
         };
         let modified_at = unix_secs(meta.modified()).unwrap_or(0);
         let created_at = unix_secs(meta.created());
+        let (district, favorite) = extract_meta_fields(&meta_map, &file_name);
         photos.push(PhotoItem {
             file_name,
             size_bytes: meta.len(),
@@ -290,6 +376,8 @@ pub fn list(data_dir: &Path, fallback_base: &Path) -> Result<PhotosPayload> {
             height,
             modified_at,
             created_at,
+            district,
+            favorite,
         });
     }
     photos.sort_by(|a, b| {
@@ -305,10 +393,135 @@ pub fn read(data_dir: &Path, fallback_base: &Path, file_name: &str) -> Result<Ve
     fs::read(&path).with_context(|| format!("Reading {}", path.display()))
 }
 
-pub fn delete(data_dir: &Path, fallback_base: &Path, file_name: &str) -> Result<PhotosPayload> {
-    let path = resolve_photo_file(data_dir, fallback_base, file_name)?;
-    fs::remove_file(&path).with_context(|| format!("Deleting {}", path.display()))?;
+pub fn toggle_favorite(
+    data_dir: &Path,
+    fallback_base: &Path,
+    file_name: &str,
+) -> Result<PhotosPayload> {
+    let _ = resolve_photo_file(data_dir, fallback_base, file_name)?;
+    let folder = resolve_photos_folder(data_dir, fallback_base)?;
+    let mut map = load_meta_map(&folder);
+    let entry_val = map
+        .entry(file_name.to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry_val.is_object() {
+        *entry_val = Value::Object(Map::new());
+    }
+    if let Some(obj) = entry_val.as_object_mut() {
+        let current = obj
+            .get("favorite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        obj.insert("favorite".into(), Value::Bool(!current));
+    }
+    save_meta_map(&folder, &map)?;
     list(data_dir, fallback_base)
+}
+
+pub fn delete(data_dir: &Path, fallback_base: &Path, file_name: &str) -> Result<PhotosPayload> {
+    delete_photos(data_dir, fallback_base, &[file_name.to_owned()])
+}
+
+pub fn delete_photos(
+    data_dir: &Path,
+    fallback_base: &Path,
+    file_names: &[String],
+) -> Result<PhotosPayload> {
+    ensure!(!file_names.is_empty(), "No photos selected");
+    let folder = resolve_photos_folder(data_dir, fallback_base)?;
+    let mut seen = HashSet::new();
+    let mut targets = Vec::with_capacity(file_names.len());
+    for name in file_names {
+        let valid = validate_photo_file_name(name)?;
+        if seen.insert(valid.to_owned()) {
+            let path = resolve_photo_file(data_dir, fallback_base, valid)?;
+            targets.push((valid.to_owned(), path));
+        }
+    }
+    let mut removed = Vec::with_capacity(targets.len());
+    for (name, path) in targets {
+        fs::remove_file(&path).with_context(|| format!("Deleting {}", path.display()))?;
+        removed.push(name);
+    }
+    let _ = cleanup_meta_entries(&folder, &removed);
+    list(data_dir, fallback_base)
+}
+
+pub fn export_zip(
+    data_dir: &Path,
+    fallback_base: &Path,
+    file_names: &[String],
+    destination: &Path,
+) -> Result<usize> {
+    ensure!(!file_names.is_empty(), "Select at least one photo to export");
+    config::absolute(destination)?;
+    ensure!(
+        destination
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")),
+        "Export destination must be a .zip file"
+    );
+    ensure!(
+        !config::is_in_source_tree(destination),
+        "Choose a destination outside the LARP source tree"
+    );
+    let parent = destination
+        .parent()
+        .context("Export destination must have a parent folder")?;
+    config::writable_dir(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(parent) {
+        ensure!(
+            !save_import::linked(&meta),
+            "Refusing to write into a symlink or reparse point folder"
+        );
+    }
+    match fs::symlink_metadata(destination) {
+        Ok(meta) => {
+            ensure!(
+                !save_import::linked(&meta),
+                "Refusing to overwrite a symlink or reparse point"
+            );
+            ensure!(
+                !meta.is_dir(),
+                "Export destination {} is a directory",
+                destination.display()
+            );
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("Checking {}", destination.display())),
+    }
+
+    let mut seen = HashSet::new();
+    let mut sources = Vec::with_capacity(file_names.len());
+    for name in file_names {
+        let valid = validate_photo_file_name(name)?;
+        if seen.insert(valid.to_owned()) {
+            let path = resolve_photo_file(data_dir, fallback_base, valid)?;
+            sources.push((valid.to_owned(), path));
+        }
+    }
+
+    fs::create_dir_all(parent).with_context(|| format!("Creating {}", parent.display()))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = ZipWriter::new(temp.as_file_mut());
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, path) in &sources {
+            writer
+                .start_file(name, options)
+                .with_context(|| format!("Adding {name} to ZIP"))?;
+            let mut src =
+                File::open(path).with_context(|| format!("Reading {}", path.display()))?;
+            io::copy(&mut src, &mut writer)
+                .with_context(|| format!("Writing {name} to ZIP"))?;
+        }
+        writer.finish().context("Finalizing ZIP archive")?;
+    }
+    temp.as_file().sync_all()?;
+    temp.persist(destination)
+        .with_context(|| format!("Saving {}", destination.display()))?;
+    Ok(sources.len())
 }
 
 pub fn copy_to_clipboard(data_dir: &Path, fallback_base: &Path, file_name: &str) -> Result<()> {
@@ -620,5 +833,183 @@ mod tests {
             assert!(read(&data_dir, temp.path(), "linked.jpg").is_err());
             assert!(delete(&data_dir, temp.path(), "linked.jpg").is_err());
         }
+    }
+
+    #[test]
+    fn sidecar_metadata_reads_toggles_favorite_preserves_district_and_unknown_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let photos_dir = data_dir.join(save_import::TITLE).join("Photos");
+        fs::create_dir_all(&photos_dir).unwrap();
+
+        fs::write(photos_dir.join("photo_001.jpg"), minimal_jpeg(1920, 1080, 0xC0)).unwrap();
+        fs::write(photos_dir.join("photo_002.jpg"), minimal_jpeg(2560, 1440, 0xC0)).unwrap();
+
+        // Corrupt sidecar is gracefully ignored on list().
+        fs::write(photos_dir.join(META_FILE_NAME), b"{not valid json").unwrap();
+        let listed_corrupt = list(&data_dir, temp.path()).unwrap();
+        assert_eq!(listed_corrupt.photos.len(), 2);
+        assert!(listed_corrupt.photos.iter().all(|p| p.district.is_none() && !p.favorite));
+
+        // Valid sidecar with district, favorite, unknown fields, and an extra entry.
+        fs::write(
+            photos_dir.join(META_FILE_NAME),
+            r#"{
+                "photo_001.jpg": { "district": "Vice Beach", "favorite": false, "camera": "phone" },
+                "photo_002.jpg": { "district": "   ", "favorite": true },
+                "other_entry.jpg": { "district": "Downtown", "favorite": true }
+            }"#,
+        )
+        .unwrap();
+
+        let listed = list(&data_dir, temp.path()).unwrap();
+        let p1 = listed.photos.iter().find(|p| p.file_name == "photo_001.jpg").unwrap();
+        assert_eq!(p1.district.as_deref(), Some("Vice Beach"));
+        assert!(!p1.favorite);
+        let p2 = listed.photos.iter().find(|p| p.file_name == "photo_002.jpg").unwrap();
+        assert_eq!(p2.district, None);
+        assert!(p2.favorite);
+
+        // Toggle favorite ON -> preserves district, unknown field "camera", and other entries.
+        let toggled = toggle_favorite(&data_dir, temp.path(), "photo_001.jpg").unwrap();
+        let p1_fav = toggled.photos.iter().find(|p| p.file_name == "photo_001.jpg").unwrap();
+        assert!(p1_fav.favorite);
+        assert_eq!(p1_fav.district.as_deref(), Some("Vice Beach"));
+
+        let raw: Value =
+            serde_json::from_slice(&fs::read(photos_dir.join(META_FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(raw["photo_001.jpg"]["favorite"], Value::Bool(true));
+        assert_eq!(raw["photo_001.jpg"]["district"], Value::String("Vice Beach".into()));
+        assert_eq!(raw["photo_001.jpg"]["camera"], Value::String("phone".into()));
+        assert_eq!(raw["other_entry.jpg"]["district"], Value::String("Downtown".into()));
+
+        // Toggle favorite OFF again.
+        let toggled_off = toggle_favorite(&data_dir, temp.path(), "photo_001.jpg").unwrap();
+        let p1_unfav = toggled_off
+            .photos
+            .iter()
+            .find(|p| p.file_name == "photo_001.jpg")
+            .unwrap();
+        assert!(!p1_unfav.favorite);
+        assert_eq!(p1_unfav.district.as_deref(), Some("Vice Beach"));
+
+        // Reject path traversal on toggle_favorite.
+        assert!(toggle_favorite(&data_dir, temp.path(), "../photo_001.jpg").is_err());
+    }
+
+    #[test]
+    fn export_zip_round_trips_losslessly_and_rejects_traversal() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let photos_dir = data_dir.join(save_import::TITLE).join("Photos");
+        fs::create_dir_all(&photos_dir).unwrap();
+
+        let jpg1 = minimal_jpeg(3440, 1440, 0xC0);
+        let png2 = minimal_png(1920, 1080);
+        fs::write(photos_dir.join("beach.jpg"), &jpg1).unwrap();
+        fs::write(photos_dir.join("sunset.png"), &png2).unwrap();
+
+        let zip_path = temp.path().join("absinth-photos.zip");
+        // Duplicate names in input are deduplicated cleanly.
+        let count = export_zip(
+            &data_dir,
+            temp.path(),
+            &[
+                "beach.jpg".into(),
+                "sunset.png".into(),
+                "beach.jpg".into(),
+            ],
+            &zip_path,
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        assert!(zip_path.is_file());
+
+        // Read back ZIP archive and verify stored compression and byte-for-byte integrity.
+        let mut archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        assert_eq!(archive.len(), 2);
+
+        let mut e1 = archive.by_name("beach.jpg").unwrap();
+        assert_eq!(e1.compression(), CompressionMethod::Stored);
+        let mut out1 = Vec::new();
+        e1.read_to_end(&mut out1).unwrap();
+        assert_eq!(out1, jpg1);
+        drop(e1);
+
+        let mut e2 = archive.by_name("sunset.png").unwrap();
+        assert_eq!(e2.compression(), CompressionMethod::Stored);
+        let mut out2 = Vec::new();
+        e2.read_to_end(&mut out2).unwrap();
+        assert_eq!(out2, png2);
+
+        // Reject path traversal, empty list, and non-zip destinations.
+        for bad in ["../beach.jpg", "..\\beach.jpg", "sub/beach.jpg", "sub\\beach.jpg"] {
+            assert!(
+                export_zip(&data_dir, temp.path(), &[bad.into()], &zip_path).is_err(),
+                "traversal must fail: {bad}"
+            );
+        }
+        assert!(export_zip(&data_dir, temp.path(), &[], &zip_path).is_err());
+        assert!(
+            export_zip(
+                &data_dir,
+                temp.path(),
+                &["beach.jpg".into()],
+                &temp.path().join("not-a-zip.tar")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn batch_delete_removes_photos_cleans_sidecar_and_rejects_traversal_atomically() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let photos_dir = data_dir.join(save_import::TITLE).join("Photos");
+        fs::create_dir_all(&photos_dir).unwrap();
+
+        fs::write(photos_dir.join("p1.jpg"), minimal_jpeg(800, 600, 0xC0)).unwrap();
+        fs::write(photos_dir.join("p2.jpg"), minimal_jpeg(800, 600, 0xC0)).unwrap();
+        fs::write(photos_dir.join("p3.jpg"), minimal_jpeg(800, 600, 0xC0)).unwrap();
+        fs::write(
+            photos_dir.join(META_FILE_NAME),
+            r#"{
+                "p1.jpg": { "district": "Vice Beach", "favorite": true },
+                "p2.jpg": { "district": "Downtown", "favorite": false },
+                "p3.jpg": { "district": "Keys", "favorite": true, "extra": 42 }
+            }"#,
+        )
+        .unwrap();
+
+        // A batch containing a traversal path fails BEFORE deleting valid files.
+        assert!(
+            delete_photos(
+                &data_dir,
+                temp.path(),
+                &["p1.jpg".into(), "../escape.jpg".into()]
+            )
+            .is_err()
+        );
+        assert!(photos_dir.join("p1.jpg").is_file());
+
+        // Valid batch deletes p1 & p2 and removes them from photos-meta.json while preserving p3.
+        let after = delete_photos(
+            &data_dir,
+            temp.path(),
+            &["p1.jpg".into(), "p2.jpg".into()],
+        )
+        .unwrap();
+        assert_eq!(after.photos.len(), 1);
+        assert_eq!(after.photos[0].file_name, "p3.jpg");
+        assert_eq!(after.photos[0].district.as_deref(), Some("Keys"));
+        assert!(after.photos[0].favorite);
+        assert!(!photos_dir.join("p1.jpg").exists());
+        assert!(!photos_dir.join("p2.jpg").exists());
+
+        let raw: Value =
+            serde_json::from_slice(&fs::read(photos_dir.join(META_FILE_NAME)).unwrap()).unwrap();
+        assert!(raw.get("p1.jpg").is_none());
+        assert!(raw.get("p2.jpg").is_none());
+        assert_eq!(raw["p3.jpg"]["extra"], Value::from(42));
     }
 }

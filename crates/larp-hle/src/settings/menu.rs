@@ -1,21 +1,24 @@
 //! The settings menu over the game: toggled with F10, driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
-//! gives the buttons held at each of its polls). While it is open, and
-//! until everything is let go after it closes, the title is given no pad
-//! or keyboard input. Drawn by `larp_gpu::overlay`.
+//! gives the buttons held at each of its polls). The menu takes the input
+//! while open and through release of the closing press. Other held inputs
+//! can delay handoff only briefly. Drawn by `larp_gpu::overlay`.
 
 mod fov;
 
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
-use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use larp_gpu::overlay::{self, Band, LocationMode, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mnk;
 use crate::vehicle::AutoCenterMode;
 
-use super::{Pick, QUEUED, State, file, save_choice, state};
+use super::{
+    Pick, QUEUED, State, WorldTimeOverride, WorldWeatherOverride, file, save_choice, save_key,
+    state,
+};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -29,11 +32,25 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// F7 switches the `first_person` option even when the menu is closed.
 pub const FIRST_PERSON: u32 = 0x200;
+/// Keep each host slot and the selected HID input distinct from Escape
+/// until we compute navigation edges. Only the closing sources get a hold.
+pub(crate) const PAD_BACK: u32 = 0x400;
+pub(crate) const BACK_PADS: usize = 5;
+pub(crate) const SCRIPT_BACK: u32 = PAD_BACK << BACK_PADS;
+const BACK_SOURCES: u32 = BACK | SCRIPT_BACK | (((1 << BACK_PADS) - 1) * PAD_BACK);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BackPads {
+    pub held: u32,
+    pub ids: [u64; BACK_PADS],
+}
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// Bound the wait for neutral input after closing (#1078, @oVolkra's #1118).
+const SWALLOW_MAX: Duration = Duration::from_secs(2);
 
 const COLUMNS: u16 = 76;
 /// Options shown at once; the list scrolls past them.
@@ -48,12 +65,62 @@ const EFFECT_ROWS: usize = 2;
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 const CONTROLS_PAGE: usize = 2;
-const COOP_PAGE: usize = 3;
-const MAX_PAGES: usize = 4;
+const MAX_PAGES: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Picture = 0,
+    Untested = 1,
+    Controls = 2,
+    World = 3,
+    Coop = 4,
+}
+
+impl Tab {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Picture => "Picture",
+            Self::Untested => "Untested",
+            Self::Controls => "Controls",
+            Self::World => "World",
+            Self::Coop => "Co-op",
+        }
+    }
+}
+
+fn active_tabs() -> Vec<Tab> {
+    let mut tabs = vec![Tab::Picture, Tab::Untested, Tab::Controls];
+    if super::world_menu().is_some() {
+        tabs.push(Tab::World);
+    }
+    if super::coop_menu().is_some() {
+        tabs.push(Tab::Coop);
+    }
+    tabs
+}
 
 fn page_count() -> usize {
-    if super::coop_menu().is_some() { 4 } else { 3 }
+    active_tabs().len()
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingRow {
+    Opt(usize),
+    PerfOverlayLoc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorldRow {
+    Weather,
+    Time,
+    CleanHud,
+}
+
+const WORLD_ROWS: [WorldRow; 3] = [
+    WorldRow::Weather,
+    WorldRow::Time,
+    WorldRow::CleanHud,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CoopRow {
@@ -86,6 +153,7 @@ enum ControlRow {
     NativeActions,
     AircraftBumperYaw,
     WheelWeaponSwitch,
+    AutoPadLayout,
     PromptStyle,
     Bind(usize),
     ResetDefaults,
@@ -102,6 +170,7 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::NativeActions,
         ControlRow::AircraftBumperYaw,
         ControlRow::WheelWeaponSwitch,
+        ControlRow::AutoPadLayout,
         ControlRow::PromptStyle,
     ];
     for i in 0..mnk::CONTROLS.len() {
@@ -119,11 +188,27 @@ fn nearest_idx(steps: &[f32], cur: f32) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Rebind {
     control_idx: usize,
     /// Wait for the Enter/A press that started rebinding to be released first.
     wait_release: bool,
+    /// A key already down when capture starts is not the player's next press.
+    ignored: Vec<u8>,
+}
+
+impl Rebind {
+    fn next_key(&mut self, raw_vks: &[u8]) -> Option<u8> {
+        self.ignored.retain(|key| raw_vks.contains(key));
+        let mut fresh = raw_vks.iter().copied().filter(|vk| *vk != 0 && !self.ignored.contains(vk));
+        fresh.clone().find(|&vk| !matches!(vk, 0x10..=0x12 | 0xA0..=0xA5)).or_else(|| fresh.next())
+    }
+}
+
+struct CloseHold {
+    /// Only closing buttons held continuously since close can outlast the deadline.
+    sources: u32,
+    deadline: Instant,
 }
 
 #[derive(Default)]
@@ -140,14 +225,12 @@ pub(super) struct Menu {
     slider: Option<fov::Slider>,
     /// While listening for a key or Mouse1..Mouse5 click to rebind.
     rebind: Option<Rebind>,
-    /// Swallow keys until all keys are released after a rebind finishes.
-    rebind_swallow: bool,
     /// What was held at the last poll.
     held: u32,
+    back_ids: [u64; BACK_PADS],
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    swallow: Option<CloseHold>,
     /// A line for the next panel (status / feedback note).
     note: Option<String>,
 }
@@ -158,6 +241,24 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch() && !s.opts[i].def.ini_only())
         .collect()
+}
+
+/// Rows rendered on a settings page (`Picture` includes the live `F9 location` row
+/// immediately after `Performance overlay opacity`).
+fn setting_rows(s: &State, page: usize) -> Vec<SettingRow> {
+    let opts = on_page(s, page);
+    let mut rows: Vec<SettingRow> = opts.into_iter().map(SettingRow::Opt).collect();
+    if PAGES[page] == Page::Picture {
+        if let Some(pos) = rows
+            .iter()
+            .position(|r| matches!(r, SettingRow::Opt(i) if s.opts[*i].def.target == Target::PanelOpacity))
+        {
+            rows.insert(pos + 1, SettingRow::PerfOverlayLoc);
+        } else {
+            rows.push(SettingRow::PerfOverlayLoc);
+        }
+    }
+    rows
 }
 
 fn index(pick: Pick) -> usize {
@@ -203,40 +304,80 @@ pub fn input(held: u32, anything: bool) -> bool {
 /// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+    input_with_pad_ids(held, anything, raw_vks, [0; BACK_PADS])
+}
+
+pub(crate) fn input_with_pad_ids(held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    poll_with_pad_ids(s, held, anything, raw_vks, ids)
+}
+
+fn poll_with_pad_ids(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> bool {
+    // Retire a replaced connection permanently, even if it returns during grace.
+    // Leave the navigation mask alone so uninterrupted B is still one Back edge.
+    if let Some(hold) = &mut s.menu.swallow {
+        for (slot, (&old, &new)) in s.menu.back_ids.iter().zip(&ids).enumerate() {
+            if old != new {
+                hold.sources &= !(PAD_BACK << slot);
+            }
+        }
+    }
+    s.menu.back_ids = ids;
+    poll(s, held, anything, raw_vks)
+}
+
+fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+    // Switching between Escape and B without releasing both is still one
+    // Back action, but a different button must not prolong the closing press.
+    let escape_pressed = held & BACK != 0 && s.menu.held & BACK == 0;
+    let mut pressed = held & !s.menu.held & !BACK_SOURCES;
+    if held & BACK_SOURCES != 0 && s.menu.held & BACK_SOURCES == 0 {
+        pressed |= BACK;
+    }
+    s.menu.held = held;
+
+    // F10 is reserved even while waiting for Enter/A to go up or capturing
+    // a new binding. Neither a stuck key nor a simultaneous click can trap it.
+    if pressed & TOGGLE != 0 {
+        if s.menu.open {
+            close_with(s, TOGGLE);
+        } else {
+            s.menu.open = true;
+            s.menu.swallow = None;
+            show(s);
+        }
+        return true;
+    }
 
     // While listening for a rebind, capture the next keyboard key or Mouse1..Mouse5 click.
     if s.menu.open
-        && let Some(mut rb) = s.menu.rebind
+        && let Some(rb) = &mut s.menu.rebind
     {
-        if rb.wait_release {
+        // A fresh Escape cancels even on the exact poll that releases
+        // Enter/A. Otherwise it becomes an ignored key and a later click
+        // or keystroke can silently save a binding.
+        if rb.wait_release && !escape_pressed {
             mnk::set_capturing_rebind(false);
             let _ = mnk::take_rebind_mouse_vk();
-            if (held & CONFIRM) == 0 && raw_vks.is_empty() {
+            if held & CONFIRM == 0 {
                 rb.wait_release = false;
-                s.menu.rebind = Some(rb);
+                rb.ignored.extend_from_slice(raw_vks);
                 mnk::set_capturing_rebind(true);
             }
-            s.menu.held = held;
             return true;
         }
-        let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
-        let key_vk = mnk::take_rebind_mouse_vk()
-            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0 && !is_modifier(vk)))
-            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0));
+        let mouse = mnk::take_rebind_mouse_vk();
+        let key_vk = if escape_pressed { Some(0x1b) } else { mouse.or_else(|| rb.next_key(raw_vks)) };
         if let Some(vk) = key_vk {
             mnk::set_capturing_rebind(false);
-            if vk == 0x79 /* VK_F10 */ {
-                close(s);
-                s.menu.held = held;
-                return true;
-            }
-            s.menu.rebind = None;
-            s.menu.rebind_swallow = true;
             let meta = mnk::CONTROLS[rb.control_idx];
+            // The next poll uses rising edges against this poll's held mask.
+            // The captured key cannot navigate or repeat until pressed again.
+            s.menu.rebind = None;
+            s.menu.repeat = None;
             if vk == 0x1B /* Esc */ {
                 s.menu.note = Some("Rebind cancelled.".to_owned());
             } else if vk == 0x2E /* Delete */ {
@@ -261,21 +402,9 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             }
             show(s);
         }
-        s.menu.held = held;
         return true;
     }
 
-    if s.menu.open && s.menu.rebind_swallow {
-        let _ = mnk::take_rebind_mouse_vk();
-        if raw_vks.is_empty() && held == 0 {
-            s.menu.rebind_swallow = false;
-        }
-        s.menu.held = held;
-        return true;
-    }
-
-    let pressed = held & !s.menu.held;
-    s.menu.held = held;
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -284,21 +413,18 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
-    if pressed & TOGGLE != 0 {
-        if s.menu.open {
-            close(s);
-        } else {
-            s.menu.open = true;
-            s.menu.swallow = false;
-            show(s);
-        }
-        return true;
-    }
     if !s.menu.open {
-        if s.menu.swallow && anything {
-            return true;
+        if let Some(hold) = &mut s.menu.swallow {
+            hold.sources &= held;
+            if hold.sources != 0 || (anything && Instant::now() < hold.deadline) {
+                return true;
+            }
+            if anything {
+                tracing::warn!(keyboard_keys = raw_vks.len(), actions = held,
+                    "settings menu: input still held after closing, given back to the title");
+            }
+            s.menu.swallow = None;
         }
-        s.menu.swallow = false;
         return false;
     }
     let now = Instant::now();
@@ -327,16 +453,22 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
 }
 
 fn close(s: &mut State) {
+    close_with(s, BACK_SOURCES);
+}
+
+fn close_with(s: &mut State, sources: u32) {
     fov::cancel(s);
     s.menu.slider = None;
     mnk::set_capturing_rebind(false);
     s.menu.open = false;
     s.menu.edit = None;
     s.menu.rebind = None;
-    s.menu.rebind_swallow = false;
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    s.menu.swallow = Some(CloseHold {
+        sources: s.menu.held & sources,
+        deadline: Instant::now() + SWALLOW_MAX,
+    });
     overlay::hide();
 }
 
@@ -348,6 +480,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
         | ControlRow::AircraftBumperYaw
+        | ControlRow::AutoPadLayout
         | ControlRow::WheelWeaponSwitch => 2,
         ControlRow::SprintMode => mnk::SprintMode::ALL.len(),
         ControlRow::VehicleAutoCenter => 3,
@@ -374,6 +507,7 @@ fn control_current_idx(row: ControlRow) -> usize {
         ControlRow::NativeActions => usize::from(mnk::native_actions_enabled()),
         ControlRow::AircraftBumperYaw => usize::from(mnk::aircraft_bumper_yaw_enabled()),
         ControlRow::WheelWeaponSwitch => usize::from(mnk::wheel_weapon_switch_enabled()),
+        ControlRow::AutoPadLayout => usize::from(mnk::auto_pad_layout_enabled()),
         ControlRow::PromptStyle => mnk::PromptMode::ALL
             .iter()
             .position(|&m| m == mnk::prompt_mode())
@@ -394,6 +528,7 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
         | ControlRow::AircraftBumperYaw
+        | ControlRow::AutoPadLayout
         | ControlRow::WheelWeaponSwitch => {
             if idx != 0 { "on" } else { "off" }.to_owned()
         }
@@ -483,6 +618,12 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
                 )
             })
         }
+        ControlRow::AutoPadLayout => {
+            let on = idx != 0;
+            mnk::set_auto_pad_layout(on).map(|p| {
+                format!("AutoPadLayout -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+            })
+        }
         ControlRow::PromptStyle => {
             let mode = mnk::PromptMode::ALL.get(idx).copied().unwrap_or_default();
             mnk::set_prompt_mode(mode).map(|p| {
@@ -535,7 +676,7 @@ fn act_on_controls(s: &mut State, act: u32) {
         }
         match row {
             ControlRow::Bind(i) => {
-                s.menu.rebind = Some(Rebind { control_idx: i, wait_release: true });
+                s.menu.rebind = Some(Rebind { control_idx: i, wait_release: true, ignored: Vec::new() });
                 return;
             }
             ControlRow::ResetDefaults => {
@@ -564,12 +705,69 @@ fn act_on_controls(s: &mut State, act: u32) {
     }
 }
 
+fn act_on_world(s: &mut State, act: u32) {
+    let Some(hooks) = super::world_menu() else {
+        s.menu.page = 0;
+        return;
+    };
+    let slot = Tab::World as usize;
+    let at = s.menu.cursor[slot].min(WORLD_ROWS.len() - 1);
+    let row = WORLD_ROWS[at];
+    s.menu.note = None;
+
+    if let Some(e) = s.menu.edit {
+        let n = match row {
+            WorldRow::Weather => WorldWeatherOverride::ALL.len(),
+            WorldRow::Time => WorldTimeOverride::ALL.len(),
+            WorldRow::CleanHud => 2,
+        };
+        if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some((e + n - 1) % n);
+        } else if act & (DOWN | RIGHT) != 0 {
+            s.menu.edit = Some((e + 1) % n);
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            let msg = match row {
+                WorldRow::Weather => (hooks.set_weather)(WorldWeatherOverride::from_index(e)),
+                WorldRow::Time => (hooks.set_time)(WorldTimeOverride::from_index(e)),
+                WorldRow::CleanHud => (hooks.set_clean_hud)(e != 0),
+            };
+            s.menu.note = Some(msg);
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
+
+    if act & UP != 0 {
+        s.menu.cursor[slot] = (at + WORLD_ROWS.len() - 1) % WORLD_ROWS.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[slot] = (at + 1) % WORLD_ROWS.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        let pc = page_count();
+        s.menu.page = (s.menu.page + pc - 1) % pc;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        let pc = page_count();
+        s.menu.page = (s.menu.page + 1) % pc;
+    } else if act & CONFIRM != 0 {
+        let snap = (hooks.snapshot)();
+        match row {
+            WorldRow::Weather => s.menu.edit = Some(snap.weather as usize),
+            WorldRow::Time => s.menu.edit = Some(snap.time as usize),
+            WorldRow::CleanHud => s.menu.edit = Some(usize::from(snap.clean_hud)),
+        }
+    } else if act & BACK != 0 {
+        close(s);
+    }
+}
+
 fn act_on_coop(s: &mut State, act: u32) {
     let Some(hooks) = super::coop_menu() else {
         s.menu.page = 0;
         return;
     };
-    let at = s.menu.cursor[COOP_PAGE].min(COOP_ROWS.len() - 1);
+    let slot = Tab::Coop as usize;
+    let at = s.menu.cursor[slot].min(COOP_ROWS.len() - 1);
     let row = COOP_ROWS[at];
     s.menu.note = None;
 
@@ -598,9 +796,9 @@ fn act_on_coop(s: &mut State, act: u32) {
     }
 
     if act & UP != 0 {
-        s.menu.cursor[COOP_PAGE] = (at + COOP_ROWS.len() - 1) % COOP_ROWS.len();
+        s.menu.cursor[slot] = (at + COOP_ROWS.len() - 1) % COOP_ROWS.len();
     } else if act & DOWN != 0 {
-        s.menu.cursor[COOP_PAGE] = (at + 1) % COOP_ROWS.len();
+        s.menu.cursor[slot] = (at + 1) % COOP_ROWS.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
         let pc = page_count();
         s.menu.page = (s.menu.page + pc - 1) % pc;
@@ -622,43 +820,86 @@ fn act_on_coop(s: &mut State, act: u32) {
     }
 }
 
+fn change_perf_loc(s: &mut State, mode: LocationMode) {
+    let want = if mode == LocationMode::Off { None } else { Some(mode) };
+    if s.perf_loc_wanted == want && overlay::panel_loc() == mode {
+        return;
+    }
+    let save_val = mode.as_str();
+    if !s.path.as_os_str().is_empty()
+        && let Err(e) = save_key(&s.path, &mut s.file, "perf_overlay_loc", Page::Picture, save_val)
+    {
+        s.menu.note = Some("Could not save settings.ini. Check file access and try again.".into());
+        tracing::warn!(path = %s.path.display(), %e, "settings: perf_overlay_loc not saved");
+        return;
+    }
+    s.perf_loc_wanted = want;
+    overlay::ask_panel_loc(mode);
+    println!("settings       menu: perf_overlay_loc -> {save_val}, at once, by the layer");
+}
+
 fn act_on(s: &mut State, act: u32) {
-    if s.menu.page == COOP_PAGE && super::coop_menu().is_none() {
+    let tabs = active_tabs();
+    if s.menu.page >= tabs.len() {
         s.menu.page = 0;
     }
     let page = s.menu.page;
-    if page == CONTROLS_PAGE {
+    let tab = tabs[page];
+    if tab == Tab::Controls {
         act_on_controls(s, act);
         return;
     }
-    if page == COOP_PAGE {
+    if tab == Tab::World {
+        act_on_world(s, act);
+        return;
+    }
+    if tab == Tab::Coop {
         act_on_coop(s, act);
         return;
     }
-    let list = on_page(s, page);
+    let list = setting_rows(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let Some(&o) = list.get(at) else { return };
+    let Some(&item) = list.get(at) else { return };
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
-        let def = s.opts[o].def;
-        if def.target == Target::FirstPersonFov {
-            fov::adjust(s, o, e, act);
-            return;
-        }
-        let n = super::pick_count(def) + 1;
-        if act & (UP | LEFT) != 0 {
-            s.menu.edit = Some(step_choice(def, e, n - 1, n));
-        } else if act & (DOWN | RIGHT) != 0 {
-            s.menu.edit = Some(step_choice(def, e, 1, n));
-        } else if act & CONFIRM != 0 {
-            s.menu.edit = None;
-            if !hidden(def, e) {
-                change(s, o, pick(e));
+        match item {
+            SettingRow::PerfOverlayLoc => {
+                let n = LocationMode::ALL.len();
+                if act & (UP | LEFT) != 0 {
+                    s.menu.edit = Some((e + n - 1) % n);
+                } else if act & (DOWN | RIGHT) != 0 {
+                    s.menu.edit = Some((e + 1) % n);
+                } else if act & CONFIRM != 0 {
+                    s.menu.edit = None;
+                    let mode = LocationMode::ALL.get(e).copied().unwrap_or(LocationMode::Off);
+                    change_perf_loc(s, mode);
+                } else if act & BACK != 0 {
+                    s.menu.edit = None;
+                }
+                return;
             }
-        } else if act & BACK != 0 {
-            s.menu.edit = None;
+            SettingRow::Opt(o) => {
+                let def = s.opts[o].def;
+                if def.target == Target::FirstPersonFov {
+                    fov::adjust(s, o, e, act);
+                    return;
+                }
+                let n = super::pick_count(def) + 1;
+                if act & (UP | LEFT) != 0 {
+                    s.menu.edit = Some(step_choice(def, e, n - 1, n));
+                } else if act & (DOWN | RIGHT) != 0 {
+                    s.menu.edit = Some(step_choice(def, e, 1, n));
+                } else if act & CONFIRM != 0 {
+                    s.menu.edit = None;
+                    if !hidden(def, e) {
+                        change(s, o, pick(e));
+                    }
+                } else if act & BACK != 0 {
+                    s.menu.edit = None;
+                }
+                return;
+            }
         }
-        return;
     }
     if act & UP != 0 {
         s.menu.cursor[page] = (at + list.len() - 1) % list.len();
@@ -671,28 +912,43 @@ fn act_on(s: &mut State, act: u32) {
         let pc = page_count();
         s.menu.page = (page + 1) % pc;
     } else if act & CONFIRM != 0 {
-        match s.opts[o].env_name().filter(|_| s.opts[o].env.is_some()) {
-            Some(var) => {
-                s.menu.note = Some(format!(
-                    "Fixed by {var} in the environment: not changed here."
-                ))
-            }
-            None => {
-                let opt = &s.opts[o];
-                let current = index(opt.wanted);
-                // A saved Native or >77% scale may have come from a different profile.
-                // Open on the effective choice without overwriting the file.
-                s.menu.edit = Some(if hidden(opt.def, current) {
-                    let fallback = if super::pick_value(opt.def, opt.wanted).is_some_and(|v| v < 0.98) {
-                        "ultra quality"
-                    } else {
-                        "quality"
-                    };
-                    index(opt.def.choices.iter().position(|c| c.text == fallback))
+        match item {
+            SettingRow::PerfOverlayLoc => {
+                if s.perf_loc_env.is_some() {
+                    s.menu.note = Some(
+                        "Fixed by LARP_PERF_OVERLAY_LOC in the environment: not changed here."
+                            .to_owned(),
+                    );
                 } else {
-                    current
-                });
+                    let cur = s
+                        .perf_loc_wanted
+                        .unwrap_or_else(overlay::panel_loc);
+                    s.menu.edit = Some(cur as usize);
+                }
             }
+            SettingRow::Opt(o) => match s.opts[o].env_name().filter(|_| s.opts[o].env.is_some()) {
+                Some(var) => {
+                    s.menu.note = Some(format!(
+                        "Fixed by {var} in the environment: not changed here."
+                    ))
+                }
+                None => {
+                    let opt = &s.opts[o];
+                    let current = index(opt.wanted);
+                    // A saved Native or >77% scale may have come from a different profile.
+                    // Open on the effective choice without overwriting the file.
+                    s.menu.edit = Some(if hidden(opt.def, current) {
+                        let fallback = if super::pick_value(opt.def, opt.wanted).is_some_and(|v| v < 0.98) {
+                            "ultra quality"
+                        } else {
+                            "quality"
+                        };
+                        index(opt.def.choices.iter().position(|c| c.text == fallback))
+                    } else {
+                        current
+                    });
+                }
+            },
         }
     } else if act & BACK != 0 {
         close(s);
@@ -787,16 +1043,14 @@ fn when_text(when: When) -> (&'static str, Tone) {
     }
 }
 
-fn title_bar(page: usize, coop_active: bool) -> Row {
+fn title_bar(active: Tab, tabs: &[Tab]) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let (mut column, names): (u16, &[&str]) = if coop_active {
-        (34, &["Picture", "Untested", "Controls", "Co-op"])
-    } else {
-        (42, &["Picture", "Untested", "Controls"])
-    };
-    for (i, name) in names.iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
+    let total_width: u16 = tabs.iter().map(|t| t.label().len() as u16 + 3).sum();
+    let mut column = COLUMNS.saturating_sub(total_width).saturating_sub(1).max(11);
+    for &tab in tabs {
+        let name = tab.label();
+        let tone = if tab == active { Tone::Value } else { Tone::Dim };
+        let text = if tab == active {
             format!("[{name}]")
         } else {
             format!(" {name} ")
@@ -855,7 +1109,7 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             "Native PC actions",
             if mnk::native_actions_enabled() { "on" } else { "off" }.to_owned(),
             "now",
-            "Surgical GTA VI native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
+            "Direct PC native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
         ),
         ControlRow::AircraftBumperYaw => (
             "Aircraft bumper yaw",
@@ -868,6 +1122,12 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             if mnk::wheel_weapon_switch_enabled() { "on" } else { "off" }.to_owned(),
             "now",
             "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected).",
+        ),
+        ControlRow::AutoPadLayout => (
+            "Automatic controller layout",
+            if mnk::auto_pad_layout_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "Adapt on-foot keys to the controller layout. Turn off to send the buttons you mapped.",
         ),
         ControlRow::PromptStyle => (
             "Button prompts",
@@ -892,8 +1152,9 @@ fn show_controls(s: &State) {
     let list = control_rows();
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
     let top = s.menu.top[CONTROLS_PAGE];
+    let tabs = active_tabs();
     let mut rows = Vec::new();
-    rows.push(title_bar(CONTROLS_PAGE, super::coop_menu().is_some()));
+    rows.push(title_bar(Tab::Controls, &tabs));
     rows.extend(world_row());
     rows.push(row(
         Band::Plain,
@@ -1002,6 +1263,127 @@ fn world_row() -> Vec<Row> {
         .collect()
 }
 
+fn world_row_view(r: WorldRow, snap: &super::WorldMenuSnapshot) -> (&'static str, &'static str, &'static str, &'static str) {
+    match r {
+        WorldRow::Weather => (
+            "Weather override",
+            snap.weather.label(),
+            if snap.script_vm_ready { "now" } else { "1.0.2.1" },
+            "Override live weather on the script thread (Auto returns control to the game).",
+        ),
+        WorldRow::Time => (
+            "Time of day",
+            snap.time.label(),
+            if snap.script_vm_ready { "now" } else { "1.0.2.1" },
+            "Jump and hold in-game clock time (Auto returns normal time progression).",
+        ),
+        WorldRow::CleanHud => (
+            "Clean HUD (F11)",
+            if snap.clean_hud { "On" } else { "Off" },
+            "now",
+            "Hide HUD and radar during gameplay for clean screenshots (Pause/Map auto-show). F11 toggles.",
+        ),
+    }
+}
+
+fn show_world(s: &State) {
+    let Some(hooks) = super::world_menu() else {
+        return;
+    };
+    let snap = (hooks.snapshot)();
+    let slot = Tab::World as usize;
+    let at = s.menu.cursor[slot].min(WORLD_ROWS.len() - 1);
+    let tabs = active_tabs();
+    let mut rows = Vec::new();
+    rows.push(title_bar(Tab::World, &tabs));
+    rows.extend(world_row());
+    let header_max = usize::from(WHEN_AT.saturating_sub(2));
+    let status_header: String = snap.status_line.chars().take(header_max).collect();
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, status_header, Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, WORLD_ROWS.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+
+    for slot_row in 0..VISIBLE {
+        let Some(&item) = WORLD_ROWS.get(slot_row) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = slot_row == at;
+        let (label, value, when, _) = world_row_view(item, &snap);
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let when_tone = if when == "now" { Tone::Now } else { Tone::Later };
+        let mut spans = vec![span(LABEL_AT, label, label_tone)];
+        if let Some(e) = s.menu.edit.filter(|_| selected) {
+            let txt = match item {
+                WorldRow::Weather => WorldWeatherOverride::from_index(e).label(),
+                WorldRow::Time => WorldTimeOverride::from_index(e).label(),
+                WorldRow::CleanHud => if e != 0 { "On" } else { "Off" },
+            };
+            spans.push(span(VALUE_AT, format!("< {txt} >"), Tone::Value));
+        } else {
+            spans.push(span(VALUE_AT, value, Tone::Value));
+        }
+        spans.push(span(WHEN_AT, when, when_tone));
+        rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+    }
+
+    rows.push(rule());
+    let about_text = world_row_view(WORLD_ROWS[at], &snap).3;
+    let mut about = wrap(about_text, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+
+    let (effect_text, effect_tone) = match WORLD_ROWS[at] {
+        WorldRow::Weather | WorldRow::Time if !snap.script_vm_ready => (
+            "Requires retail GTA VI 1.0.2.1 script VM hook; Clean HUD still works on every build.",
+            Tone::Later,
+        ),
+        WorldRow::Weather => (
+            "Takes effect immediately on the elected script thread in Singleplayer and Co-op.",
+            Tone::Now,
+        ),
+        WorldRow::Time => (
+            "Applies live via SET_CLOCK_TIME; select Auto to resume the game's normal clock.",
+            Tone::Now,
+        ),
+        WorldRow::CleanHud => (
+            "Takes effect immediately. Press F11 anytime in-game to toggle with a 1.5s toast.",
+            Tone::Now,
+        ),
+    };
+    let mut effect = wrap(effect_text, (COLUMNS - 2) as usize);
+    effect.resize(EFFECT_ROWS, String::new());
+    for line in effect.into_iter().take(EFFECT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
+    }
+
+    let status = s.menu.note.clone().unwrap_or_else(|| {
+        format!(
+            "Weather: {} | Time: {} | Clean HUD: {}",
+            snap.weather.label(),
+            snap.time.label(),
+            if snap.clean_hud { "On" } else { "Off" }
+        )
+    });
+    let status: String = status.chars().take((COLUMNS - 2) as usize).collect();
+    rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
+    rows.push(rule());
+    let hints = if s.menu.edit.is_some() {
+        "Left/Right choose   A/Enter set   B/Esc cancel"
+    } else {
+        "Up/Down move  Left/Right tab  Enter change  Esc close  F10 hide"
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
 fn coop_row_view(r: CoopRow, snap: &super::CoopMenuSnapshot) -> (&'static str, &'static str, &'static str, &'static str) {
     match r {
         CoopRow::Hud => (
@@ -1030,9 +1412,11 @@ fn show_coop(s: &State) {
         return;
     };
     let snap = (hooks.snapshot)();
-    let at = s.menu.cursor[COOP_PAGE].min(COOP_ROWS.len() - 1);
+    let slot = Tab::Coop as usize;
+    let at = s.menu.cursor[slot].min(COOP_ROWS.len() - 1);
+    let tabs = active_tabs();
     let mut rows = Vec::new();
-    rows.push(title_bar(COOP_PAGE, true));
+    rows.push(title_bar(Tab::Coop, &tabs));
     rows.extend(world_row());
     let header_max = usize::from(WHEN_AT.saturating_sub(2));
     let status_header: String = snap.status_line.chars().take(header_max).collect();
@@ -1099,26 +1483,39 @@ fn show_coop(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
+/// Redraws the F10 panel immediately if it is currently open (e.g. after F11 Clean HUD toggle).
+pub(super) fn refresh_if_open(s: &mut State) {
+    if s.menu.open {
+        show(s);
+    }
+}
+
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &mut State) {
-    if s.menu.page == COOP_PAGE && super::coop_menu().is_none() {
+    let tabs = active_tabs();
+    if s.menu.page >= tabs.len() {
         s.menu.page = 0;
     }
     let page = s.menu.page;
+    let tab = tabs[page];
     let mut previous = s.menu.slider.take();
-    if page == CONTROLS_PAGE {
+    if tab == Tab::Controls {
         show_controls(s);
         return;
     }
-    if page == COOP_PAGE {
+    if tab == Tab::World {
+        show_world(s);
+        return;
+    }
+    if tab == Tab::Coop {
         show_coop(s);
         return;
     }
-    let list = on_page(s, page);
+    let list = setting_rows(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
-    rows.push(title_bar(page, super::coop_menu().is_some()));
+    rows.push(title_bar(tab, &tabs));
     rows.extend(world_row());
     let about_page = match PAGES[page] {
         Page::Picture => "Read in the title's code.",
@@ -1133,84 +1530,135 @@ fn show(s: &mut State) {
     ));
     rows.push(rule());
     for slot in 0..VISIBLE {
-        let Some(&o) = list.get(top + slot) else {
+        let Some(&item) = list.get(top + slot) else {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
         };
-        let opt = &s.opts[o];
         let selected = top + slot == at;
-        if opt.def.target == Target::FirstPersonFov {
-            let edit = s.menu.edit.filter(|_| selected);
-            rows.push(fov::row(opt, selected, edit));
-            if selected || s.menu.edit.is_none() {
-                s.menu.slider = Some(previous.take().unwrap_or_else(|| fov::Slider::new(top + slot, o)));
+        match item {
+            SettingRow::PerfOverlayLoc => {
+                let label_tone = if selected { Tone::Heading } else { Tone::Text };
+                let mut spans = vec![span(LABEL_AT, "F9 location", label_tone)];
+                match (&s.perf_loc_env, s.menu.edit.filter(|_| selected)) {
+                    (Some((text, _)), _) => {
+                        spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
+                        spans.push(span(WHEN_AT, "environment", Tone::Fixed));
+                    }
+                    (None, Some(e)) => {
+                        let mode = LocationMode::ALL.get(e).copied().unwrap_or(LocationMode::Off);
+                        spans.push(span(VALUE_AT, format!("< {} >", mode.as_str()), Tone::Value));
+                        spans.push(span(WHEN_AT, "now", Tone::Now));
+                    }
+                    (None, None) => {
+                        let mode = s.perf_loc_wanted.unwrap_or_else(overlay::panel_loc);
+                        spans.push(span(VALUE_AT, mode.as_str(), Tone::Value));
+                        spans.push(span(WHEN_AT, "now", Tone::Now));
+                    }
+                }
+                rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
             }
-            continue;
-        }
-        let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(WHEN_AT, "environment", Tone::Fixed));
-            }
-            (None, Some(e)) => {
-                spans.push(span(
-                    VALUE_AT,
-                    format!("< {} >", opt.text(pick(e))),
-                    Tone::Value,
+            SettingRow::Opt(o) => {
+                let opt = &s.opts[o];
+                if opt.def.target == Target::FirstPersonFov {
+                    let edit = s.menu.edit.filter(|_| selected);
+                    rows.push(fov::row(opt, selected, edit));
+                    if selected || s.menu.edit.is_none() {
+                        s.menu.slider = Some(previous.take().unwrap_or_else(|| fov::Slider::new(top + slot, o)));
+                    }
+                    continue;
+                }
+                let label_tone = if selected { Tone::Heading } else { Tone::Text };
+                let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
+                match (&opt.env, s.menu.edit.filter(|_| selected)) {
+                    (Some((text, _)), _) => {
+                        spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
+                        spans.push(span(WHEN_AT, "environment", Tone::Fixed));
+                    }
+                    (None, Some(e)) => {
+                        spans.push(span(
+                            VALUE_AT,
+                            format!("< {} >", opt.text(pick(e))),
+                            Tone::Value,
+                        ));
+                        let (w, t) = when_text(opt.when(s.live));
+                        spans.push(span(WHEN_AT, w, t));
+                    }
+                    (None, None) => {
+                        spans.push(span(VALUE_AT, opt.text(opt.wanted), Tone::Value));
+                        let (w, t) = when_text(opt.when(s.live));
+                        spans.push(span(WHEN_AT, w, t));
+                    }
+                }
+                rows.push(row(
+                    if selected {
+                        Band::Selected
+                    } else {
+                        Band::Plain
+                    },
+                    spans,
                 ));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
-            }
-            (None, None) => {
-                spans.push(span(VALUE_AT, opt.text(opt.wanted), Tone::Value));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
             }
         }
-        rows.push(row(
-            if selected {
-                Band::Selected
-            } else {
-                Band::Plain
-            },
-            spans,
-        ));
     }
     rows.push(rule());
-    let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
+    let selected_item = list.get(at).copied();
+    let selected = match selected_item {
+        Some(SettingRow::Opt(o)) => Some(&s.opts[o]),
+        _ => None,
+    };
+    let about_raw = match selected_item {
+        Some(SettingRow::PerfOverlayLoc) => {
+            "Show live district or coordinates in the F9 performance overlay (off, district, coords)."
+        }
+        Some(SettingRow::Opt(o)) => s.opts[o].def.about,
+        None => "",
+    };
+    let mut about = wrap(about_raw, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
-    let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.env_name()) {
-            (Some((text, _)), Some(var)) => (
-                format!("Fixed by {var}={text} in the environment; the file's value is not used."),
+    let (effect, effect_tone, state_line) = match selected_item {
+        Some(SettingRow::PerfOverlayLoc) => match &s.perf_loc_env {
+            Some((text, _)) => (
+                format!("Fixed by LARP_PERF_OVERLAY_LOC={text} in the environment; the file's value is not used."),
                 Tone::Fixed,
-                if matches!(o.def.target, Target::UpscalerScale | Target::DisplaySync) {
-                    super::ours_status(o.def.target)
-                } else {
-                    String::new()
-                },
+                String::new(),
             ),
-            _ => {
-                let when = o.when(s.live);
-                let tone = if matches!(when, When::Now | When::Reset) {
-                    Tone::Now
-                } else {
-                    Tone::Later
-                };
-                let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                    format!("This run: {}.", o.text(o.running))
-                } else {
-                    super::ours_status(o.def.target)
-                };
-                (file::when(when), tone, running)
-            }
+            None => (
+                "Takes effect at once. Zero shader cache impact.".to_owned(),
+                Tone::Now,
+                String::new(),
+            ),
         },
+        Some(SettingRow::Opt(o)) => {
+            let o = &s.opts[o];
+            match (&o.env, o.env_name()) {
+                (Some((text, _)), Some(var)) => (
+                    format!("Fixed by {var}={text} in the environment; the file's value is not used."),
+                    Tone::Fixed,
+                    if matches!(o.def.target, Target::UpscalerScale | Target::DisplaySync) {
+                        super::ours_status(o.def.target)
+                    } else {
+                        String::new()
+                    },
+                ),
+                _ => {
+                    let when = o.when(s.live);
+                    let tone = if matches!(when, When::Now | When::Reset) {
+                        Tone::Now
+                    } else {
+                        Tone::Later
+                    };
+                    let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
+                        format!("This run: {}.", o.text(o.running))
+                    } else {
+                        super::ours_status(o.def.target)
+                    };
+                    (file::when(when), tone, running)
+                }
+            }
+        }
         None => (String::new(), Tone::Dim, String::new()),
     };
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
@@ -1249,6 +1697,310 @@ fn show(s: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn open_menu() -> State {
+        State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: Vec::new(),
+            perf_loc_wanted: None,
+            perf_loc_env: None,
+            menu: Menu { open: true, ..Menu::default() },
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    #[test]
+    fn automatic_pad_layout_is_one_switch_outside_the_action_list() {
+        let rows = control_rows();
+        assert_eq!(rows.iter().filter(|r| matches!(r, ControlRow::AutoPadLayout)).count(), 1);
+        assert_eq!(control_choice_count(ControlRow::AutoPadLayout), 2);
+        assert_eq!(control_choice_text(ControlRow::AutoPadLayout, 0), "off");
+        assert_eq!(control_choice_text(ControlRow::AutoPadLayout, 1), "on");
+        assert!(!mnk::CONTROLS.iter().any(|m| m.key == "AutoPadLayout"));
+    }
+
+    #[test]
+    fn close_waits_for_the_original_press_even_past_the_deadline() {
+        for (action, keys) in [(TOGGLE, &[0x79][..]), (BACK, &[0x1b][..]), (PAD_BACK, &[][..])] {
+            let mut s = open_menu();
+            // Controls accepts Back without a settings file or picture rows.
+            s.menu.page = CONTROLS_PAGE;
+            assert!(poll(&mut s, action, true, keys));
+            assert!(!s.menu.open);
+            assert!(poll(&mut s, action, true, keys));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(poll(&mut s, action, true, keys));
+            assert!(!poll(&mut s, 0, false, &[]));
+            assert!(!poll(&mut s, BACK, true, &[0x1b]));
+        }
+    }
+
+    #[test]
+    fn closing_back_follows_only_continuous_visible_connections() {
+        use crate::modules::gameinput::back_sample;
+        let sample = |reports: &[(u64, bool)]| back_sample(true, Some((1, true)), true, reports);
+        let hid = sample(&[(8, true)]);
+        let replaced = sample(&[(7, true), (8, false)]);
+        let disconnected = sample(&[(7, true)]);
+        let overlap = back_sample(false, Some((1, true)), false, &[(8, true)]);
+        let host = back_sample(false, Some((1, true)), false, &[]);
+        let script = back_sample(false, None, true, &[]);
+        let script_on_idle_pad = back_sample(false, Some((1, false)), true, &[]);
+        assert_eq!(script_on_idle_pad.held, SCRIPT_BACK);
+        let both = back_sample(false, Some((1, true)), true, &[]);
+        assert_eq!(hid.held, PAD_BACK << 4);
+        assert_eq!(sample(&[(7, false), (8, true)]).held, 0);
+        assert_eq!(both.held, PAD_BACK | SCRIPT_BACK);
+        assert_eq!(overlap.held, PAD_BACK | (PAD_BACK << 4));
+        let read = |s: &mut State, b: BackPads| poll_with_pad_ids(s, b.held, b.held != 0, &[], b.ids);
+        for (first, next, last, taken) in [
+            (hid, hid, hid, true),
+            (hid, replaced, replaced, false),
+            (hid, replaced, hid, false),
+            (hid, disconnected, disconnected, false),
+            (overlap, host, host, true),
+            (overlap, hid, hid, true),
+            (host, both, script, false),
+            (script, both, host, false),
+            (script_on_idle_pad, both, host, false),
+            (both, script, script, true),
+            (host, host, back_sample(false, Some((2, true)), false, &[]), false),
+            (both, hid, hid, false),
+        ] {
+            let mut s = open_menu();
+            s.menu.page = CONTROLS_PAGE;
+            assert!(read(&mut s, first));
+            assert!(!s.menu.open);
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now() + Duration::from_secs(3600);
+            assert!(read(&mut s, next));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert_eq!(read(&mut s, last), taken, "{first:?} -> {next:?} -> {last:?}");
+        }
+    }
+
+    fn poll_back(s: &mut State, sources: u32) -> bool {
+        let keys: &[u8] = if sources & BACK != 0 { &[0x1b] } else { &[] };
+        poll(s, sources, sources != 0, keys)
+    }
+
+    #[test]
+    fn back_handoff_without_a_neutral_poll_keeps_only_the_grace_period() {
+        for (first, second) in [(BACK, PAD_BACK), (PAD_BACK, BACK), (PAD_BACK, PAD_BACK << 1)] {
+            let mut s = open_menu();
+            s.menu.page = CONTROLS_PAGE;
+            assert!(poll_back(&mut s, first));
+            assert!(!s.menu.open);
+            assert!(poll_back(&mut s, second));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(!poll_back(&mut s, second));
+            assert!(s.menu.swallow.is_none());
+        }
+    }
+
+    #[test]
+    fn back_handoff_during_overlap_waits_only_for_continuous_closing_presses() {
+        for (first, second) in [(BACK, PAD_BACK), (PAD_BACK, BACK), (PAD_BACK << 4, PAD_BACK << 1)] {
+            let mut s = open_menu();
+            s.menu.page = CONTROLS_PAGE;
+            assert!(poll_back(&mut s, first));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(poll_back(&mut s, first | second));
+            assert!(!poll_back(&mut s, second));
+
+            // Both closed together. Once released, the first button cannot
+            // take over again when the second is finally released.
+            let mut s = open_menu();
+            s.menu.page = CONTROLS_PAGE;
+            assert!(poll_back(&mut s, first | second));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(poll_back(&mut s, second));
+            assert!(poll_back(&mut s, first | second));
+            assert!(!poll_back(&mut s, first));
+        }
+    }
+
+    #[test]
+    fn back_handoff_does_not_turn_edit_cancel_into_a_second_navigation_press() {
+        let mut s = open_menu();
+        // Redraw an in-memory settings row without loading live bindings.
+        s.opts = crate::settings::options(&s.path, &s.file);
+        s.opts.retain(|o| o.def.key == "reflection_quality");
+        s.menu.page = 1;
+        s.menu.edit = Some(0);
+        assert!(poll_back(&mut s, PAD_BACK));
+        assert!(s.menu.open && s.menu.edit.is_none());
+        let mut ids = [0; BACK_PADS];
+        ids[0] = 7;
+        assert!(poll_with_pad_ids(&mut s, PAD_BACK, true, &[], ids));
+        assert!(s.menu.open);
+        assert!(poll_back(&mut s, PAD_BACK | BACK));
+        assert!(poll_back(&mut s, BACK));
+        assert!(s.menu.open);
+        assert!(poll_back(&mut s, 0));
+        assert!(poll_back(&mut s, BACK));
+        assert!(!s.menu.open);
+    }
+
+    #[test]
+    fn a_neutral_poll_releases_immediately_but_drift_and_unrelated_holds_are_bounded() {
+        let mut s = open_menu();
+        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+        assert!(!poll(&mut s, 0, false, &[]));
+        assert!(!poll(&mut s, 0, true, b"W"));
+
+        // A trigger or mild drift contributes only to "anything". Larger
+        // left-stick drift also contributes a menu direction.
+        for (held, keys) in [(0, &[][..]), (UP, &[][..]), (0, &b"W"[..]), (BACK, &[0x1b][..])] {
+            let mut s = open_menu();
+            assert!(poll(&mut s, TOGGLE | held, true, &[0x79]));
+            assert!(poll(&mut s, held, true, keys));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(!poll(&mut s, held, true, keys));
+            assert!(s.menu.swallow.is_none());
+            assert!(!poll(&mut s, held, true, keys));
+        }
+    }
+
+    #[test]
+    fn reopening_cancels_the_previous_hold_and_a_new_back_press_is_not_the_old_one() {
+        let mut s = open_menu();
+        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+        assert!(poll(&mut s, 0, true, &[]));
+        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+        assert!(s.menu.open && s.menu.swallow.is_none());
+        assert!(poll(&mut s, 0, false, &[]));
+        s.menu.page = CONTROLS_PAGE;
+        assert!(poll(&mut s, PAD_BACK, true, &[]));
+        assert!(poll(&mut s, 0, true, &[]));
+        s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+        assert!(!poll(&mut s, PAD_BACK, true, &[]));
+    }
+
+    #[test]
+    fn escape_cancels_even_when_confirm_releases_in_the_same_poll() {
+        for confirm in [0, CONFIRM] {
+            let mut s = open_menu();
+            s.menu.rebind = Some(Rebind { control_idx: 0, wait_release: true, ignored: Vec::new() });
+            assert!(poll(&mut s, CONFIRM, true, &[0x0d]));
+            assert!(poll(&mut s, confirm | BACK, true, &[0x1b]));
+            assert!(s.menu.open && s.menu.rebind.is_none());
+            assert_eq!(s.menu.note.as_deref(), Some("Rebind cancelled."));
+            assert!(poll(&mut s, BACK, true, &[0x1b, b'K']));
+            assert!(s.menu.open && s.menu.rebind.is_none());
+        }
+    }
+
+    #[test]
+    fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN;
+
+        // The bindings store and mouse queue are process-wide. An empty file
+        // loads built-in defaults. Block the atomic writer even on regression.
+        const CHILD: &str = "LARP_TEST_REBIND_ESCAPE";
+        let Some(root) = std::env::var_os(CHILD) else {
+            let root = std::env::temp_dir().join(format!("larp-rebind-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let path = root.join("bindings.ini");
+            std::fs::File::create_new(&path).unwrap();
+            let blocker = path.with_extension("ini.new");
+            std::fs::create_dir(&blocker).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, &root)
+                .env("LARP_MNK", "1")
+                .env("LARP_MNK_BINDINGS", &path)
+                .env("LARP_DATA_DIR", &path)
+                .output();
+            std::fs::remove_dir(blocker).unwrap();
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir(root).unwrap();
+            let output = output.unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let path = root.join("bindings.ini");
+        assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
+        assert_eq!(std::env::var_os("LARP_MNK_BINDINGS").as_deref(), Some(path.as_os_str()));
+        assert!(path.is_file() && path.with_extension("ini.new").is_dir());
+        assert_eq!(mnk::bindings_path(), Some(path));
+
+        for (capturing, click) in [(false, false), (true, false), (true, true)] {
+            let mut s = open_menu();
+            s.menu.page = CONTROLS_PAGE;
+            s.menu.cursor[CONTROLS_PAGE] = control_rows()
+                .iter()
+                .position(|r| matches!(r, ControlRow::Bind(0)))
+                .unwrap();
+            assert!(poll(&mut s, CONFIRM, true, &[0x0d, b'W']));
+            assert!(s.menu.rebind.as_ref().unwrap().wait_release);
+            if capturing {
+                assert!(poll(&mut s, 0, true, b"W"));
+                assert!(!s.menu.rebind.as_ref().unwrap().wait_release);
+            }
+            if click {
+                assert_eq!(mnk::window_message(std::ptr::null_mut(), WM_LBUTTONDOWN, 0, 0), Some(0));
+            }
+            // K precedes Escape so ordinary first-key selection would try to save.
+            assert!(poll(&mut s, BACK, true, &[b'W', b'K', 0x1b]));
+            assert!(s.menu.open && s.menu.rebind.is_none());
+            // A save attempt, including a failed one, reports a different note.
+            assert_eq!(s.menu.note.as_deref(), Some("Rebind cancelled."));
+            assert_eq!(mnk::take_rebind_mouse_vk(), None);
+            assert!(poll(&mut s, BACK, true, &[b'W', b'K', 0x1b]));
+            assert!(s.menu.open);
+
+            // Start another edit without releasing W or K. Neither key nor
+            // the cancelled click may complete it, even after both keys lift.
+            assert!(poll(&mut s, CONFIRM, true, &[0x0d, b'W', b'K']));
+            assert!(poll(&mut s, 0, true, b"WK"));
+            assert!(poll(&mut s, 0, true, b"WK"));
+            assert!(poll(&mut s, 0, false, &[]));
+            let rb = s.menu.rebind.as_mut().unwrap();
+            assert!(!rb.wait_release);
+            assert_eq!(rb.next_key(b"K"), Some(b'K'));
+            assert!(poll(&mut s, BACK, true, &[0x1b]));
+            assert_eq!(s.menu.note.as_deref(), Some("Rebind cancelled."));
+        }
+    }
+
+    #[test]
+    fn rebind_ignores_preexisting_keys_and_f10_can_always_close() {
+        let mut s = open_menu();
+        s.menu.rebind = Some(Rebind { control_idx: 0, wait_release: true, ignored: Vec::new() });
+        assert!(poll(&mut s, CONFIRM, true, &[0x0d, b'W']));
+        assert!(poll(&mut s, 0, true, b"W"));
+        let rb = s.menu.rebind.as_mut().unwrap();
+        assert!(!rb.wait_release);
+        assert_eq!(rb.next_key(b"W"), None);
+        assert_eq!(rb.next_key(&[b'W', 0x10, b'K']), Some(b'K'));
+        assert_eq!(rb.next_key(&[]), None);
+        assert_eq!(rb.next_key(b"W"), Some(b'W'));
+        // Escape cancels the rebind. A held Escape must not close the menu too.
+        assert!(poll(&mut s, BACK, true, &[0x1b]));
+        assert!(s.menu.open && s.menu.rebind.is_none());
+        assert!(poll(&mut s, BACK, true, &[0x1b]));
+        assert!(s.menu.open);
+        assert!(poll(&mut s, BACK | TOGGLE, true, &[0x1b, 0x79]));
+        assert!(!s.menu.open);
+        for wait_release in [false, true] {
+            let mut s = open_menu();
+            s.menu.rebind = Some(Rebind { control_idx: 0, wait_release, ignored: Vec::new() });
+            assert!(poll(&mut s, CONFIRM | TOGGLE, true, &[0x0d, 0x79]));
+            assert!(!s.menu.open && s.menu.rebind.is_none());
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+            assert!(!poll(&mut s, CONFIRM, true, &[0x0d]));
+        }
+    }
 
     #[test]
     fn reflection_quality_waits_for_restart_in_both_directions() {
@@ -1353,15 +2105,22 @@ mod tests {
         }
     }
 
+    static TAB_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn coop_tab_is_absent_when_inactive_and_fits_panel_when_active() {
+        let _lock = TAB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-        use crate::settings::{CoopMenuHooks, CoopMenuSnapshot, register_coop_menu, unregister_coop_menu};
+        use crate::settings::{
+            CoopMenuHooks, CoopMenuSnapshot, register_coop_menu, unregister_coop_menu,
+            unregister_world_menu,
+        };
 
         // Inactive: zero UI change (3 tabs, exact original column layout).
+        unregister_world_menu();
         unregister_coop_menu();
         assert_eq!(page_count(), 3);
-        let solo_bar = title_bar(0, false);
+        let solo_bar = title_bar(Tab::Picture, &active_tabs());
         assert_eq!(solo_bar.spans.len(), 4); // "Settings" + 3 tabs
         assert!(!solo_bar.spans.iter().any(|sp| sp.text.contains("Co-op")));
 
@@ -1397,7 +2156,8 @@ mod tests {
             teleport_to_peer: mock_tp,
         });
         assert_eq!(page_count(), 4);
-        let coop_bar = title_bar(COOP_PAGE, true);
+        let coop_idx = active_tabs().iter().position(|&t| t == Tab::Coop).unwrap();
+        let coop_bar = title_bar(Tab::Coop, &active_tabs());
         assert_eq!(coop_bar.spans.len(), 5);
         for sp in &coop_bar.spans {
             assert!(
@@ -1418,7 +2178,9 @@ mod tests {
             path: std::path::PathBuf::new(),
             file: file::File::parse(""),
             opts: Vec::new(),
-            menu: Menu { open: true, page: COOP_PAGE, ..Default::default() },
+            perf_loc_wanted: None,
+            perf_loc_env: None,
+            menu: Menu { open: true, page: coop_idx, ..Default::default() },
             manager: None,
             live: false,
             applied: false,
@@ -1444,5 +2206,138 @@ mod tests {
 
         unregister_coop_menu();
         assert_eq!(page_count(), 3);
+    }
+
+    #[test]
+    fn world_tab_and_f9_location_row_fit_panel_and_dispatch_live() {
+        let _lock = TAB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use crate::settings::{
+            CoopMenuHooks, CoopMenuSnapshot, WorldMenuHooks, WorldMenuSnapshot,
+            WorldTimeOverride, WorldWeatherOverride, register_coop_menu, register_world_menu,
+            unregister_coop_menu, unregister_world_menu,
+        };
+
+        static W_WEATHER: AtomicUsize = AtomicUsize::new(0);
+        static W_TIME: AtomicUsize = AtomicUsize::new(0);
+        static W_CLEAN_HUD: AtomicBool = AtomicBool::new(false);
+
+        fn mock_world_snap() -> WorldMenuSnapshot {
+            WorldMenuSnapshot {
+                status_line: "Live world overrides (Singleplayer & Co-op)".into(),
+                weather: WorldWeatherOverride::from_index(W_WEATHER.load(Ordering::Relaxed)),
+                time: WorldTimeOverride::from_index(W_TIME.load(Ordering::Relaxed)),
+                clean_hud: W_CLEAN_HUD.load(Ordering::Relaxed),
+                script_vm_ready: true,
+            }
+        }
+        fn mock_set_weather(w: WorldWeatherOverride) -> String {
+            W_WEATHER.store(w as usize, Ordering::Relaxed);
+            format!("Weather -> {}", w.label())
+        }
+        fn mock_set_time(t: WorldTimeOverride) -> String {
+            W_TIME.store(t as usize, Ordering::Relaxed);
+            format!("Time -> {}", t.label())
+        }
+        fn mock_set_clean_hud(on: bool) -> String {
+            W_CLEAN_HUD.store(on, Ordering::Relaxed);
+            format!("Clean HUD -> {}", if on { "On" } else { "Off" })
+        }
+        fn dummy_coop_snap() -> CoopMenuSnapshot {
+            CoopMenuSnapshot {
+                status_line: "Host".into(),
+                hud_enabled: true,
+                world_sync_enabled: true,
+                peer_count: 0,
+                closest_peer_label: None,
+            }
+        }
+
+        register_world_menu(WorldMenuHooks {
+            snapshot: mock_world_snap,
+            set_weather: mock_set_weather,
+            set_time: mock_set_time,
+            set_clean_hud: mock_set_clean_hud,
+        });
+        register_coop_menu(CoopMenuHooks {
+            snapshot: dummy_coop_snap,
+            set_hud: |_| {},
+            set_world_sync: |_| {},
+            teleport_to_peer: || String::new(),
+        });
+
+        // All 5 tabs (Picture, Untested, Controls, World, Co-op) must fit within COLUMNS = 76 without overlap.
+        let tabs = active_tabs();
+        assert_eq!(tabs, vec![Tab::Picture, Tab::Untested, Tab::Controls, Tab::World, Tab::Coop]);
+        let bar = title_bar(Tab::World, &tabs);
+        assert_eq!(bar.spans.len(), 6);
+        for win in bar.spans.windows(2) {
+            let prev_end = usize::from(win[0].column) + win[0].text.chars().count();
+            assert!(prev_end <= usize::from(win[1].column), "overlap between {:?} and {:?}", win[0], win[1]);
+        }
+        for sp in &bar.spans {
+            assert!(usize::from(sp.column) + sp.text.chars().count() <= usize::from(COLUMNS));
+        }
+
+        let snap = mock_world_snap();
+        for item in WORLD_ROWS {
+            let (label, _, _, about_text) = world_row_view(item, &snap);
+            assert!(label.chars().count() < usize::from(VALUE_AT - LABEL_AT));
+            assert!(wrap(about_text, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
+        }
+
+        // Exercise interactive World tab controls: Weather -> Sunny, Time -> Dawn, Clean HUD -> On.
+        let world_idx = tabs.iter().position(|&t| t == Tab::World).unwrap();
+        let mut s = open_menu();
+        s.menu.page = world_idx;
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(W_WEATHER.load(Ordering::Relaxed), WorldWeatherOverride::Sunny as usize);
+
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(W_TIME.load(Ordering::Relaxed), WorldTimeOverride::Dawn as usize);
+
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert!(W_CLEAN_HUD.load(Ordering::Relaxed));
+
+        // Exercise Picture -> F9 location row (off -> district -> coords) + persistence!
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-f9-loc-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let ini = dir.join("settings.ini");
+        std::fs::write(&ini, "[picture]\n").unwrap();
+        let mut sp = open_menu();
+        sp.path = ini.clone();
+        sp.file = file::File::parse("[picture]\n");
+        sp.opts = crate::settings::options(&sp.path, &sp.file);
+        let rows = setting_rows(&sp, 0);
+        let loc_idx = rows.iter().position(|&r| r == SettingRow::PerfOverlayLoc).expect("F9 location row on Picture");
+        overlay::ask_panel_loc(LocationMode::Off);
+        sp.menu.page = 0;
+        sp.menu.cursor[0] = loc_idx;
+        act_on(&mut sp, CONFIRM);
+        act_on(&mut sp, RIGHT); // off -> district
+        act_on(&mut sp, CONFIRM);
+        assert_eq!(overlay::panel_loc(), LocationMode::District);
+        assert!(std::fs::read_to_string(&ini).unwrap().contains("perf_overlay_loc = district"));
+
+        act_on(&mut sp, CONFIRM);
+        act_on(&mut sp, RIGHT); // district -> coords
+        act_on(&mut sp, CONFIRM);
+        assert_eq!(overlay::panel_loc(), LocationMode::Coords);
+        assert!(std::fs::read_to_string(&ini).unwrap().contains("perf_overlay_loc = coords"));
+
+        overlay::ask_panel_loc(LocationMode::Off);
+        let _ = std::fs::remove_file(&ini);
+        let _ = std::fs::remove_dir(&dir);
+        unregister_coop_menu();
+        unregister_world_menu();
     }
 }

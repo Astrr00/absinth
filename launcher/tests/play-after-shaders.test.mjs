@@ -27,7 +27,7 @@ function fixture({ playAfterShaders = true } = {}) {
   const state = {
     process: undefined, starting: false, stopping: false, runtimeBusy: false, modsBusy: false, saveProfilesBusy: false,
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, setupBusy: null, setupResults: {},
-    tab: 'Play', autoPlayPending: false, shaderResult: undefined, telemetry: {}, pathStates: {},
+    tab: 'Play', autoPlayPending: false, shaderResult: undefined, shaderStats: {}, telemetry: {}, pathStates: {},
     config: { launch: { playAfterShaders, anisotropy: 'default', skipIntro: false } },
     launchFields, optionRangeSaveTimer: undefined, window: { clearTimeout() {} }, getLanguage: () => 'en',
     saveConfig: async () => {}, refreshSettingsViewPreservingFocus() {},
@@ -36,6 +36,7 @@ function fixture({ playAfterShaders = true } = {}) {
     setNotice(text, error = false) { state.notices.push([text, error]) },
     refineFailureNotice: status => ({ text: status.message, actions: [] }), refreshSettings() {}, refreshAchievements() {},
     updatePlayStatusStrip() {}, drawSettingsTabContent() {}, refreshPlaytime() {}, refreshSaveProfiles() {}, refreshVramUsage() {},
+    refreshBindings() {},
     flushPendingWrites: async () => {}, changePath: async () => true, t: String, backendText: String,
     refreshSetup: async () => {},
     async invoke(command, args) {

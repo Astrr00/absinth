@@ -80,6 +80,7 @@ export interface LaunchOptions {
   perfOverlay: boolean
   perfOverlayPos: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'
   perfOverlayOpacity: number
+  perfOverlayLoc: 'off' | 'district' | 'coords'
   hidePipelineBanner: boolean
   autoMinimize: boolean
   recordingAlias: boolean
@@ -201,7 +202,7 @@ export interface ProcessStatus {
   total: number | null
   failed: boolean
   cancelled: boolean
-  startupError: 'agility' | 'gameBuild' | null
+  startupError: 'agility' | 'gameBuild' | 'enhancedBarriers' | { d3d12: number } | null
 }
 
 export interface LogLine {
@@ -256,15 +257,16 @@ export interface Bindings {
   vehicleAutoCenter: AutoCenterMode
   nativeActions: boolean
   aircraftBumperYaw: boolean
+  autoPadLayout: boolean
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
   keys: Record<string, string[]>
 }
 
 export interface BindingsPayload {
-  path: string
-  exists: boolean
-  bindings: Bindings
+  source: { path: string; digest: string | null }
+  bindings: Bindings | null
+  error: string | null
 }
 
 export interface SetupCheck {
@@ -367,6 +369,8 @@ export interface ShortcutResult {
   path: string
 }
 
+export type PhotoFilter = 'all' | 'favorites'
+
 export interface PhotoItem {
   fileName: string
   sizeBytes: number
@@ -374,11 +378,29 @@ export interface PhotoItem {
   height: number | null
   modifiedAt: number
   createdAt: number | null
+  district?: string | null
+  favorite?: boolean
 }
 
 export interface PhotosPayload {
   folder: string
   photos: PhotoItem[]
+}
+
+export interface ConfigBackupSummary {
+  destination: string
+  includedPaths: boolean
+  includedSettingsIni: boolean
+  includedBindingsIni: boolean
+}
+
+export interface ConfigRestoreResult {
+  config: Config
+  restoredConfig: boolean
+  restoredSettingsIni: boolean
+  restoredBindingsIni: boolean
+  restoredCount: number
+  backupsCreated: number
 }
 
 export interface SessionSettingsSnapshot {
