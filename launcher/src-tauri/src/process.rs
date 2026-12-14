@@ -401,6 +401,12 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_RAIN_FIX",
     "LARP_DISCORD_RPC",
     "LARP_ACHIEVEMENT_SOUND",
+    "LARP_COOP_MODE",
+    "LARP_COOP_ADDR",
+    "LARP_COOP_PORT",
+    "LARP_COOP_NAME",
+    "LARP_COOP_SYNC_WORLD",
+    "LARP_COOP_HUD",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
     "LARP_DS_TRIGGER_STRENGTH",
@@ -684,6 +690,25 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         "LARP_ACHIEVEMENT_SOUND",
         if launch.achievement_sound { "1" } else { "0" },
     );
+    if launch.coop_mode != "off" && !launch.coop_mode.is_empty() {
+        child
+            .env("LARP_COOP_MODE", &launch.coop_mode)
+            .env("LARP_COOP_PORT", launch.coop_port.to_string());
+        let addr = launch.coop_addr.trim();
+        if !addr.is_empty() && launch.coop_mode == "join" {
+            child.env("LARP_COOP_ADDR", addr);
+        }
+        let name = launch.coop_name.trim();
+        if !name.is_empty() {
+            child.env("LARP_COOP_NAME", name);
+        }
+        if !launch.coop_sync_world {
+            child.env("LARP_COOP_SYNC_WORLD", "0");
+        }
+        if !launch.coop_hud {
+            child.env("LARP_COOP_HUD", "0");
+        }
+    }
     // GPU crash diagnostics: the engine's device-removed data (DRED) switch,
     // set only when on. Not managed: a `LARP_D3D12_DRED` a user set by hand
     // is a diagnostic override and still reaches the game with this off.
@@ -3029,5 +3054,76 @@ mod tests {
 
         // A core already named larp.exe is started as it is.
         assert_eq!(recording_alias(&alias).unwrap(), alias);
+    }
+
+    #[test]
+    fn play_manages_coop_envs_and_omits_when_off_or_shaders() {
+        for key in [
+            "LARP_COOP_MODE",
+            "LARP_COOP_ADDR",
+            "LARP_COOP_PORT",
+            "LARP_COOP_NAME",
+            "LARP_COOP_SYNC_WORLD",
+            "LARP_COOP_HUD",
+        ] {
+            assert!(is_managed_larp_env(key), "{key} must be managed");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("absinth.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let launch_env = |child: &Command, name: &str| {
+            child
+                .get_envs()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .and_then(|(_, value)| value.map(|v| v.to_owned()))
+        };
+
+        // Default off: none emitted.
+        let play_off = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(launch_env(&play_off, "LARP_COOP_MODE"), None);
+        assert_eq!(launch_env(&play_off, "LARP_COOP_PORT"), None);
+
+        // Join mode with custom fields: emitted for Play, never for Shaders.
+        config.launch.coop_mode = "join".into();
+        config.launch.coop_addr = "10.0.0.5".into();
+        config.launch.coop_port = 27077;
+        config.launch.coop_name = "Jason".into();
+        config.launch.coop_sync_world = false;
+        config.launch.coop_hud = false;
+
+        let play_join = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(launch_env(&play_join, "LARP_COOP_MODE"), Some("join".into()));
+        assert_eq!(launch_env(&play_join, "LARP_COOP_ADDR"), Some("10.0.0.5".into()));
+        assert_eq!(launch_env(&play_join, "LARP_COOP_PORT"), Some("27077".into()));
+        assert_eq!(launch_env(&play_join, "LARP_COOP_NAME"), Some("Jason".into()));
+        assert_eq!(launch_env(&play_join, "LARP_COOP_SYNC_WORLD"), Some("0".into()));
+        assert_eq!(launch_env(&play_join, "LARP_COOP_HUD"), Some("0".into()));
+
+        let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        assert_eq!(launch_env(&shaders, "LARP_COOP_MODE"), None);
+        assert_eq!(launch_env(&shaders, "LARP_COOP_PORT"), None);
+
+        // Loopback mode omits LARP_COOP_ADDR and default-true toggles.
+        config.launch.coop_mode = "loopback".into();
+        config.launch.coop_sync_world = true;
+        config.launch.coop_hud = true;
+        let play_loop = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(launch_env(&play_loop, "LARP_COOP_MODE"), Some("loopback".into()));
+        assert_eq!(launch_env(&play_loop, "LARP_COOP_ADDR"), None);
+        assert_eq!(launch_env(&play_loop, "LARP_COOP_SYNC_WORLD"), None);
+        assert_eq!(launch_env(&play_loop, "LARP_COOP_HUD"), None);
     }
 }

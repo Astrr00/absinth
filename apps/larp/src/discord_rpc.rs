@@ -11,10 +11,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use larp_game::discord_rpc::{
-    ActivityKind, Character, DEFAULT_MIN_UPDATE_INTERVAL, GameMode, IpcReply, MAX_WANTED_LEVEL,
-    Opcode, PresenceLocale, PresenceSnapshot, PresenceThrottle, TravelMode, detect_locale,
-    encode_handshake, encode_set_activity, format_activity, parse_ipc_reply, resolve_app_id,
-    rpc_enabled,
+    ActivityKind, ActivityPayload, Character, DEFAULT_MIN_UPDATE_INTERVAL, GameMode, IpcReply,
+    MAX_WANTED_LEVEL, Opcode, PresenceLocale, PresenceSnapshot, PresenceThrottle, TravelMode,
+    clamp_discord_field, detect_locale, encode_handshake, encode_set_activity, format_activity,
+    parse_ipc_reply, resolve_app_id, rpc_enabled,
 };
 use larp_game::hooks::Presence;
 
@@ -936,6 +936,47 @@ fn try_connect(rt: &RpcRuntime, cfg: &WorkerConfig) -> ConnectOutcome {
     ConnectOutcome::Unavailable
 }
 
+fn format_coop_badge(coop: &crate::coop::CoopPresence, locale: PresenceLocale) -> String {
+    use crate::coop::CoopPresenceMode;
+    match (coop.mode, locale) {
+        (CoopPresenceMode::Host, PresenceLocale::En) => {
+            format!("Co-op Host ({}/{})", coop.player_count, coop.max_players)
+        }
+        (CoopPresenceMode::Host, PresenceLocale::De) => {
+            format!("Koop-Host ({}/{})", coop.player_count, coop.max_players)
+        }
+        (CoopPresenceMode::Join, PresenceLocale::En) if coop.connected => {
+            format!("Co-op ({}/{})", coop.player_count, coop.max_players)
+        }
+        (CoopPresenceMode::Join, PresenceLocale::De) if coop.connected => {
+            format!("Koop ({}/{})", coop.player_count, coop.max_players)
+        }
+        (CoopPresenceMode::Join, PresenceLocale::En) => "Co-op Connecting".to_owned(),
+        (CoopPresenceMode::Join, PresenceLocale::De) => "Koop verbindet".to_owned(),
+        (CoopPresenceMode::Loopback, PresenceLocale::En) => "Co-op Loopback".to_owned(),
+        (CoopPresenceMode::Loopback, PresenceLocale::De) => "Koop-Loopback".to_owned(),
+    }
+}
+
+fn format_activity_with_coop(
+    snapshot: &PresenceSnapshot,
+    coop: Option<&crate::coop::CoopPresence>,
+    start_timestamp: u64,
+    locale: PresenceLocale,
+) -> ActivityPayload {
+    let mut activity = format_activity(snapshot, start_timestamp, locale);
+    let Some(coop) = coop else {
+        return activity;
+    };
+    let badge = format_coop_badge(coop, locale);
+    let enriched = match activity.state.take() {
+        Some(existing) => format!("{badge} · {existing}"),
+        None => badge,
+    };
+    activity.state = clamp_discord_field(&enriched);
+    activity
+}
+
 fn run_worker(rt: Arc<RpcRuntime>, cfg: WorkerConfig) {
     let pid = std::process::id();
     let start_ts = unix_now();
@@ -947,6 +988,8 @@ fn run_worker(rt: Arc<RpcRuntime>, cfg: WorkerConfig) {
     let mut rejected_app_id = false;
     let mut logged_unavailable = false;
     let mut last_gen: u64 = 0;
+    let mut latest_snapshot = PresenceSnapshot::default();
+    let mut last_coop: Option<crate::coop::CoopPresence> = None;
 
     let mut next_nonce = || {
         nonce_seq = nonce_seq.wrapping_add(1);
@@ -954,7 +997,7 @@ fn run_worker(rt: Arc<RpcRuntime>, cfg: WorkerConfig) {
     };
 
     loop {
-        // 1. Pull latest snapshot / check shutdown without holding the lock across pipe I/O.
+        // 1. Pull latest snapshot & Co-op session state without holding the lock across pipe I/O.
         let new_snapshot = {
             let state = rt.shared.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutdown {
@@ -967,8 +1010,23 @@ fn run_worker(rt: Arc<RpcRuntime>, cfg: WorkerConfig) {
                 None
             }
         };
+        let mut dirty = false;
         if let Some(snapshot) = new_snapshot {
-            let activity = format_activity(&snapshot, start_ts, cfg.locale);
+            latest_snapshot = snapshot;
+            dirty = true;
+        }
+        let coop_now = crate::coop::presence_summary();
+        if coop_now != last_coop {
+            last_coop = coop_now;
+            dirty = true;
+        }
+        if dirty {
+            let activity = format_activity_with_coop(
+                &latest_snapshot,
+                last_coop.as_ref(),
+                start_ts,
+                cfg.locale,
+            );
             throttle.set_desired(activity);
         }
 
@@ -1988,5 +2046,75 @@ mod tests {
             None
         );
         assert_eq!(unsafe { resolve_active_mission(true, 0, 0, mock_text_get) }, None);
+    }
+
+    #[test]
+    fn coop_presence_enriches_discord_state_across_modes_and_locales() {
+        use crate::coop::{CoopPresence, CoopPresenceMode};
+        use larp_game::discord_rpc::MAX_FIELD_CHARS;
+
+        let in_world = PresenceSnapshot {
+            mode: GameMode::InWorld,
+            district: Some("Ocean Beach".into()),
+            region: Some("Vice City".into()),
+            character: Some(Character::Jason),
+            travel: Some(TravelMode::Driving),
+            ..Default::default()
+        };
+
+        // Solo (Co-op inactive) must match base formatter byte-for-byte.
+        assert_eq!(
+            format_activity_with_coop(&in_world, None, 100, PresenceLocale::En),
+            format_activity(&in_world, 100, PresenceLocale::En)
+        );
+
+        let host = CoopPresence {
+            mode: CoopPresenceMode::Host,
+            connected: true,
+            player_count: 2,
+            max_players: 8,
+        };
+        let host_en = format_activity_with_coop(&in_world, Some(&host), 100, PresenceLocale::En);
+        assert_eq!(host_en.details.as_deref(), Some("Jason · Driving"));
+        assert_eq!(host_en.state.as_deref(), Some("Co-op Host (2/8) · Ocean Beach, Vice City"));
+        let host_de = format_activity_with_coop(&in_world, Some(&host), 100, PresenceLocale::De);
+        assert_eq!(host_de.state.as_deref(), Some("Koop-Host (2/8) · Ocean Beach, Vice City"));
+
+        let join = CoopPresence {
+            mode: CoopPresenceMode::Join,
+            connected: true,
+            player_count: 3,
+            max_players: 8,
+        };
+        let join_en = format_activity_with_coop(&in_world, Some(&join), 100, PresenceLocale::En);
+        assert_eq!(join_en.state.as_deref(), Some("Co-op (3/8) · Ocean Beach, Vice City"));
+
+        let join_connecting = CoopPresence { connected: false, player_count: 1, ..join };
+        let menu = PresenceSnapshot { mode: GameMode::MainMenu, ..Default::default() };
+        let conn_en = format_activity_with_coop(&menu, Some(&join_connecting), 100, PresenceLocale::En);
+        assert_eq!(conn_en.details.as_deref(), Some("Main Menu"));
+        assert_eq!(conn_en.state.as_deref(), Some("Co-op Connecting"));
+
+        let loopback = CoopPresence {
+            mode: CoopPresenceMode::Loopback,
+            connected: true,
+            player_count: 2,
+            max_players: 8,
+        };
+        let lb_en = format_activity_with_coop(&in_world, Some(&loopback), 100, PresenceLocale::En);
+        assert_eq!(lb_en.state.as_deref(), Some("Co-op Loopback · Ocean Beach, Vice City"));
+        let lb_de = format_activity_with_coop(&menu, Some(&loopback), 100, PresenceLocale::De);
+        assert_eq!(lb_de.state.as_deref(), Some("Koop-Loopback"));
+
+        // Ensure long district strings still respect Discord's 128-char maximum.
+        let long_world = PresenceSnapshot {
+            mode: GameMode::InWorld,
+            district: Some("A".repeat(140)),
+            ..Default::default()
+        };
+        let clamped = format_activity_with_coop(&long_world, Some(&host), 100, PresenceLocale::En);
+        let state = clamped.state.expect("clamped state");
+        assert!(state.chars().count() <= MAX_FIELD_CHARS);
+        assert!(state.starts_with("Co-op Host (2/8) · "));
     }
 }

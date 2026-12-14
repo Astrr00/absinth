@@ -14,7 +14,31 @@ export type Language =
   | 'pl'
   | 'tr'
   | 'ko'
-export type Tab = 'Play' | 'Achievements' | 'Photos' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Console'
+export type Tab = 'Play' | 'Achievements' | 'Photos' | 'Coop' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Console'
+export type CoopMode = 'off' | 'host' | 'join' | 'loopback'
+export type CoopPingErrorCode =
+  | 'invalid_address'
+  | 'invalid_port'
+  | 'dns_failed'
+  | 'socket_error'
+  | 'timeout'
+  | 'internal'
+
+export interface CoopPingResult {
+  reachable: boolean
+  rttMs: number | null
+  resolvedAddr: string | null
+  error: string | null
+  errorCode?: CoopPingErrorCode | null
+}
+
+export interface CoopFirewallResult {
+  allowed: boolean
+  cancelled: boolean
+  ruleName: string
+  port: number
+  error: string | null
+}
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
@@ -79,6 +103,12 @@ export interface LaunchOptions {
   mfgUnlocker: string
   playAfterShaders: boolean
   achievementSound: boolean
+  coopMode: CoopMode
+  coopAddr: string
+  coopPort: number
+  coopName: string
+  coopSyncWorld: boolean
+  coopHud: boolean
   activeGraphicsProfile?: string | null
   /** Settings -> Advanced -> Environment variables, one KEY=VALUE line each, comments kept. */
   customEnv: string[]

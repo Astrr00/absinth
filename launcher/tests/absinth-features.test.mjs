@@ -813,7 +813,7 @@ test('Absinth guardrails: #9d4edd accent, no Fluxer/Ko-fi buttons, zero VODKA re
 
   // 4. Zero "VODKA" branding regressions in user-facing UI strings across all 12 locales.
   globalThis.document = { documentElement: {} }
-  for (const file of ['../src/photos.ts', '../src/sessionHistory.ts', '../src/graphicsProfiles.ts', '../src/achievements.ts']) {
+  for (const file of ['../src/photos.ts', '../src/coop.ts', '../src/sessionHistory.ts', '../src/graphicsProfiles.ts', '../src/achievements.ts']) {
     assert.doesNotMatch(read(file), /\bVODKA\b/)
   }
   for (const code of ['en', ...languages]) {
@@ -823,4 +823,317 @@ test('Absinth guardrails: #9d4edd accent, no Fluxer/Ko-fi buttons, zero VODKA re
     assert.ok(!backendText(`Downloading VODKA v${version}…`).includes('VODKA'), code)
   }
   await setLanguage('en', null)
+})
+
+test('Co-op tab renders modes, LAN endpoint, port validation, and German translations', async () => {
+  const { coopModeBadge, formatCoopHostEndpoint, renderCoop, sanitizeCoopPort } = await import('../src/coop.ts')
+  assert.equal(coopModeBadge('off'), '')
+  assert.equal(coopModeBadge('host'), 'HOST')
+  assert.equal(coopModeBadge('join'), 'JOIN')
+  assert.equal(coopModeBadge('loopback'), 'TEST')
+
+  assert.equal(sanitizeCoopPort('27060'), 27060)
+  assert.equal(sanitizeCoopPort('65535'), 65535)
+  assert.equal(sanitizeCoopPort('0', 27060), 27060)
+  assert.equal(sanitizeCoopPort('70000', 27060), 27060)
+  assert.equal(sanitizeCoopPort('abc', 27060), 27060)
+
+  assert.equal(formatCoopHostEndpoint('192.168.1.42', 27060), '192.168.1.42:27060')
+  assert.equal(formatCoopHostEndpoint(null, 27061), '127.0.0.1:27061')
+
+  const baseLaunch = {
+    coopMode: 'off',
+    coopAddr: '192.168.1.99',
+    coopPort: 27060,
+    coopName: 'Lucia',
+    coopSyncWorld: true,
+    coopHud: true,
+  }
+
+  await setLanguage('en', null)
+  const offHtml = renderCoop({ launch: baseLaunch, localIp: '192.168.1.42', ready: true, busy: false, running: false })
+  assert.ok(offHtml.includes('Co-op is turned off'))
+  assert.ok(!offHtml.includes('data-coop-field="coopPort"'))
+
+  const hostHtml = renderCoop({
+    launch: { ...baseLaunch, coopMode: 'host' },
+    localIp: '192.168.1.42',
+    ready: true,
+    busy: false,
+    running: false,
+  })
+  assert.ok(hostHtml.includes('192.168.1.42:27060'))
+  assert.ok(hostHtml.includes('data-action="coop-copy-endpoint"'))
+  assert.ok(!hostHtml.includes('data-coop-field="coopAddr"'))
+  assert.ok(hostHtml.includes('Play Co-op'))
+
+  const joinHtml = renderCoop({
+    launch: { ...baseLaunch, coopMode: 'join' },
+    localIp: '192.168.1.42',
+    ready: true,
+    busy: false,
+    running: false,
+  })
+  assert.ok(joinHtml.includes('data-coop-field="coopAddr"'))
+  assert.ok(joinHtml.includes('192.168.1.99'))
+  assert.ok(!joinHtml.includes('data-action="coop-copy-endpoint"'))
+
+  await setLanguage('de', null)
+  const loopDeHtml = renderCoop({
+    launch: { ...baseLaunch, coopMode: 'loopback' },
+    localIp: '192.168.1.42',
+    ready: true,
+    busy: false,
+    running: false,
+  })
+  assert.ok(loopDeHtml.includes('Solo-Loopback-Test auf UDP 27060'))
+  assert.ok(loopDeHtml.includes('Koop starten'))
+  assert.ok(loopDeHtml.includes('Zeit &amp; Wetter synchronisieren'))
+  await setLanguage('en', null)
+})
+
+test('Co-op Connection Test, Host Firewall helper, and Play-tab Co-op banner render and wire Tauri commands cleanly', async () => {
+  globalThis.document = { documentElement: {} }
+  const { renderCoop, renderCoopPlayBanner, sanitizeCoopPort } = await import('../src/coop.ts')
+  const baseLaunch = {
+    coopMode: 'off',
+    coopAddr: '192.168.1.99',
+    coopPort: 27060,
+    coopName: 'Lucia',
+    coopSyncWorld: true,
+    coopHud: true,
+  }
+
+  await setLanguage('en', null)
+
+  // 1. Host mode exposes Allow in Firewall button + success / cancel / failure inline badges,
+  //    and hides the Join Test Connection row.
+  const hostIdle = renderCoop({
+    launch: { ...baseLaunch, coopMode: 'host' },
+    localIp: '192.168.1.42',
+    ready: true,
+    busy: false,
+    running: false,
+  })
+  assert.ok(hostIdle.includes('id="coop-firewall-btn"'))
+  assert.ok(hostIdle.includes('data-action="coop-allow-firewall"'))
+  assert.ok(hostIdle.includes('Allow in Firewall'))
+  assert.ok(!hostIdle.includes('id="coop-ping-btn"'))
+  assert.ok(!hostIdle.includes('id="coop-firewall-status"'))
+
+  const hostFwBusy = renderCoop({
+    launch: { ...baseLaunch, coopMode: 'host' },
+    localIp: '192.168.1.42',
+    ready: true,
+    busy: false,
+    running: false,
+    firewall: { busy: true, result: null },
+  })
+  assert.match(hostFwBusy, /id="coop-firewall-btn"[^>]*disabled/)
+  assert.ok(hostFwBusy.includes('Adding rule…'))
+
+  const hostFwOk = renderCoop({
+    launch: { ...baseLaunch, coopMode: 'host' },
+    localIp: '192.168.1.42',
+    ready: true,
+    busy: false,
+    running: false,
+    firewall: {
+      busy: false,
+      result: { allowed: true, cancelled: false, ruleName: 'Absinth Co-op UDP 27060', port: 27060, error: null },
+    },
+  })
+  assert.ok(hostFwOk.includes('class="coop-inline-badge is-ok" id="coop-firewall-status"'))
+  assert.ok(hostFwOk.includes('Firewall rule ready (UDP 27060)'))
+
+  const hostFwCancelled = renderCoop({
+    launch: { ...baseLaunch, coopMode: 'host' },
+    localIp: '192.168.1.42',
+    ready: true,
+    busy: false,
+    running: false,
+    firewall: {
+      busy: false,
+      result: { allowed: false, cancelled: true, ruleName: 'Absinth Co-op UDP 27060', port: 27060, error: 'canceled' },
+    },
+  })
+  assert.ok(hostFwCancelled.includes('class="coop-inline-badge is-warn" id="coop-firewall-status"'))
+  assert.ok(hostFwCancelled.includes('Firewall approval was canceled.'))
+
+  // Stale port result is suppressed when the configured port changes.
+  const hostFwStale = renderCoop({
+    launch: { ...baseLaunch, coopMode: 'host', coopPort: 27061 },
+    localIp: '192.168.1.42',
+    ready: true,
+    busy: false,
+    running: false,
+    firewall: {
+      busy: false,
+      result: { allowed: true, cancelled: false, ruleName: 'Absinth Co-op UDP 27060', port: 27060, error: null },
+    },
+  })
+  assert.ok(!hostFwStale.includes('id="coop-firewall-status"'))
+
+  // 2. Join mode exposes Test Connection button + testing / reachable / timeout inline badges,
+  //    and hides the Host Allow in Firewall button.
+  const joinIdle = renderCoop({
+    launch: { ...baseLaunch, coopMode: 'join' },
+    localIp: '192.168.1.42',
+    ready: true,
+    busy: false,
+    running: false,
+  })
+  assert.ok(joinIdle.includes('id="coop-ping-btn"'))
+  assert.ok(joinIdle.includes('data-action="coop-test-connection"'))
+  assert.ok(joinIdle.includes('Test Connection'))
+  assert.ok(!joinIdle.includes('id="coop-firewall-btn"'))
+
+  const joinTesting = renderCoop({
+    launch: { ...baseLaunch, coopMode: 'join' },
+    localIp: '192.168.1.42',
+    ready: true,
+    busy: false,
+    running: false,
+    ping: { testing: true, target: '192.168.1.99:27060', result: null },
+  })
+  assert.match(joinTesting, /id="coop-ping-btn"[^>]*disabled/)
+  assert.ok(joinTesting.includes('class="coop-inline-badge is-testing" id="coop-ping-status"'))
+  assert.ok(joinTesting.includes('Testing 192.168.1.99:27060…'))
+
+  const joinReachable = renderCoop({
+    launch: { ...baseLaunch, coopMode: 'join' },
+    localIp: '192.168.1.42',
+    ready: true,
+    busy: false,
+    running: false,
+    ping: {
+      testing: false,
+      target: '192.168.1.99:27060',
+      result: { reachable: true, rttMs: 12, resolvedAddr: '192.168.1.99:27060', error: null, errorCode: null },
+    },
+  })
+  assert.ok(joinReachable.includes('class="coop-inline-badge is-ok" id="coop-ping-status"'))
+  assert.ok(joinReachable.includes('Host reachable · 12 ms'))
+
+  const joinTimedOut = renderCoop({
+    launch: { ...baseLaunch, coopMode: 'join' },
+    localIp: '192.168.1.42',
+    ready: true,
+    busy: false,
+    running: false,
+    ping: {
+      testing: false,
+      target: '192.168.1.99:27060',
+      result: { reachable: false, rttMs: null, resolvedAddr: '192.168.1.99:27060', error: 'timed out', errorCode: 'timeout' },
+    },
+  })
+  assert.ok(joinTimedOut.includes('class="coop-inline-badge is-warn" id="coop-ping-status"'))
+  assert.ok(joinTimedOut.includes('Host unreachable or timed out'))
+
+  // 3. Play-tab Co-op banner renders nothing when off, and crisp purple banner with Configure + Turn off when active.
+  assert.equal(renderCoopPlayBanner(baseLaunch, '192.168.1.42'), '')
+
+  const playLoopback = renderCoopPlayBanner({ ...baseLaunch, coopMode: 'loopback' }, '192.168.1.42')
+  assert.ok(playLoopback.includes('id="play-coop-banner"'))
+  assert.ok(playLoopback.includes('Co-op active: Solo Loopback Test (UDP 27060)'))
+  assert.ok(playLoopback.includes('data-action="coop-open-tab"'))
+  assert.ok(playLoopback.includes('Configure'))
+  assert.ok(playLoopback.includes('data-action="coop-turn-off"'))
+  assert.ok(playLoopback.includes('Turn off'))
+
+  const playHost = renderCoopPlayBanner({ ...baseLaunch, coopMode: 'host' }, '192.168.1.42')
+  assert.ok(playHost.includes('Co-op active: Host Session (192.168.1.42:27060)'))
+  assert.ok(playHost.includes('>HOST<'))
+
+  const playHostNoIp = renderCoopPlayBanner({ ...baseLaunch, coopMode: 'host' }, null)
+  assert.ok(playHostNoIp.includes('Co-op active: Host Session (UDP 27060)'))
+
+  const playJoin = renderCoopPlayBanner({ ...baseLaunch, coopMode: 'join' }, '192.168.1.42')
+  assert.ok(playJoin.includes('Co-op active: Join Session (192.168.1.99:27060)'))
+  assert.ok(playJoin.includes('>JOIN<'))
+
+  await setLanguage('de', null)
+  const playDe = renderCoopPlayBanner({ ...baseLaunch, coopMode: 'loopback' }, '192.168.1.42')
+  assert.ok(playDe.includes('Koop aktiv: Solo-Loopback-Test (UDP 27060)'))
+  assert.ok(playDe.includes('Konfigurieren'))
+  assert.ok(playDe.includes('Ausschalten'))
+  const joinDeReachable = renderCoop({
+    launch: { ...baseLaunch, coopMode: 'join' },
+    localIp: '192.168.1.42',
+    ready: true,
+    busy: false,
+    running: false,
+    ping: {
+      testing: false,
+      target: '192.168.1.99:27060',
+      result: { reachable: true, rttMs: 9, resolvedAddr: '192.168.1.99:27060', error: null, errorCode: null },
+    },
+  })
+  assert.ok(joinDeReachable.includes('Host erreichbar · 9 ms'))
+  assert.ok(joinDeReachable.includes('Verbindung testen'))
+  await setLanguage('en', null)
+
+  // 4. VM-sandboxed main.ts handlers invoke coop_ping_host, coop_add_firewall_rule, and turnOffCoopMode cleanly.
+  const calls = []
+  const addrInput = { value: '10.0.0.5' }
+  const portInput = { value: '27065' }
+  const vmState = {
+    document: {
+      querySelector(sel) {
+        if (sel === '#coop-addr-input') return addrInput
+        if (sel === '#coop-port-input') return portInput
+        return null
+      },
+    },
+    config: { launch: { ...baseLaunch, coopMode: 'join' } },
+    tab: 'Coop',
+    coopPingTesting: false,
+    coopPingTarget: null,
+    coopPingResult: null,
+    coopPingRequest: 0,
+    coopFirewallBusy: false,
+    coopFirewallResult: null,
+    updateInstalling: false,
+    isBusyProcess: () => false,
+    sanitizeCoopPort,
+    t,
+    saveConfig: async label => { calls.push(['saveConfig', label]) },
+    renderPane() { calls.push('renderPane') },
+    updateChrome() { calls.push('updateChrome') },
+    async invoke(cmd, args) {
+      calls.push([cmd, { ...args }])
+      if (cmd === 'coop_ping_host') {
+        return { reachable: true, rttMs: 14, resolvedAddr: `${args.addr}:${args.port}`, error: null, errorCode: null }
+      }
+      if (cmd === 'coop_add_firewall_rule') {
+        return { allowed: true, cancelled: false, ruleName: `Absinth Co-op UDP ${args.port}`, port: args.port, error: null }
+      }
+      return null
+    },
+  }
+  runInNewContext(
+    compileMainFunctions(['runCoopPingTest', 'runCoopFirewallRule', 'turnOffCoopMode']),
+    vmState,
+  )
+
+  await vmState.runCoopPingTest()
+  assert.equal(vmState.config.launch.coopAddr, '10.0.0.5')
+  assert.equal(vmState.config.launch.coopPort, 27065)
+  assert.equal(vmState.coopPingTesting, false)
+  assert.equal(vmState.coopPingResult.reachable, true)
+  assert.equal(vmState.coopPingResult.rttMs, 14)
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'coop_ping_host' && c[1].addr === '10.0.0.5' && c[1].port === 27065))
+
+  vmState.config.launch.coopMode = 'host'
+  await vmState.runCoopFirewallRule()
+  assert.equal(vmState.coopFirewallBusy, false)
+  assert.equal(vmState.coopFirewallResult.allowed, true)
+  assert.equal(vmState.coopFirewallResult.port, 27065)
+  assert.ok(calls.some(c => Array.isArray(c) && c[0] === 'coop_add_firewall_rule' && c[1].port === 27065))
+
+  vmState.tab = 'Play'
+  vmState.turnOffCoopMode()
+  assert.equal(vmState.config.launch.coopMode, 'off')
+  assert.equal(vmState.coopPingResult, null)
+  assert.equal(vmState.coopFirewallResult, null)
 })

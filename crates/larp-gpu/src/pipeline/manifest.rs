@@ -111,6 +111,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WEATHER_FIX",
     "LARP_DISCORD_RPC",
     "LARP_DISCORD_APP_ID",
+    "LARP_COOP_MODE",
+    "LARP_COOP_ADDR",
+    "LARP_COOP_PORT",
+    "LARP_COOP_NAME",
+    "LARP_COOP_SYNC_WORLD",
+    "LARP_COOP_HUD",
     "LARP_VSYNC",
     "LARP_DISPLAY_SYNC",
     "LARP_NO_TEARING",
@@ -802,6 +808,8 @@ mod tests {
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND", "LARP_PSO_FIRST_BIND_GATE",
             "LARP_ULTRAWIDE", "LARP_RESOLUTION", "LARP_LAZY_PIPELINES",
             "LARP_DISCORD_RPC", "LARP_DISCORD_APP_ID", "LARP_ACHIEVEMENT_SOUND",
+            "LARP_COOP_MODE", "LARP_COOP_ADDR", "LARP_COOP_PORT",
+            "LARP_COOP_NAME", "LARP_COOP_SYNC_WORLD", "LARP_COOP_HUD",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

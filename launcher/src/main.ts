@@ -2,6 +2,7 @@ import { runtimePlan, vendor } from './runtimePlan'
 import { updateFrameMetrics } from './frameMetrics'
 import { playAchievementChime, renderAchievements, renderAchievementsList, type AchievementsViewState } from './achievements'
 import { clearAllPhotoUrls, copyPhotoToClipboard, photoCacheKey, photoMimeType, renderPhotos, revokeStalePhotoUrls, type PhotoCacheEntry, type PhotosViewState } from './photos'
+import { coopModeBadge, renderCoop, renderCoopPlayBanner, sanitizeCoopPort, type CoopViewState } from './coop'
 import { renderSessionHistoryCard, type SessionHistoryViewState } from './sessionHistory'
 import { graphicsProfileDisplayName, renderGraphicsProfilesSection, renderQuickGraphicsProfiles } from './graphicsProfiles'
 import { renderMods, type ModChange, type ModList } from './mods'
@@ -10,6 +11,7 @@ import { parseCustomEnv, type CustomEnvProblem } from './customEnv'
 import { ShaderStats } from './shaderStats'
 import './achievements.css'
 import './photos.css'
+import './coop.css'
 import './sessionHistory.css'
 import './mods.css'
 import { invoke } from '@tauri-apps/api/core'
@@ -81,6 +83,9 @@ import type {
   Bootstrap,
   CloseAppResult,
   Config,
+  CoopFirewallResult,
+  CoopMode,
+  CoopPingResult,
   Definition,
   DisplayInfo,
   GraphicsProfile,
@@ -126,6 +131,7 @@ const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Play', label: 'Play', icon: icons.play },
   { id: 'Achievements', label: 'Achievements', icon: icons.trophy },
   { id: 'Photos', label: 'Photos', icon: icons.photos },
+  { id: 'Coop', label: 'Co-op', icon: icons.coop },
   { id: 'Setup', label: 'PC Setup', icon: icons.setup },
   { id: 'Settings', label: 'Settings', icon: icons.settings },
   { id: 'Mods', label: 'Mods', icon: icons.mods },
@@ -376,6 +382,141 @@ let sessionHistoryBusy = false
 let graphicsProfiles: GraphicsProfile[] = []
 let graphicsProfilesRequest = 0
 let graphicsProfilesBusy = false
+
+let coopLocalIp: string | null = null
+let coopIpLoaded = false
+let coopPingTesting = false
+let coopPingTarget: string | null = null
+let coopPingResult: CoopPingResult | null = null
+let coopPingRequest = 0
+let coopFirewallBusy = false
+let coopFirewallResult: CoopFirewallResult | null = null
+
+function coopViewState(): CoopViewState {
+  return {
+    launch: config.launch,
+    localIp: coopLocalIp,
+    ready,
+    busy: starting || stopping || runtimeBusy || updateInstalling,
+    running: !!process?.active,
+    ping: {
+      testing: coopPingTesting,
+      target: coopPingTarget,
+      result: coopPingResult,
+    },
+    firewall: {
+      busy: coopFirewallBusy,
+      result: coopFirewallResult,
+    },
+  }
+}
+
+async function refreshCoopLocalIp(): Promise<void> {
+  if (coopIpLoaded) return
+  coopIpLoaded = true
+  try {
+    coopLocalIp = await invoke<string | null>('coop_local_ip')
+    if (tab === 'Coop') renderPane()
+    else if (tab === 'Play' && config.launch.coopMode === 'host') renderPane()
+  } catch {
+    coopLocalIp = null
+  }
+}
+
+async function runCoopPingTest(): Promise<void> {
+  if (coopPingTesting || isBusyProcess() || updateInstalling) return
+  const addrInput = document.querySelector<HTMLInputElement>('#coop-addr-input')
+  const portInput = document.querySelector<HTMLInputElement>('#coop-port-input')
+  let changed = false
+  if (addrInput) {
+    const nextAddr = addrInput.value.trim().slice(0, 128) || '127.0.0.1'
+    if (nextAddr !== config.launch.coopAddr) {
+      config.launch.coopAddr = nextAddr
+      addrInput.value = nextAddr
+      changed = true
+    }
+  }
+  if (portInput) {
+    const nextPort = sanitizeCoopPort(portInput.value, config.launch.coopPort || 27060)
+    if (nextPort !== config.launch.coopPort) {
+      config.launch.coopPort = nextPort
+      portInput.value = String(nextPort)
+      changed = true
+    }
+  }
+  if (changed) void saveConfig(t('Co-op')).catch(() => undefined)
+
+  const addr = config.launch.coopAddr.trim() || '127.0.0.1'
+  const port = config.launch.coopPort || 27060
+  const request = ++coopPingRequest
+  coopPingTesting = true
+  coopPingTarget = `${addr}:${port}`
+  coopPingResult = null
+  if (tab === 'Coop') renderPane()
+  try {
+    const result = await invoke<CoopPingResult>('coop_ping_host', { addr, port })
+    if (request !== coopPingRequest) return
+    coopPingResult = result
+  } catch (error) {
+    if (request !== coopPingRequest) return
+    coopPingResult = {
+      reachable: false,
+      rttMs: null,
+      resolvedAddr: null,
+      error: error instanceof Error ? error.message : String(error),
+      errorCode: 'internal',
+    }
+  } finally {
+    if (request === coopPingRequest) {
+      coopPingTesting = false
+      if (tab === 'Coop') renderPane()
+    }
+  }
+}
+
+async function runCoopFirewallRule(): Promise<void> {
+  if (coopFirewallBusy || isBusyProcess() || updateInstalling) return
+  const portInput = document.querySelector<HTMLInputElement>('#coop-port-input')
+  if (portInput) {
+    const nextPort = sanitizeCoopPort(portInput.value, config.launch.coopPort || 27060)
+    if (nextPort !== config.launch.coopPort) {
+      config.launch.coopPort = nextPort
+      portInput.value = String(nextPort)
+      void saveConfig(t('Co-op')).catch(() => undefined)
+    }
+  }
+  const port = config.launch.coopPort || 27060
+  coopFirewallBusy = true
+  coopFirewallResult = null
+  if (tab === 'Coop') renderPane()
+  try {
+    coopFirewallResult = await invoke<CoopFirewallResult>('coop_add_firewall_rule', { port })
+  } catch (error) {
+    coopFirewallResult = {
+      allowed: false,
+      cancelled: false,
+      ruleName: `Absinth Co-op UDP ${port}`,
+      port,
+      error: error instanceof Error ? error.message : String(error),
+    }
+  } finally {
+    coopFirewallBusy = false
+    if (tab === 'Coop') renderPane()
+  }
+}
+
+function turnOffCoopMode(): void {
+  if (config.launch.coopMode === 'off' || isBusyProcess() || updateInstalling) return
+  config.launch.coopMode = 'off'
+  coopPingRequest++
+  coopPingTesting = false
+  coopPingTarget = null
+  coopPingResult = null
+  coopFirewallResult = null
+  void saveConfig(t('Co-op')).catch(() => undefined)
+  if (tab === 'Play' || tab === 'Coop') renderPane()
+  else updateChrome()
+}
 
 function achievementViewState(): AchievementsViewState {
   return {
@@ -1354,6 +1495,7 @@ function ingestLogMetrics(line: LogLine): void {
 
 function getPageTitleHtml(): string {
   if (tab === 'Setup') return esc(t('PC Setup'))
+  if (tab === 'Coop') return esc(t('Co-op'))
   if (tab !== 'Play') return esc(t(tab))
   if (process?.active && process.kind === 'play') return tx('Playing')
   if (process?.active && process.kind === 'shaders') return esc(t('Prepare Shaders'))
@@ -1379,6 +1521,8 @@ function getTopbarSubtitle(): string {
           : t('{0} photos', count.toLocaleString(getLanguage()))
         : t('In-game photo gallery')
     }
+    case 'Coop':
+      return t('Free-roam UDP multiplayer (Beta)')
     case 'Setup':
       return t('Check your PC for common problems.')
     case 'Settings':
@@ -1472,6 +1616,17 @@ function updateChrome(): void {
     } else {
       achBadge.hidden = false
       achBadge.textContent = `${achievements.unlockedCount}/${achievements.totalCount}`
+    }
+  }
+
+  const coopBadge = el('nav-badge-coop')
+  if (coopBadge) {
+    const label = coopModeBadge(config?.launch?.coopMode ?? 'off')
+    if (!label) {
+      coopBadge.hidden = true
+    } else {
+      coopBadge.hidden = false
+      coopBadge.textContent = label
     }
   }
 
@@ -2167,6 +2322,7 @@ function renderPlay(): string {
       <section class="play-status-strip" id="play-status-strip" aria-label="${tx('Total playtime')}">
         ${renderPlayStatusStripInner()}
       </section>
+      ${renderCoopPlayBanner(config.launch, coopLocalIp, starting || stopping || runtimeBusy || updateInstalling || !!process?.active)}
       <section class="live-panel" id="hero-telemetry" aria-label="${tx('Live game stats')}" hidden>
         <div class="live-stat">
           <span class="live-stat-label">${tx('Frame rate')}</span>
@@ -4076,6 +4232,9 @@ function renderPane(): void {
     case 'Photos':
       replaceContent(pane, renderPhotos(photosViewState()))
       break
+    case 'Coop':
+      replaceContent(pane, renderCoop(coopViewState()))
+      break
     case 'Setup':
       replaceContent(pane, renderSetup())
       if (document.activeElement?.id === 'saves-heading') document.activeElement.scrollIntoView({ block: 'start' })
@@ -4858,7 +5017,12 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: LaunchOptions[key
   }
   Object.assign(config.launch, { [key]: value })
   const field = launchFields.find(f => f.key === key)
-  const label = key === 'resolution' ? t('Resolution') : key === 'monitor' ? t('Display Monitor') : t(field?.label ?? key)
+  const label =
+    key === 'resolution' ? t('Resolution')
+    : key === 'monitor' ? t('Display Monitor')
+    : key === 'coopSyncWorld' ? t('Sync time & weather')
+    : key === 'coopHud' ? t('In-game Co-op HUD')
+    : t(field?.label ?? key)
   const choice = field?.choices?.find(([id]) => id === String(value))
   const valStr = choice ? launchChoiceLabel(choice[1])
     : key === 'monitor' ? (String(value) === 'auto' ? t('Primary monitor (Auto)') : String(value))
@@ -5286,6 +5450,7 @@ function selectTab(next: Tab, focus = false): void {
       void refreshSaveProfiles()
       void refreshSessionHistory()
       void refreshGraphicsProfiles()
+      if (config.launch.coopMode === 'host') void refreshCoopLocalIp()
     }
     if (tab === 'Settings') {
       void refreshMonitors()
@@ -5297,6 +5462,7 @@ function selectTab(next: Tab, focus = false): void {
     if (tab === 'Mods') void refreshMods()
     if (tab === 'Achievements') void refreshAchievements()
     if (tab === 'Photos') void refreshPhotos()
+    if (tab === 'Coop') void refreshCoopLocalIp()
   }
   if (focus) el('tab-' + next)?.focus()
 }
@@ -5326,6 +5492,26 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'photos-refresh':
       await refreshPhotos()
+      break
+    case 'coop-copy-endpoint': {
+      const endpoint = triggerBtn?.dataset.endpoint ?? ''
+      if (endpoint) {
+        await navigator.clipboard.writeText(endpoint)
+        if (triggerBtn) flashCopied(triggerBtn, 1600)
+      }
+      break
+    }
+    case 'coop-test-connection':
+      await runCoopPingTest()
+      break
+    case 'coop-allow-firewall':
+      await runCoopFirewallRule()
+      break
+    case 'coop-open-tab':
+      selectTab('Coop')
+      break
+    case 'coop-turn-off':
+      turnOffCoopMode()
       break
     case 'photos-enable-export':
       setLaunchOptionValue('photoExport', true)
@@ -5943,6 +6129,19 @@ function wireEvents(): void {
       } else if (button.dataset.photoDelete) {
         photoConfirmDelete = button.dataset.photoDelete
         renderPane()
+      } else if (button.dataset.coopMode) {
+        const nextMode = button.dataset.coopMode as CoopMode
+        if (config.launch.coopMode !== nextMode) {
+          config.launch.coopMode = nextMode
+          coopPingRequest++
+          coopPingTesting = false
+          coopPingTarget = null
+          coopPingResult = null
+          coopFirewallResult = null
+          void saveConfig(t('Co-op')).catch(() => undefined)
+          if (tab === 'Coop') renderPane()
+          else updateChrome()
+        }
       } else if (button.dataset.photoCancelDelete) {
         photoConfirmDelete = null
         renderPane()
@@ -6106,6 +6305,37 @@ function wireEvents(): void {
         const label = t(field?.label ?? key)
         const valStr = field?.unit === '%' ? `${num}%` : String(num)
         void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
+      }
+    } else if (target.dataset.coopField) {
+      const field = target.dataset.coopField as 'coopAddr' | 'coopPort' | 'coopName'
+      if (field === 'coopPort') {
+        const port = sanitizeCoopPort(target.value, config.launch.coopPort || 27060)
+        config.launch.coopPort = port
+        target.value = String(port)
+        coopPingRequest++
+        coopPingTesting = false
+        coopPingTarget = null
+        coopPingResult = null
+        coopFirewallResult = null
+      } else if (field === 'coopAddr') {
+        const addr = target.value.trim().slice(0, 128)
+        config.launch.coopAddr = addr || '127.0.0.1'
+        target.value = config.launch.coopAddr
+        coopPingRequest++
+        coopPingTesting = false
+        coopPingTarget = null
+        coopPingResult = null
+      } else if (field === 'coopName') {
+        const name = target.value.trim().slice(0, 24)
+        config.launch.coopName = name
+        target.value = name
+      }
+      void saveConfig(t('Co-op')).catch(() => undefined)
+      if (tab === 'Coop') {
+        const statusChip = document.querySelector<HTMLElement>('.coop-status-chip')
+        const endpointEl = document.querySelector<HTMLElement>('.coop-endpoint')
+        const copyBtn = document.querySelector<HTMLButtonElement>('[data-action="coop-copy-endpoint"]')
+        if (endpointEl || copyBtn || statusChip) renderPane()
       }
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
@@ -6546,6 +6776,7 @@ function mountShell(): void {
                 <span class="nav-label">${tx(item.label)}</span>
                 <span class="nav-meta">
                   ${item.id === 'Achievements' ? '<span class="nav-pill" id="nav-badge-achievements" hidden>0</span>' : ''}
+                  ${item.id === 'Coop' ? '<span class="nav-pill coop-active" id="nav-badge-coop" hidden></span>' : ''}
                   ${item.id === 'Runtimes' ? '<span class="nav-pill" id="nav-badge-runtimes" hidden>0</span>' : ''}
                   ${item.id === 'Setup' ? '<span class="nav-pill" id="nav-badge-setup" hidden>0</span>' : ''}
                   ${item.id === 'Console' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
@@ -6759,6 +6990,9 @@ async function main(): Promise<void> {
   void refreshSessionHistory()
   void refreshGraphicsProfiles()
   void refreshPhotos()
+  if (config.launch.coopMode === 'host') {
+    void refreshCoopLocalIp()
+  }
   if (config.paths.larpExe) {
     void refreshRuntimes(false)
   }

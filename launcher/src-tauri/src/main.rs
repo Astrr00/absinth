@@ -3,6 +3,7 @@
 mod achievements;
 mod bindings;
 mod config;
+mod coop_net;
 mod cpu;
 mod graphics_profiles;
 mod hardware;
@@ -137,6 +138,31 @@ fn display_info() -> Option<hardware::DisplayInfo> {
 #[tauri::command(async)]
 fn list_monitors() -> Vec<hardware::MonitorInfo> {
     hardware::list_monitors()
+}
+
+/// Best-effort local LAN IPv4 address for the Co-op Host card (no packets sent).
+#[tauri::command]
+fn coop_local_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then(|| ip.to_string())
+}
+
+/// Pre-launch Co-op UDP reachability / RTT test (runs off the UI thread).
+#[tauri::command]
+async fn coop_ping_host(addr: String, port: u16) -> coop_net::CoopPingResult {
+    async_runtime::spawn_blocking(move || coop_net::ping_host(&addr, port))
+        .await
+        .unwrap_or_else(|error| coop_net::CoopPingResult::internal_error(error.to_string()))
+}
+
+/// One-click inbound Windows Defender Firewall rule helper for Co-op Host mode.
+#[tauri::command]
+async fn coop_add_firewall_rule(port: u16) -> Reply<coop_net::CoopFirewallResult> {
+    async_runtime::spawn_blocking(move || reply(coop_net::add_firewall_rule(port)))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// Pre-Flight VRAM check (#915): live per-process dedicated GPU memory usage.
@@ -968,6 +994,9 @@ fn main() {
             hardware_info,
             display_info,
             list_monitors,
+            coop_local_ip,
+            coop_ping_host,
+            coop_add_firewall_rule,
             vram_usage,
             close_vram_app,
             playtime_status,

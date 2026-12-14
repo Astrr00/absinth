@@ -1,6 +1,6 @@
 # Absinth
 
-**Absinth** is a Windows x64 fork of [VODKA](https://github.com/skuza-oss/vodka) (originally by **skuza**, based on `larp`), an Xbox Series compatibility layer that runs the title from a copy you supply. Building on VODKA v0.7.0's performance and rendering work, Absinth adds offline console achievements, Discord Rich Presence, local photo export, customizable F9 overlays with live temperatures, and extra launcher quality-of-life and hardware tools.
+**Absinth** is a Windows x64 fork of [VODKA](https://github.com/skuza-oss/vodka) (originally by **skuza**, based on `larp`), an Xbox Series compatibility layer that runs the title from a copy you supply. Building on VODKA v0.7.0's performance and rendering work, Absinth adds offline console achievements, Discord Rich Presence, an in-launcher Photos gallery with automatic export, one-click graphics profiles, session performance history, customizable F9 overlays with live temperatures, experimental direct-UDP Free-Roam Co-op, and extra launcher quality-of-life and hardware tools.
 
 - **Releases & Updates:** [github.com/Astrr00/absinth/releases](https://github.com/Astrr00/absinth/releases) *(the launcher checks only this repository for updates)*
 - **Upstream Base:** [skuza-oss/vodka](https://github.com/skuza-oss/vodka)
@@ -11,16 +11,20 @@
 
 Compared to upstream VODKA v0.7.0, Absinth adds:
 
-- **Offline Console Achievements (`Achievements` tab + in-game toast):** Evaluates and tracks all 55 Xbox Series X|S achievements (1,000 Gamerscore) completely offline using the title's own achievement logic — preserving console cheat-blocking, catching up progress from existing saves, auto-unlocking Platinum when all 54 regular achievements are earned, showing a 5-second in-game unlock toast, and presenting a full **Achievements** tab with Gamerscore/tier overview, filters, live search, spoiler hiding/reveal, and English/German descriptions.
-- **Discord Rich Presence:** Built-in zero-dependency Windows Named Pipe Discord IPC client displaying your live district & region (in the active game language), active mission/chapter/activity, playable character (Jason / Lucia), wanted level (1–6 stars), travel mode, and session timer. Enabled by default and toggleable under **Settings → Game & Paths**.
-- **Local Photo Mode & Phone Camera Export + Ultrawide Fix:** Automatically exports Phone Camera and Photo Mode shots losslessly as `.jpg` files into `<data_dir>\7952987A\Photos` (including existing saved photos) with an **Open Photos Folder** button, and fixes horizontal stretching on unfiltered ultrawide phone photos.
+- **Offline Console Achievements (`Achievements` tab + in-game toast & chime):** Evaluates and tracks all 55 Xbox Series X|S achievements (1,000 Gamerscore) completely offline using the title's own achievement logic — preserving console cheat-blocking, catching up progress from existing saves, auto-unlocking Platinum when all 54 regular achievements are earned, showing a 5-second in-game unlock toast with an optional Xbox-style **Unlock sound** chime (**Test sound** preview, `LARP_ACHIEVEMENT_SOUND=0` to mute), presenting a full **Achievements** tab with Gamerscore/tier overview, filters, live search, spoiler hiding/reveal, and English/German descriptions, plus **Export backup** / **Restore backup** JSON tools with schema validation and automatic `.json.bak` safety backup.
+- **Discord Rich Presence:** Built-in zero-dependency Windows Named Pipe Discord IPC client displaying your live district & region (in the active game language), active mission/chapter/activity, playable character (Jason / Lucia), wanted level (1–6 stars), travel mode, live **Co-op** session status when active, and session timer. Enabled by default and toggleable under **Settings → Game & Paths**.
+- **Photos Gallery Tab + Local Photo Export & Ultrawide Fix:** Automatically exports Phone Camera and Photo Mode shots losslessly as `.jpg` files into `<data_dir>\7952987A\Photos` (including existing saved photos) and browses them right inside the launcher's **Photos** tab — complete with a thumbnail grid (resolution badges, file size, date), fullscreen lightbox (`ArrowLeft` / `ArrowRight` / `Escape`), one-click **Copy** to clipboard (PNG image with Win32 `CF_HDROP` file fallback), two-step **Delete** confirmation, and **Open Folder** — plus an unfiltered ultrawide phone-photo aspect fix.
+- **Free-Roam Co-op (Beta — Retail 1.0.2.1):** Strictly opt-in direct-UDP Free-Roam Co-op for up to **8 players** over LAN or mesh VPN (**Tailscale** / **ZeroTier**) with a 30-second **Solo Loopback Test**, pre-launch **Test Connection** ping check, one-click **Allow in Firewall** helper, Play-tab active banner, color-coded minimap blips, smoothed ped/vehicle sync, live **F10 → Co-op** controls (HUD toggle, World Sync toggle, **Teleport to Peer**), and Discord Rich Presence integration — while keeping Xbox Live & Rockstar servers 100% blocked. See [Free-Roam Co-op (Beta)](#free-roam-co-op-beta).
 - **Customizable F9 Performance Overlay + Live Temperatures:** Place the F9 HUD in any of the **4 screen corners**, adjust background **opacity (25%–100%)** with crisp text and bars (both in **Settings → Graphics** and live in **F10 → Picture**), and view live non-admin **GPU/CPU temperatures**.
 - **Launcher Quality of Life:**
+  - **Session Performance History (`Last session` card on Play):** Records up to the last **100 sessions** independently of the F9 overlay (`<data_dir>\7952987A\session-history.json`) with **Avg FPS** (and average frame time in `ms`), **1% Low**, **0.1% Low**, **p95** / **p99**, **Hitches**, **VRAM Peak MB**, and active settings tags, plus a side-by-side **Compare sessions** (**Baseline (A)** vs. **Target (B)**) delta table.
+  - **One-Click Graphics Profiles:** Switch between 3 built-in starter presets (**8 GB Smooth**, **Max Visual Quality**, **Balanced VRR + FG** — preserving your resolution & ultrawide settings) or **Save current** (optionally including resolution & ultrawide), **Rename**, and **Delete** custom presets from **Play** or **Settings → Graphics**.
+  - **Run as `larp.exe` for Clip Recorders:** Opt-in toggle under **Settings → Game & Paths** (default off) that launches via an auto-synced `larp.exe` hard link beside `absinth.exe` so clip recorders such as **Medal** recognize the game automatically.
   - **Pre-Flight Background VRAM Check** on the Play page showing apps currently holding GPU memory with safe `WM_CLOSE` buttons.
   - **Total Playtime Tracker** persisting cumulative hours and sessions across launches.
   - **Save Profiles** under **Settings → Game & Paths** to create, clone, rename, switch (with atomic rollback), and manage separate save sets safely.
   - **Display Monitor Selection** (`LARP_MONITOR`) for multi-monitor setups, **Quick-Play Desktop Shortcut** (`--play`), remembered maximized window state, **Play after preparing shaders**, **Custom environment variables**, and a purple default theme.
-- **Display Sync, Image Quality & Upscaling Controls:** Live **Display sync** (`No tearing`, `VRR (FreeSync / G-SYNC)`, `VSync`, `Allow tearing`) in **Settings → Graphics** and **F10 → Picture** (with F9 `Sync` and `Present CPU` readouts), custom upscaler scales (**33%–100%** with Series S safety clamping above `77%`), opt-in **DLSS-G HUD recomposition** (`LARP_FRAME_GENERATION_UI=1`) for sharper HUD text and subtitles on separate UI planes, **Automatic mip bias (`auto-soft`)**, **Minimum anisotropic filtering** (`2×`–`16×`), and a live **Lens Flares** toggle (`build 1.0.2.1`).
+- **Display Sync, Image Quality, Ultrawide & Weather Controls:** Live **Display sync** (`No tearing`, `VRR (FreeSync / G-SYNC)`, `VSync`, `Allow tearing`) in **Settings → Graphics** and **F10 → Picture** (with F9 `Sync` and `Present CPU` readouts), custom upscaler scales (**33%–100%** with Series S safety clamping above `77%`), opt-in **DLSS-G HUD recomposition** (`LARP_FRAME_GENERATION_UI=1`) for sharper HUD text and subtitles on separate UI planes, **Automatic mip bias (`auto-soft`)**, **Minimum anisotropic filtering** (`2×`–`16×`), live **HDR10 UI Paper White** (`80–500` nits), **Ultrawide pause map & minimap aspect fix** (`21:9` / `32:9` / `16:10`), a live **Lens Flares** toggle (`build 1.0.2.1`), and **Rain Fix** / **Dynamic Weather Fix** plus live weather & time controls.
 - **Hardware Checks, 8 GB VRAM & Stability:** Live non-admin WDDM HAGS driver detection, separate RivaTuner overlay vs. MSI Afterburner warnings, StarDesk virtual GPU deduplication, primary monitor refresh-rate check, MMCSS audio service check, FPS-cap × Frame Generation & 8 GB VRAM/ultrawide warnings, streaming VRAM headroom tracking & idle fixed-tile heap trimming, sharded texture-event worker pool & adaptive DirectStorage staging, 16-thread CPU priority capping + idle-priority thread floor above driver background compilation, and first-bind NVIDIA pipeline crash serialization.
 
 ## Requirements
@@ -51,7 +55,9 @@ If the mouse pointer stays visible while you use a controller, try setting `LARP
 
 Keep `absinth-launcher.exe` beside `absinth.exe`. Start on **Play**, choose your game folder and install the recommended files under **Runtimes**. Use **Repair** for files that fail verification. Set graphics options on **Play** and remap keys in **Settings → Controls**. Changes save automatically. If the launcher reports a missing Microsoft Edge WebView2 Runtime, install or repair the Evergreen Runtime and reopen the launcher. The `absinth.exe` command line works without WebView2.
 
-To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro Movies** before starting the game.
+To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro Movies** before starting the game. If a clip recorder such as **Medal** expects the original `larp.exe` process name, enable **Settings → Game & Paths → Run as larp.exe for Clip Recorders** (off by default); the launcher maintains an up-to-date `larp.exe` hard link (or copy fallback) beside `absinth.exe`.
+
+On **Play**, you can switch **Graphics Profiles** (**8 GB Smooth**, **Max Visual Quality**, **Balanced VRR + FG**, or your own custom presets saved under **Settings → Graphics**) in one click and review your **Last session** performance card (Avg FPS, 1%/0.1% Lows, p95/p99, Hitches, VRAM Peak MB, and A/B **Compare sessions** across the last 100 sessions). Use the **Photos** tab to browse, view fullscreen, copy to clipboard, or delete exported in-game `.jpg` photos, and the **Achievements** tab to preview/toggle the unlock chime or export/restore `achievements.json` backups (automatic `.json.bak` safety backup before restore).
 
 **Go back to an older version** in **Settings → Game & Paths → Previous versions**. Select an eligible stable Absinth release from `v0.1.0` onward, then confirm **Install and restart**. This changes the Absinth launcher and runtime together. Game files, saves and caches stay in place. Older launchers may ignore newer settings, so keep a copy of custom settings and shaders. Use **Check updates** to return to the latest release.
 
@@ -130,7 +136,7 @@ For command-line use, `LARP_MODS_DIR` adds a search folder and `LARP_NO_MODS=1` 
 
 ### Ultrawide (built-in VI-Ultrawide)
 
-Turn on **Ultrawide** in the launcher's Graphics page (or set `LARP_ULTRAWIDE=1`) to play at your monitor's own resolution: 21:9, 32:9 or any other shape, with the HUD and menus laid out for it and the loading art fitted. It is [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) by **outcome**, built into `absinth.exe` (no `dxgi.dll` needed). Its options (a fixed `res_x`/`res_y` instead of the monitor's, `fov_scale`, `hud_scale`, `disable_upscaling`, ...) are in `ultrawide\uw-options.ini` beside `absinth.exe`, created on the first start with it on. Off by default; 16:9 players need nothing.
+Turn on **Ultrawide** in the launcher's Graphics page (or set `LARP_ULTRAWIDE=1`) to play at your monitor's own resolution: 21:9, 32:9 or any other shape, with the HUD, menus, pause map, and minimap laid out aspect-correctly and the loading art fitted. Built-in pause map fixes keep the 3D map, cursor ring, minimap, and pause submenus aligned with the active HUD scale on 21:9, 32:9, and 16:10 displays without affecting 16:9 outputs. It is [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) by **outcome**, built into `absinth.exe` (no `dxgi.dll` needed). Its options (a fixed `res_x`/`res_y` instead of the monitor's, `fov_scale`, `hud_scale`, `disable_upscaling`, ...) are in `ultrawide\uw-options.ini` beside `absinth.exe`, created on the first start with it on. Off by default; 16:9 players need nothing.
 
 **Ultrawide and 16:10 monitors** — Choose **3440×1440** or a 16:10 size under **Resolution**, or set `LARP_RESOLUTION` to a preset such as `3440x1440`. These presets use VI-Ultrawide’s resolution, aspect ratio and UI fixes automatically, even with the Ultrawide toggle off. They ignore `uw-options.ini`. To return to a standard mode, turn off Ultrawide and choose Default or a 16:9 resolution.
 
@@ -174,7 +180,7 @@ With **NativeActions** enabled on supported retail build 1.0.2.1, yaw uses dedic
 
 Leaving the optional roll/fire bindings unassigned preserves the shared roll axis and fire fallback. An incomplete or conflicting roll pair falls back to the shared movement axis. Existing files and the default layout are not rewritten. Keyboard driving must be enabled; some aircraft do not have weapons or retractable landing gear.
 
-- **Live hotkeys:** `F5` Force On-Foot toggle · `F6` cursor lock/unlock · `F7` First-Person View · `F8` cycle vehicle camera auto-center (`auto` 1.5 s / `off` / `on`) · `[` / `]` live AimSensitivity · `F9` performance HUD · `F10` settings & live Controls · `Alt+Enter` borderless fullscreen toggle.
+- **Live hotkeys:** `F5` Force On-Foot toggle · `F6` cursor lock/unlock · `F7` First-Person View · `F8` cycle vehicle camera auto-center (`auto` 1.5 s / `off` / `on`) · `[` / `]` live AimSensitivity · `F9` performance HUD · `F10` settings, live Controls & Co-op (when active) · `Alt+Enter` borderless fullscreen toggle.
 
 **Xbox-compatible aircraft yaw** — Enable **Aircraft bumper yaw** in **F10 → Controls** or **Settings → Controls → Vehicles & Aircraft** in the launcher. It defaults to off and saves as `AircraftBumperYaw = 1` in `bindings.ini`. With **Native PC Actions** enabled and both native yaw routes available on supported build 1.0.2.1, **LB** and **RB** turn the nose left and right while piloting. Hold **A** before pressing a bumper to use its original action, including **RB** weapon fire where available. X/B keep their original game actions, including B for phone cancel. The option yields to Quick Navigation and menus, and stock bumper behavior applies in other seats and when the native paths are unavailable.
 
@@ -191,6 +197,68 @@ In **Settings → Graphics → Post-Processing & Screen Effects** (also in `sett
 - **Lens Flares** (`lens_flares` / `LARP_LENS_FLARES=0`) — *experimental, build 1.0.2.1*; hides bright light and sun lens flares live without touching the shader cache.
 
 All six shader/hook toggles default to **On** (leaving the title's look and full shader cache untouched until toggled off).
+
+## Free-Roam Co-op (Beta)
+
+Absinth includes an experimental **Free-Roam Co-op** mode targeting retail Xbox Series build **1.0.2.1**, letting up to **8 players** (1 host + up to 7 peers) explore together over direct UDP on a LAN or a mesh VPN such as **Tailscale** or **ZeroTier**. It synchronizes player positions, smoothed velocity/dead-reckoning, headings, ped models, vehicles (including headlights and running engines), and optional host clock & weather — with automatic distance culling (`300 m` spawn / `350 m` despawn) to protect 8 GB VRAM and entity pools.
+
+> **Safety & Zero Overhead:** Co-op is strictly opt-in (**Singleplayer** / `LARP_COOP_MODE=off` by default). When off, Absinth installs **zero** Co-op hooks, creates **zero** sockets or background threads, leaves the F10 menu and Play tab unchanged, and causes **zero shader or pipeline cache invalidation**. Its standalone Windows UDP socket is completely isolated from the game's HLE networking layer, so **Xbox Live and Rockstar servers remain 100% blocked**. Because Co-op is an experimental beta, clone a Save Profile under **Settings → Game & Paths** or use a backup save before testing.
+
+### 30-second Solo Loopback Test
+
+Verify Co-op end-to-end on a single PC before inviting friends:
+
+1. Open the **Co-op** tab in `absinth-launcher.exe`.
+2. Select **Solo Loopback Test** (`Self-Test`).
+3. Click **Play Co-op** (or switch back to **Play**, where the purple Co-op banner shows `Co-op active: Solo Loopback Test (UDP 27060)` with **Configure** and **Turn off** buttons).
+4. Load into free-roam — within ~2 seconds, a real localhost UDP host and virtual **Ghost (Test)** client connect and mirror your movement 250 ms later ~3.5–5.5 m beside you, complete with a minimap blip, live top-right Co-op HUD, and vehicle sync. Open **F10 → Co-op** to try **Teleport to Peer** and live toggles.
+
+### LAN & Tailscale / ZeroTier Setup (Host & Join)
+
+Host and joining players must use the same UDP port (default **`27060`**, valid range `1–65535`). Over the internet, a mesh VPN like **Tailscale** or **ZeroTier** avoids router port forwarding; otherwise forward UDP `27060` on the host's router.
+
+- **Host a session:**
+  1. Open **Co-op** and choose **Host Session** (`UDP Host`).
+  2. Set your **Player name** (up to 24 characters) and **UDP port** (`27060` by default).
+  3. Click **Allow in Firewall** next to **Your LAN address** and approve the UAC prompt to create/update the inbound Windows Defender Firewall rule `Absinth Co-op UDP <port>`.
+  4. Click **Copy** to share your LAN `IP:port` with players on your network (or share your Tailscale / ZeroTier IPv4 address + port over the internet), then click **Play Co-op**.
+- **Join a session:**
+  1. Open **Co-op** and choose **Join Session** (`UDP Client`).
+  2. Enter the host's LAN or Tailscale / ZeroTier **Host IP address** and matching **UDP port**, plus your **Player name**.
+  3. Once the host is running in Host mode, click **Test Connection** to send a pre-launch UDP ping — the inline badge reports `Host reachable · <N> ms` or a clear firewall/timeout hint before you launch.
+  4. Click **Play Co-op**.
+- **Play-tab Co-op indicator:** Whenever Co-op is armed (`Host`, `Join`, or `Loopback`), the **Play** tab displays a compact Co-op status banner with **Configure** and **Turn off** buttons so you always know before launching (hidden in Singleplayer).
+
+### In-Game Co-op Features
+
+- **In-game Co-op HUD:** Compact top-right overlay showing the active mode, your peer slot (`#0`–`#7`), live ping (`ms`), connection status, and each remote peer's name, distance (`m`), and state (`foot` / `car`).
+- **Minimap Blips:** Each connected peer gets a distinct color-coded minimap blip (`0.85` scale on foot, `1.0` in a vehicle) that smoothly tracks ped ↔ vehicle transitions and is cleanly removed on despawn, disconnect, or exit.
+- **Live `F10 → Co-op` Controls:** When Co-op is active, `F10` adds a 4th **Co-op** tab (`Picture`, `Untested`, `Controls`, **`Co-op`**) with live controls that take effect immediately without restarting (the stock 3-tab F10 menu is untouched when Co-op is off):
+  - **Co-op HUD** (`on` / `off`) — toggles the top-right Co-op overlay immediately.
+  - **Co-op World Sync** (`on` / `off`) — toggles host clock/weather broadcast and client sync live.
+  - **Teleport to Peer** (`press Enter`) — queues a safe one-shot teleport beside the closest connected peer (`+2.5 m` lateral on foot / `+3.5 m` in a vehicle, `+0.5 m` vertical clearance).
+- **Discord Rich Presence × Co-op:** When Co-op is active, Discord Rich Presence automatically adds your live Co-op state (e.g., `Co-op Host (2/8)`, `Co-op (3/8)`, `Co-op Connecting`, or `Co-op Loopback`, plus German equivalents) alongside your current district and activity.
+
+### Co-op Environment Variables (CLI)
+
+When launching `absinth.exe` from the command line, configure Co-op with these environment variables:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `LARP_COOP_MODE` | `off` | Co-op mode: `off`, `host`, `join` (alias `client`), or `loopback` (aliases `ghost`, `test`). |
+| `LARP_COOP_ADDR` | `127.0.0.1` | Host IPv4 address or hostname to connect to in `join` mode. |
+| `LARP_COOP_PORT` | `27060` | UDP port (`1–65535`) used for hosting or joining. |
+| `LARP_COOP_NAME` | `Player` | Display name shown to peers in the Co-op HUD (up to 24 UTF-8 bytes). |
+| `LARP_COOP_SYNC_WORLD` | `1` | Sync host in-game clock and weather (`0`, `off`, `false`, or `no` to disable). |
+| `LARP_COOP_HUD` | `1` | Show the top-right Co-op HUD overlay (`0`, `off`, `false`, or `no` to hide initially). |
+
+```powershell
+# Example: host a Co-op session on UDP 27060 from PowerShell
+$env:LARP_COOP_MODE = 'host'
+$env:LARP_COOP_PORT = '27060'
+$env:LARP_COOP_NAME = 'Alex'
+.\absinth.exe run 'F:\Games\Xbox Series Title\game_scarlett_master.exe' --execute --console series-s
+```
 
 ## Performance
 
@@ -284,12 +352,17 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
 | `LARP_DLSS_KEEP_SR=0` | Release Super Resolution while Ray Reconstruction is active to conserve VRAM. A transition can take longer. |
 | `LARP_ACHIEVEMENTS=0` | Disable offline console achievement tracking and unlock toasts. Enabled by default. |
+| `LARP_ACHIEVEMENT_SOUND=0` | Mute the Xbox-style achievement unlock chime without disabling toasts or tracking (also toggleable via **Achievements → Unlock sound**). Enabled by default. |
 | `LARP_DISCORD_RPC=0` | Disable Discord Rich Presence. Enabled by default (also toggleable in **Settings → Game & Paths**). |
 | `LARP_DISCORD_APP_ID=...` | Override the default Discord Application ID (`1576319461319774308`) used for Rich Presence. |
 | `LARP_MONITOR=\\.\DISPLAY2` | Launch the game window on a specific monitor instead of the primary display (`auto`). |
 | `LARP_PERF_OVERLAY_POS=top-right` | Set the F9 overlay corner (`top-left`, `top-right`, `bottom-left`, `bottom-right`). |
 | `LARP_PERF_OVERLAY_OPACITY=85` | Set F9 overlay background opacity from `25` to `100` percent. |
 | `LARP_PHOTO_EXPORT=0` | Disable automatic local `.jpg` export of in-game Phone Camera / Photo Mode photos. Enabled by default. |
+| `LARP_RAIN_FIX=1` | Enable the experimental Rain Fix so wet weather types produce falling rain while keeping mission/cutscene rain intact (also under **Settings → Game & Paths**). Off by default. |
+| `LARP_WEATHER_FIX=1` | Enable the experimental Dynamic Weather Fix if weather stops cycling (also under **Settings → Game & Paths**). Off by default. |
+
+For direct-UDP Free-Roam Co-op environment variables (`LARP_COOP_*`), see [Co-op Environment Variables (CLI)](#co-op-environment-variables-cli).
 
 Scheduling, pipeline retention and long-frame diagnostics incorporate work from [recompdev/Tequila v0.1.0](https://github.com/recompdev/tequila/tree/b1bafc74a939a183e36f98b175cb277c15a50b1f) under the GNU GPL.
 

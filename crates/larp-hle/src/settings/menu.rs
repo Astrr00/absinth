@@ -48,7 +48,25 @@ const EFFECT_ROWS: usize = 2;
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 const CONTROLS_PAGE: usize = 2;
-const PAGE_COUNT: usize = 3;
+const COOP_PAGE: usize = 3;
+const MAX_PAGES: usize = 4;
+
+fn page_count() -> usize {
+    if super::coop_menu().is_some() { 4 } else { 3 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoopRow {
+    Hud,
+    WorldSync,
+    TeleportToPeer,
+}
+
+const COOP_ROWS: [CoopRow; 3] = [
+    CoopRow::Hud,
+    CoopRow::WorldSync,
+    CoopRow::TeleportToPeer,
+];
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -113,8 +131,8 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; PAGE_COUNT],
-    top: [usize; PAGE_COUNT],
+    cursor: [usize; MAX_PAGES],
+    top: [usize; MAX_PAGES],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default on settings pages).
     edit: Option<usize>,
@@ -505,9 +523,11 @@ fn act_on_controls(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[CONTROLS_PAGE] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (s.menu.page + PAGE_COUNT - 1) % PAGE_COUNT;
+        let pc = page_count();
+        s.menu.page = (s.menu.page + pc - 1) % pc;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
+        let pc = page_count();
+        s.menu.page = (s.menu.page + 1) % pc;
     } else if act & CONFIRM != 0 {
         if !mnk::enabled() {
             s.menu.note = Some("Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned());
@@ -544,10 +564,75 @@ fn act_on_controls(s: &mut State, act: u32) {
     }
 }
 
+fn act_on_coop(s: &mut State, act: u32) {
+    let Some(hooks) = super::coop_menu() else {
+        s.menu.page = 0;
+        return;
+    };
+    let at = s.menu.cursor[COOP_PAGE].min(COOP_ROWS.len() - 1);
+    let row = COOP_ROWS[at];
+    s.menu.note = None;
+
+    if let Some(e) = s.menu.edit {
+        if act & (UP | LEFT | DOWN | RIGHT) != 0 {
+            s.menu.edit = Some(usize::from(e == 0));
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            let on = e != 0;
+            let label = if on { "on" } else { "off" };
+            match row {
+                CoopRow::Hud => {
+                    (hooks.set_hud)(on);
+                    s.menu.note = Some(format!("Co-op HUD -> {label}."));
+                }
+                CoopRow::WorldSync => {
+                    (hooks.set_world_sync)(on);
+                    s.menu.note = Some(format!("Co-op World Sync -> {label}."));
+                }
+                CoopRow::TeleportToPeer => {}
+            }
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
+
+    if act & UP != 0 {
+        s.menu.cursor[COOP_PAGE] = (at + COOP_ROWS.len() - 1) % COOP_ROWS.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[COOP_PAGE] = (at + 1) % COOP_ROWS.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        let pc = page_count();
+        s.menu.page = (s.menu.page + pc - 1) % pc;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        let pc = page_count();
+        s.menu.page = (s.menu.page + 1) % pc;
+    } else if act & CONFIRM != 0 {
+        let snap = (hooks.snapshot)();
+        match row {
+            CoopRow::Hud => s.menu.edit = Some(usize::from(snap.hud_enabled)),
+            CoopRow::WorldSync => s.menu.edit = Some(usize::from(snap.world_sync_enabled)),
+            CoopRow::TeleportToPeer => {
+                let msg = (hooks.teleport_to_peer)();
+                s.menu.note = Some(msg);
+            }
+        }
+    } else if act & BACK != 0 {
+        close(s);
+    }
+}
+
 fn act_on(s: &mut State, act: u32) {
+    if s.menu.page == COOP_PAGE && super::coop_menu().is_none() {
+        s.menu.page = 0;
+    }
     let page = s.menu.page;
     if page == CONTROLS_PAGE {
         act_on_controls(s, act);
+        return;
+    }
+    if page == COOP_PAGE {
+        act_on_coop(s, act);
         return;
     }
     let list = on_page(s, page);
@@ -580,9 +665,11 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+        let pc = page_count();
+        s.menu.page = (page + pc - 1) % pc;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGE_COUNT;
+        let pc = page_count();
+        s.menu.page = (page + 1) % pc;
     } else if act & CONFIRM != 0 {
         match s.opts[o].env_name().filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -700,10 +787,14 @@ fn when_text(when: When) -> (&'static str, Tone) {
     }
 }
 
-fn title_bar(page: usize) -> Row {
+fn title_bar(page: usize, coop_active: bool) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 42;
-    for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
+    let (mut column, names): (u16, &[&str]) = if coop_active {
+        (34, &["Picture", "Untested", "Controls", "Co-op"])
+    } else {
+        (42, &["Picture", "Untested", "Controls"])
+    };
+    for (i, name) in names.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
@@ -802,7 +893,7 @@ fn show_controls(s: &State) {
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
     let top = s.menu.top[CONTROLS_PAGE];
     let mut rows = Vec::new();
-    rows.push(title_bar(CONTROLS_PAGE));
+    rows.push(title_bar(CONTROLS_PAGE, super::coop_menu().is_some()));
     rows.extend(world_row());
     rows.push(row(
         Band::Plain,
@@ -911,19 +1002,123 @@ fn world_row() -> Vec<Row> {
         .collect()
 }
 
+fn coop_row_view(r: CoopRow, snap: &super::CoopMenuSnapshot) -> (&'static str, &'static str, &'static str, &'static str) {
+    match r {
+        CoopRow::Hud => (
+            "Co-op HUD",
+            if snap.hud_enabled { "on" } else { "off" },
+            "now",
+            "Show or hide the live top-right Co-op session HUD overlay.",
+        ),
+        CoopRow::WorldSync => (
+            "Co-op World Sync",
+            if snap.world_sync_enabled { "on" } else { "off" },
+            "now",
+            "Synchronize host in-game clock and weather across connected Co-op players.",
+        ),
+        CoopRow::TeleportToPeer => (
+            "Teleport to Peer",
+            "press Enter",
+            "now",
+            "Queue a safe one-shot teleport beside the closest connected peer (+2.5m offset).",
+        ),
+    }
+}
+
+fn show_coop(s: &State) {
+    let Some(hooks) = super::coop_menu() else {
+        return;
+    };
+    let snap = (hooks.snapshot)();
+    let at = s.menu.cursor[COOP_PAGE].min(COOP_ROWS.len() - 1);
+    let mut rows = Vec::new();
+    rows.push(title_bar(COOP_PAGE, true));
+    rows.extend(world_row());
+    let header_max = usize::from(WHEN_AT.saturating_sub(2));
+    let status_header: String = snap.status_line.chars().take(header_max).collect();
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, status_header, Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, COOP_ROWS.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+
+    for slot in 0..VISIBLE {
+        let Some(&item) = COOP_ROWS.get(slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = slot == at;
+        let (label, value, when, _) = coop_row_view(item, &snap);
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let mut spans = vec![span(LABEL_AT, label, label_tone)];
+        if let Some(e) = s.menu.edit.filter(|_| selected) {
+            let txt = if e != 0 { "on" } else { "off" };
+            spans.push(span(VALUE_AT, format!("< {txt} >"), Tone::Value));
+        } else {
+            spans.push(span(VALUE_AT, value, Tone::Value));
+        }
+        spans.push(span(WHEN_AT, when, Tone::Now));
+        rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+    }
+
+    rows.push(rule());
+    let about_text = coop_row_view(COOP_ROWS[at], &snap).3;
+    let mut about = wrap(about_text, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+
+    let effect_text = match COOP_ROWS[at] {
+        CoopRow::Hud => "Applies immediately without restarting the game.",
+        CoopRow::WorldSync => "Applies immediately to host clock/weather broadcast and client sync.",
+        CoopRow::TeleportToPeer => "Runs safely on the elected script thread using SET_ENTITY_COORDS_NO_OFFSET.",
+    };
+    let mut effect = wrap(effect_text, (COLUMNS - 2) as usize);
+    effect.resize(EFFECT_ROWS, String::new());
+    for line in effect.into_iter().take(EFFECT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Now)]));
+    }
+
+    let status = s.menu.note.clone().unwrap_or_else(|| match &snap.closest_peer_label {
+        Some(peer) => format!("Peers: {} | Closest: {peer}", snap.peer_count),
+        None => format!("Peers: {} | Waiting for a remote peer with live coordinates.", snap.peer_count),
+    });
+    let status: String = status.chars().take((COLUMNS - 2) as usize).collect();
+    rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
+    rows.push(rule());
+    let hints = if s.menu.edit.is_some() {
+        "Left/Right choose   A/Enter set   B/Esc cancel"
+    } else {
+        "Up/Down move  Left/Right tab  Enter toggle/run  Esc close  F10 hide"
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &mut State) {
+    if s.menu.page == COOP_PAGE && super::coop_menu().is_none() {
+        s.menu.page = 0;
+    }
     let page = s.menu.page;
     let mut previous = s.menu.slider.take();
     if page == CONTROLS_PAGE {
         show_controls(s);
         return;
     }
+    if page == COOP_PAGE {
+        show_coop(s);
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
-    rows.push(title_bar(page));
+    rows.push(title_bar(page, super::coop_menu().is_some()));
     rows.extend(world_row());
     let about_page = match PAGES[page] {
         Page::Picture => "Read in the title's code.",
@@ -1156,5 +1351,98 @@ mod tests {
             assert!(about.len() <= ABOUT_ROWS, "{key}: {about:?}");
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
         }
+    }
+
+    #[test]
+    fn coop_tab_is_absent_when_inactive_and_fits_panel_when_active() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use crate::settings::{CoopMenuHooks, CoopMenuSnapshot, register_coop_menu, unregister_coop_menu};
+
+        // Inactive: zero UI change (3 tabs, exact original column layout).
+        unregister_coop_menu();
+        assert_eq!(page_count(), 3);
+        let solo_bar = title_bar(0, false);
+        assert_eq!(solo_bar.spans.len(), 4); // "Settings" + 3 tabs
+        assert!(!solo_bar.spans.iter().any(|sp| sp.text.contains("Co-op")));
+
+        // Active: 4th Co-op tab fits inside COLUMNS = 76 and wires callbacks cleanly.
+        static HUD_FLAG: AtomicBool = AtomicBool::new(true);
+        static WORLD_FLAG: AtomicBool = AtomicBool::new(true);
+        static TP_CALLS: AtomicU32 = AtomicU32::new(0);
+
+        fn mock_snap() -> CoopMenuSnapshot {
+            CoopMenuSnapshot {
+                status_line: "Host :27060 (2/8)".into(),
+                hud_enabled: HUD_FLAG.load(Ordering::Relaxed),
+                world_sync_enabled: WORLD_FLAG.load(Ordering::Relaxed),
+                peer_count: 1,
+                closest_peer_label: Some("Alice (42m)".into()),
+            }
+        }
+        fn mock_hud(on: bool) {
+            HUD_FLAG.store(on, Ordering::Relaxed);
+        }
+        fn mock_world(on: bool) {
+            WORLD_FLAG.store(on, Ordering::Relaxed);
+        }
+        fn mock_tp() -> String {
+            TP_CALLS.fetch_add(1, Ordering::Relaxed);
+            "Teleporting to Alice (42m)...".into()
+        }
+
+        register_coop_menu(CoopMenuHooks {
+            snapshot: mock_snap,
+            set_hud: mock_hud,
+            set_world_sync: mock_world,
+            teleport_to_peer: mock_tp,
+        });
+        assert_eq!(page_count(), 4);
+        let coop_bar = title_bar(COOP_PAGE, true);
+        assert_eq!(coop_bar.spans.len(), 5);
+        for sp in &coop_bar.spans {
+            assert!(
+                usize::from(sp.column) + sp.text.chars().count() <= usize::from(COLUMNS),
+                "span {:?} overflows panel width {COLUMNS}",
+                sp
+            );
+        }
+        let snap = mock_snap();
+        for item in COOP_ROWS {
+            let (label, _, _, about_text) = coop_row_view(item, &snap);
+            assert!(label.chars().count() < usize::from(VALUE_AT - LABEL_AT));
+            assert!(wrap(about_text, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
+        }
+
+        // Exercise interactive Co-op rows via `act_on_coop`.
+        let mut s = State {
+            path: std::path::PathBuf::new(),
+            file: file::File::parse(""),
+            opts: Vec::new(),
+            menu: Menu { open: true, page: COOP_PAGE, ..Default::default() },
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        // Toggle Co-op HUD from on -> off.
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert!(!HUD_FLAG.load(Ordering::Relaxed));
+
+        // Move to World Sync and toggle on -> off.
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, LEFT);
+        act_on(&mut s, CONFIRM);
+        assert!(!WORLD_FLAG.load(Ordering::Relaxed));
+
+        // Move to Teleport to Peer and trigger one-shot action.
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(TP_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(s.menu.note.as_deref(), Some("Teleporting to Alice (42m)..."));
+
+        unregister_coop_menu();
+        assert_eq!(page_count(), 3);
     }
 }

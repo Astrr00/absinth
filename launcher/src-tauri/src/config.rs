@@ -134,6 +134,24 @@ pub struct LaunchOptions {
     /// Optional Xbox-style chime when an achievement unlocks in-game (`LARP_ACHIEVEMENT_SOUND`).
     #[serde(default = "default_true")]
     pub achievement_sound: bool,
+    /// Experimental Stage-1 Free-Roam Co-op mode (`off`, `host`, `join`, `loopback`).
+    #[serde(default = "default_coop_mode")]
+    pub coop_mode: String,
+    /// Host IPv4/hostname to join when `coop_mode == "join"` (`LARP_COOP_ADDR`).
+    #[serde(default = "default_coop_addr")]
+    pub coop_addr: String,
+    /// UDP port for Co-op sync (`LARP_COOP_PORT`).
+    #[serde(default = "default_coop_port")]
+    pub coop_port: u16,
+    /// Display name shown to peers in the Co-op HUD (`LARP_COOP_NAME`).
+    #[serde(default)]
+    pub coop_name: String,
+    /// Sync host game clock & weather to connected clients (`LARP_COOP_SYNC_WORLD`).
+    #[serde(default = "default_true")]
+    pub coop_sync_world: bool,
+    /// Show the live Co-op peer/status HUD overlay in-game (`LARP_COOP_HUD`).
+    #[serde(default = "default_true")]
+    pub coop_hud: bool,
     /// Custom environment variables (Settings -> Advanced), one `KEY=VALUE` line each, as typed:
     /// `#` comments and blank lines are kept. Checked by [`custom_env`].
     pub custom_env: Vec<String>,
@@ -141,6 +159,18 @@ pub struct LaunchOptions {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_coop_mode() -> String {
+    "off".into()
+}
+
+fn default_coop_addr() -> String {
+    "127.0.0.1".into()
+}
+
+fn default_coop_port() -> u16 {
+    DEFAULT_COOP_PORT
 }
 
 impl Default for LaunchOptions {
@@ -192,6 +222,12 @@ impl Default for LaunchOptions {
             play_after_shaders: false,
             active_graphics_profile: None,
             achievement_sound: true,
+            coop_mode: default_coop_mode(),
+            coop_addr: default_coop_addr(),
+            coop_port: DEFAULT_COOP_PORT,
+            coop_name: String::new(),
+            coop_sync_world: true,
+            coop_hud: true,
             custom_env: Vec::new(),
         }
     }
@@ -249,6 +285,8 @@ pub const SUPPORTED_OVERLAY_POSITIONS: &[&str] = &[
 ];
 pub const MIN_OVERLAY_OPACITY: u8 = 25;
 pub const MAX_OVERLAY_OPACITY: u8 = 100;
+pub const SUPPORTED_COOP_MODES: &[&str] = &["off", "host", "join", "loopback"];
+pub const DEFAULT_COOP_PORT: u16 = 27060;
 
 /// The launcher window as it was last left (#1150). The frontend saves it.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -561,6 +599,39 @@ impl Config {
                     config.launch.perf_overlay_opacity = clamped_opacity;
                     dirty = true;
                 }
+                if !SUPPORTED_COOP_MODES.contains(&config.launch.coop_mode.as_str()) {
+                    let normalized = config.launch.coop_mode.trim().to_ascii_lowercase();
+                    config.launch.coop_mode = if SUPPORTED_COOP_MODES.contains(&normalized.as_str()) {
+                        normalized
+                    } else {
+                        default_coop_mode()
+                    };
+                    dirty = true;
+                }
+                if config.launch.coop_port == 0 {
+                    config.launch.coop_port = DEFAULT_COOP_PORT;
+                    dirty = true;
+                }
+                let trimmed_addr = config.launch.coop_addr.trim();
+                if trimmed_addr.contains(['\0', '\r', '\n']) || trimmed_addr.len() > 128 {
+                    config.launch.coop_addr = default_coop_addr();
+                    dirty = true;
+                } else if trimmed_addr != config.launch.coop_addr {
+                    config.launch.coop_addr = trimmed_addr.to_owned();
+                    dirty = true;
+                }
+                let trimmed_name = config.launch.coop_name.trim();
+                if trimmed_name.contains(['\0', '\r', '\n']) || trimmed_name.chars().count() > 24 {
+                    config.launch.coop_name = trimmed_name
+                        .chars()
+                        .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
+                        .take(24)
+                        .collect();
+                    dirty = true;
+                } else if trimmed_name != config.launch.coop_name {
+                    config.launch.coop_name = trimmed_name.to_owned();
+                    dirty = true;
+                }
                 if split_env_lines(&mut config.launch.custom_env) {
                     dirty = true;
                 }
@@ -655,6 +726,22 @@ impl Config {
                 .as_deref()
                 .is_none_or(|id| !id.contains(['\0', '\r', '\n']) && id.chars().count() <= 128),
             "Invalid graphics profile selection"
+        );
+        ensure!(
+            SUPPORTED_COOP_MODES.contains(&options.coop_mode.as_str()),
+            "Choose a supported Co-op mode"
+        );
+        ensure!(
+            options.coop_port >= 1,
+            "Co-op UDP port must be between 1 and 65535"
+        );
+        ensure!(
+            !options.coop_addr.contains(['\0', '\r', '\n']) && options.coop_addr.len() <= 128,
+            "Invalid Co-op host address"
+        );
+        ensure!(
+            !options.coop_name.contains(['\0', '\r', '\n']) && options.coop_name.chars().count() <= 24,
+            "Co-op player name must be at most 24 characters"
         );
         ensure!(
             matches!(options.anisotropy.as_str(), "default" | "2" | "4" | "8" | "16"),
@@ -1452,5 +1539,42 @@ mod tests {
         let mut bad_len = config.clone();
         bad_len.launch.active_graphics_profile = Some("x".repeat(129));
         assert!(bad_len.validate().is_err());
+    }
+
+    #[test]
+    fn coop_options_default_cleanly_round_trip_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        fs::write(&path, r#"{"launch":{"console":"series-x"}}"#).unwrap();
+        let mut config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.launch.coop_mode, "off");
+        assert_eq!(config.launch.coop_addr, "127.0.0.1");
+        assert_eq!(config.launch.coop_port, DEFAULT_COOP_PORT);
+        assert_eq!(config.launch.coop_name, "");
+        assert!(config.launch.coop_sync_world);
+        assert!(config.launch.coop_hud);
+
+        config.launch.coop_mode = "join".into();
+        config.launch.coop_addr = "192.168.1.42".into();
+        config.launch.coop_port = 27061;
+        config.launch.coop_name = "Lucia".into();
+        config.launch.coop_sync_world = false;
+        config.launch.coop_hud = false;
+        config.save(dir.path()).unwrap();
+
+        let reloaded = Config::load(dir.path()).unwrap();
+        assert_eq!(reloaded, config);
+
+        let mut bad_mode = config.clone();
+        bad_mode.launch.coop_mode = "invalid".into();
+        assert!(bad_mode.validate().is_err());
+
+        let mut bad_port = config.clone();
+        bad_port.launch.coop_port = 0;
+        assert!(bad_port.validate().is_err());
+
+        let mut bad_name = config.clone();
+        bad_name.launch.coop_name = "x".repeat(25);
+        assert!(bad_name.validate().is_err());
     }
 }

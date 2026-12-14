@@ -496,7 +496,7 @@ function requiredMessages() {
     }
   }
   const settings = read('../../crates/larp-game/src/settings.rs')
-  for (const file of ['main', 'controls', 'ui', 'palette', 'backend-text', 'mods', 'achievements', 'photos', 'sessionHistory', 'graphicsProfiles', 'shaderStats']) {
+  for (const file of ['main', 'controls', 'ui', 'palette', 'backend-text', 'mods', 'achievements', 'photos', 'coop', 'sessionHistory', 'graphicsProfiles', 'shaderStats']) {
     const root = ts.createSourceFile(file + '.ts', read('../src/' + file + '.ts'), ts.ScriptTarget.Latest, true)
     if (file === 'main') for (const label of titleChoiceLabels(root, settings)) required.add(label)
     function scan(node) {

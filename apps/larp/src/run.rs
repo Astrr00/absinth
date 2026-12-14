@@ -302,6 +302,7 @@ pub fn run(
         image.base(),
         larp_game::hooks::hooks(&hash).and_then(|h| h.presence.as_ref()),
     );
+    crate::coop::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -343,6 +344,7 @@ pub fn run(
         use std::io::Write;
         let _ = std::io::stdout().flush();
     }
+    crate::coop::shutdown();
     crate::discord_rpc::shutdown();
     larp_gpu::overlay::shutdown_temps();
     println!("title exited with {code}");

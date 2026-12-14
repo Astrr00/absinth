@@ -104,14 +104,15 @@ enum Place {
     Corner = 1,
     Top = 2,
     Toast = 3,
+    Coop = 4,
 }
 
-const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Toast];
+const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::Toast, Place::Coop];
 /// Z-order for drawing active panels: F9 corner first (already RENDER_TARGET
-/// after UI plane blending when translucent), then banners/toasts, and F10
-/// settings menu (`Place::Middle`) last so the interactive menu is never
-/// obscured by F9 at small outputs or large F9 scales.
-const DRAW_ORDER: [Place; 4] = [Place::Corner, Place::Top, Place::Toast, Place::Middle];
+/// after UI plane blending when translucent), then banners/co-op HUD/toasts,
+/// and F10 settings menu (`Place::Middle`) last so the interactive menu is
+/// never obscured by F9 at small outputs or large F9 scales.
+const DRAW_ORDER: [Place; 5] = [Place::Corner, Place::Top, Place::Coop, Place::Toast, Place::Middle];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -120,7 +121,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -323,6 +324,17 @@ pub fn show_toast(panel: Panel) {
 /// Hides the bottom toast panel from the next present on.
 pub fn hide_toast() {
     take_away(Place::Toast);
+}
+
+/// Shows the Co-op HUD panel in the top-right corner (or top-left if F9
+/// occupies top-right) from the next present on.
+pub fn show_coop(panel: Panel) {
+    put(Place::Coop, panel);
+}
+
+/// Hides the Co-op HUD panel from the next present on.
+pub fn hide_coop() {
+    take_away(Place::Coop);
 }
 
 /// Whether a panel is to be drawn.
@@ -1454,7 +1466,7 @@ float4 ps_main(VertexOut v) : SV_Target {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1615,6 +1627,10 @@ float4 ps_main(VertexOut v) : SV_Target {
             Place::Middle => ((width - pw) / 2, (height - ph) / 2),
             Place::Top => ((width - pw) / 2, inset),
             Place::Toast => ((width - pw) / 2, height - ph - inset),
+            Place::Coop => match corner_pos {
+                CornerPos::TopRight => (inset, inset),
+                _ => (width - pw - inset, inset),
+            },
             Place::Corner => match corner_pos {
                 CornerPos::TopLeft => (inset, inset),
                 CornerPos::TopRight => (width - pw - inset, inset),
@@ -1668,7 +1684,7 @@ float4 ps_main(VertexOut v) : SV_Target {
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top | Place::Toast => corner_look(panel, output),
+            Place::Corner | Place::Top | Place::Toast | Place::Coop => corner_look(panel, output),
         };
         if let Some((number, panel)) = changed_panel(place, d.number) {
             // An unrenderable replacement must not freeze the old panel.
@@ -1706,7 +1722,7 @@ float4 ps_main(VertexOut v) : SV_Target {
         let texel = texel(format)?;
         // All panels in this present share one snapshot, even during a live adjustment.
         let hdr_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
-        let mut ready: [Option<Prepared>; 4] = [None, None, None, None];
+        let mut ready: [Option<Prepared>; 5] = [None, None, None, None, None];
         for place in PLACES {
             if SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
                 let output = Output::with_hdr_white(place, width, height, format, hdr_white);
@@ -1830,21 +1846,23 @@ float4 ps_main(VertexOut v) : SV_Target {
             assert_eq!(panel_opacity(), DEFAULT_PANEL_OPACITY);
             for (asked, kept) in [(50, 75), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
                 ask_panel_scale(asked);
-                let [menu, corner, banner, toast] = PLACES.map(output);
+                let [menu, corner, banner, toast, coop] = PLACES.map(output);
                 assert_eq!(corner.panel_percent, Some(kept));
                 assert_eq!(corner == original[1], kept == 100);
                 assert_eq!(menu, original[0]);
                 assert_eq!(banner, original[2]);
                 assert_eq!(toast, original[3]);
+                assert_eq!(coop, original[4]);
             }
             for (asked, kept) in [(10, 25), (25, 25), (60, 60), (100, 100), (250, 100), (85, 85)] {
                 ask_panel_opacity(asked);
-                let [menu, corner, banner, toast] = PLACES.map(output);
+                let [menu, corner, banner, toast, coop] = PLACES.map(output);
                 assert_eq!(corner.panel_opacity, Some(kept));
                 assert_eq!(corner == original[1], kept == DEFAULT_PANEL_OPACITY);
                 assert_eq!(menu, original[0]);
                 assert_eq!(banner, original[2]);
                 assert_eq!(toast, original[3]);
+                assert_eq!(coop, original[4]);
             }
         }
 
@@ -1902,6 +1920,14 @@ float4 ps_main(VertexOut v) : SV_Target {
             }
 
             // Oversized panel that exceeds output returns None cleanly.
+            assert_eq!(
+                place_origin(Place::Coop, CornerPos::TopLeft, out, panel, inset, None, None),
+                Some((1920 - 300 - 12, 12))
+            );
+            assert_eq!(
+                place_origin(Place::Coop, CornerPos::TopRight, out, panel, inset, None, None),
+                Some((12, 12))
+            );
             assert_eq!(place_origin(Place::Corner, CornerPos::BottomRight, (200, 200), (200, 100), 12, None, None), None);
         }
 

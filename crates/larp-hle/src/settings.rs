@@ -690,6 +690,43 @@ pub(crate) fn world_line() -> String {
     WORLD_LINE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Live Co-op status and toggle state displayed in the F10 `Co-op` tab when
+/// Free-Roam Co-op is active (`LARP_COOP_MODE != off`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoopMenuSnapshot {
+    pub status_line: String,
+    pub hud_enabled: bool,
+    pub world_sync_enabled: bool,
+    pub peer_count: usize,
+    pub closest_peer_label: Option<String>,
+}
+
+/// Runtime callbacks wired by `apps/larp` only while Co-op is active.
+/// When unregistered (Co-op off), the F10 menu renders identically to solo mode.
+#[derive(Clone, Copy)]
+pub struct CoopMenuHooks {
+    pub snapshot: fn() -> CoopMenuSnapshot,
+    pub set_hud: fn(bool),
+    pub set_world_sync: fn(bool),
+    pub teleport_to_peer: fn() -> String,
+}
+
+static COOP_MENU: Mutex<Option<CoopMenuHooks>> = Mutex::new(None);
+
+/// Exposes the live Co-op tab inside the F10 menu while Co-op is active.
+pub fn register_coop_menu(hooks: CoopMenuHooks) {
+    *COOP_MENU.lock().unwrap_or_else(|e| e.into_inner()) = Some(hooks);
+}
+
+/// Removes the Co-op tab from the F10 menu on Co-op shutdown.
+pub fn unregister_coop_menu() {
+    *COOP_MENU.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub(crate) fn coop_menu() -> Option<CoopMenuHooks> {
+    *COOP_MENU.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn load_file(path: PathBuf) {
     let text = match read_settings(&path) {
         Ok(Some(text)) => text,
