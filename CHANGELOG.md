@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.1 - Upstream Graphics/HDR IQ, CPU/RAM & Validation Hardening, and Shader Translator FPS Boost
+
+### Graphics, Image Quality & HDR Calibration
+- **Water Color-Fringe Fix (`#1596`):** Zeroes pooled `R11G11B10_FLOAT` RT+UAV targets across discard→UAV transitions to eliminate stale water color fringes without touching the shader cache.
+- **Shadow Pipeline Wait (`#2061`):** Waits on `*Shadow*` pipelines (`LARP_SHADOW_WAIT`, enabled by default; `0`/`off` disables) registered `RUNTIME_ONLY` so warm manifests remain valid.
+- **Extended HDR Calibration (`#1287` merged with Absinth HDR):** Adds live **HDR peak brightness** (`400–4000 nits`), **HDR black level** (`0–100`), and **HDR brightness** (`0–100`) sliders in both **Settings → Graphics** and **F10 → Picture** plus a hardened 1-frame startup calibration nudge (`larp_gpu::world_drawn_for()`), while keeping Absinth's **HDR UI brightness** (`hdr_paper_white`) intact.
+
+### CPU, Memory & Input/Diagnostic Hardening
+- **3D Volume Texture Copy Speedup (`#2069`):** Adds `StripKind::Rows2x8` row-pair copying for thick 4-byte 3D textures.
+- **Bounded Shadow Buffer Merge (`#2057`):** Replaces peak `512 KiB` scratch with a streaming SWAR run scanner capped at `8 KiB` scratch per merge.
+- **Missing Game DLL Diagnostics (`#2064`):** Logs missing direct title DLL imports at runtime, checks `XboxBvhBuilder.dll`, `amd_fidelityfx_loader_xbox.dll`, `libHttpClient.GDK.dll`, and `Bink2Scarlett.dll` in **PC Setup**, and surfaces a localized `0xC0000409` diagnostic across all 12 launcher languages.
+- **Strict Hex Parsing (`#2074`, `#2075`, `#2078`):** Enforces 6 ASCII hex digits for overlay themes and DualSense lightbar colors (fixing UTF-8 slice panics) and rejects signed/malformed hex in MnK keys, percent-decoding, and title manifests.
+
+### Shader Translator Safety & GPU FPS Boost
+- **Lane-Table Panic Fix (`#2082`):** Bounds-checks bucket chains in `Bools::mk` to fail cleanly instead of panicking (`0xC0000409` / `#2067`).
+- **DXR 1.1 Ray-Query Guard (`#2060`):** Branches on `COMMITTED_TRIANGLE_HIT` before reading committed triangle/instance getters, fixing NVIDIA & Radeon UB and dropping redundant `select` ops.
+- **Single-Pass DXIL Container Packaging (`#2066`):** Streams the 24-byte DXIL header and bitcode directly into the final buffer without a temporary full-size copy during hashing.
+- **Shader Codegen Optimizations (`#1065`, `#1141`, `#1088`):** Narrows `±Inf`-only `v_cmp*_class` checks while preserving Absinth's strict NaN/`IsFinite` guard, emits `FMF_ARCP` (`0x10`) on non-strict `1.0 / x` `fdiv` for 1-instruction `MUFU.RCP` on NVIDIA, and vectorizes `s_buffer_load_dwordx{2,4,8,16}` into chunk-by-4 `rawBufferLoad.f32` loads. *(Triggers a one-time shader cache refresh via `Prepare Shaders`.)*
+
 ## 0.5.0 - Photo-Studio Pro (Free-Cam & F12 PNG), F10 World v2, Co-op Stage 2, Analytics, Backups & Mod Manager v2
 
 ### In-Game Photo-Studio Pro & F10 World v2 (Retail 1.0.2.1, 0 Shader Cache Impact)

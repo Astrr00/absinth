@@ -105,6 +105,14 @@ pub fn run(
     });
     println!("console        {}", larp_hle::console::current().name());
     larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
+    let default_host = HostPolicy::default();
+    let names = image.info().imports.iter().map(|m| m.dll.as_str());
+    for dll in missing_title_dlls(names, title_dir, &|dll| title_dll(&default_host, dll)) {
+        println!(
+            "missing dll    {dll} is not in {}: copy your game dump again",
+            title_dir.display()
+        );
+    }
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -552,6 +560,25 @@ fn title_dll(host: &larp_hle::HostPolicy, dll: &str) -> bool {
     !host.allows(dll) && !larp_hle::registry().iter().any(|m| m.serves(dll))
 }
 
+/// The title DLLs among its imports that `title_dir` does not have. Every
+/// call into one then traps as an "unimplemented import" (#1442).
+fn missing_title_dlls<'a>(
+    imports: impl Iterator<Item = &'a str>,
+    title_dir: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Vec<&'a str> {
+    let mut seen = std::collections::HashSet::new();
+    imports
+        .filter(|dll| {
+            let lower = dll.to_ascii_lowercase();
+            seen.insert(lower.clone())
+                && wanted(&lower)
+                && !title_dir.join(dll).is_file()
+                && !title_dir.join(&lower).is_file()
+        })
+        .collect()
+}
+
 /// Title DLLs the title loads itself (`LoadLibrary`) that nothing imports,
 /// e.g. The title's upscaler behind its FidelityFX loader.
 struct LateDlls {
@@ -669,5 +696,24 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_dlls_absent_from_the_game_folder_are_named() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let host = larp_hle::HostPolicy::default();
+        let imports = [
+            "KERNEL32.dll",
+            "XboxBvhBuilder.dll",
+            "xboxbvhbuilder.dll",
+            "Cargo.toml",
+        ];
+        let missing = missing_title_dlls(imports.into_iter(), dir, &|dll| title_dll(&host, dll));
+        assert_eq!(missing, ["XboxBvhBuilder.dll"]);
     }
 }

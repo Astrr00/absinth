@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { createContext, Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
-import { segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
+import { hdrSliderFields, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
 import { vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real handlers from main.ts without booting Tauri (same pattern as rollback.test.mjs).
@@ -28,7 +28,7 @@ function launcher(hardware, saved) {
       ['frame_generation', { label: 'Frame generation' }], ['frame_generator', { key: 'frame_generator', label: 'Frame generator' }],
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
-    segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
+    hdrSliderFields, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
     vendor, hardware,
     flushSettingWrites(message) {
       state.flashes.push(message)

@@ -756,6 +756,10 @@ fn key(name: &str) -> Option<u8> {
         return Some(name.as_bytes()[0]);
     }
     if let Some(hex) = name.strip_prefix("0X") {
+        // `from_str_radix` takes a leading sign, so `0x+41` would read as 0x41.
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         return u8::from_str_radix(hex, 16).ok().filter(|v| *v > 0 && *v < 255);
     }
     Some(match name.as_str() {
@@ -2925,6 +2929,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hex_key_code_takes_digits_only() {
+        assert_eq!(key("0x41"), Some(0x41));
+        assert_eq!(key(" 0XfE "), Some(0xFE));
+        // `from_str_radix` accepts a leading sign: `0x+41` must not be key A.
+        assert_eq!(key("0x+41"), None);
+        assert_eq!(key("0x+1"), None);
+        assert_eq!(key("0x"), None);
+        assert!(parse_bindings("Handbrake = 0x+20\n", false).is_err());
+    }
+
+    #[test]
     fn old_single_key_lists_keep_the_rest_of_the_map_active() {
         let file = "Headlights = H, J\nHandbrake = Space, Tab\nA = Enter, Shift\nMoveUp = W\nFocus = Z, X";
         for live in [false, true] {
@@ -3898,13 +3913,13 @@ mod tests {
                 ui, PadState::default(), 0, [0.0; 2], controls)
         };
         assert_eq!(press(&[b'K', b'C', 1], UiMode::None, false).buttons, LEFT_STICK | B | RIGHT_SHOULDER);
-        assert_eq!(press(&[b'J', b'L'], UiMode::None, false).buttons, A | X);
+        assert_eq!(press(b"JL", UiMode::None, false).buttons, A | X);
         assert_eq!(press(&[b'J', 40], UiMode::None, false).buttons, DOWN | X);
         assert_eq!(press(&[13], UiMode::None, true).buttons, A);
         assert_eq!(press(&[13], UiMode::Menu, false).buttons, A);
-        assert_eq!(press(&[b'K'], UiMode::None, false).buttons, LEFT_STICK);
+        assert_eq!(press(b"K", UiMode::None, false).buttons, LEFT_STICK);
         assert_eq!(press(&[], UiMode::None, false).buttons, 0);
-        assert_eq!(press(&[b'K'], UiMode::None, false).buttons, LEFT_STICK);
+        assert_eq!(press(b"K", UiMode::None, false).buttons, LEFT_STICK);
     }
 
     #[test]
@@ -3937,12 +3952,12 @@ mod tests {
             eval_pad(&b, |key| keys.contains(&key), &[], Seat::Driver, false, false,
                 UiMode::None, PadState::default(), 0, [0.0; 2], controls)
         };
-        assert_eq!(drive(&[b'H']).buttons, A);
-        assert_eq!(drive(&[b'J']).buttons, LEFT_STICK);
+        assert_eq!(drive(b"H").buttons, A);
+        assert_eq!(drive(b"J").buttons, LEFT_STICK);
         assert_eq!(drive(&[0x62]).buttons, LEFT_STICK);
         let pad = drive(&[b'W', 1]);
         assert_eq!((pad.buttons, pad.right_trigger), (X, 1.0));
-        assert_eq!(drive(&[b'S']).left_trigger, 1.0);
+        assert_eq!(drive(b"S").left_trigger, 1.0);
     }
 
     #[test]
@@ -4248,7 +4263,7 @@ mod tests {
             let fire = drive(&[6, b'S'], seat);
             assert_eq!((fire.buttons, fire.left_trigger, fire.right_trigger), (RIGHT_SHOULDER, 1.0, 0.0));
             assert_eq!(drive(&[1], seat).buttons, 0);
-            assert_eq!(drive(&[b'K'], seat).left_trigger, 1.0);
+            assert_eq!(drive(b"K", seat).left_trigger, 1.0);
         }
     }
 

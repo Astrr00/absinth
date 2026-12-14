@@ -816,10 +816,15 @@ fn refresh_check(monitor: Option<&Monitor>) -> Check {
     }
 }
 
-/// Files of the game dump whose absence the title asserts on.
+/// Files of the game dump the title cannot start without.
 const GAME_FILES: &[(&str, &str)] = &[
     ("appdata0.rpf", "appdata0.rpf next to game_scarlett_master.exe"),
     (r"data\ttdb\graphics\ttdb_graphics.ttpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"),
+    // The title's own DLLs that Absinth loads (#1442 / PR #2064).
+    ("XboxBvhBuilder.dll", "XboxBvhBuilder.dll"),
+    ("amd_fidelityfx_loader_xbox.dll", "amd_fidelityfx_loader_xbox.dll"),
+    ("libHttpClient.GDK.dll", "libHttpClient.GDK.dll"),
+    ("Bink2Scarlett.dll", "Bink2Scarlett.dll"),
 ];
 
 fn check_game_files(game_dir: &Path) -> Check {
@@ -1315,7 +1320,7 @@ fn collect_sources(
             });
         }
     }
-    found.sort_by(|a, b| b.newest.cmp(&a.newest));
+    found.sort_by_key(|a| std::cmp::Reverse(a.newest));
     found
 }
 
@@ -1602,6 +1607,19 @@ mod tests {
         let missing = check_game_files(temp.path());
         assert_eq!(missing.status, Status::Bad);
         assert!(missing.detail.contains(GAME_FILES[0].1));
+        for dll in [
+            "XboxBvhBuilder.dll",
+            "amd_fidelityfx_loader_xbox.dll",
+            "libHttpClient.GDK.dll",
+            "Bink2Scarlett.dll",
+        ] {
+            assert!(GAME_FILES.iter().any(|(path, _)| *path == dll), "missing {dll}");
+        }
+        fs::write(temp.path().join(GAME_FILES[0].0), b"fixture").unwrap();
+        fs::remove_file(temp.path().join("XboxBvhBuilder.dll")).unwrap();
+        let missing_dll = check_game_files(temp.path());
+        assert_eq!(missing_dll.status, Status::Bad);
+        assert!(missing_dll.detail.contains("XboxBvhBuilder.dll"));
     }
 
     #[test]

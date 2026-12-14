@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { gameTabLaunchFields, graphicsTabFields, launchFields } from '../src/controls.ts'
+import { gameTabLaunchFields, graphicsTabFields, hdrSliderFields, launchFields } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 
 registerHooks({
@@ -95,6 +95,7 @@ test('Playtime formatting, VRAM check card, monitor select, and save profiles re
       },
     },
     tab: 'Play',
+    hdrSliderFields,
     process: undefined,
     starting: false,
     stopping: false,

@@ -1314,8 +1314,9 @@ struct Lower<'a> {
     mesh_writes: Vec<usize>,
     /// `LARP_F16_NATIVE` active: the 16-bit float narrowings emitted ([`Self::f16_bits`]).
     f16_sites: super::f16native::Sites,
-    /// Whether this shader explicitly classifies NaN/Inf (`v_cmp*_class_f32/f16`),
-    /// requiring exact `0 * anything = 0` legacy multiplication semantics.
+    /// Whether this shader explicitly classifies NaN/finiteness (`v_cmp*_class_f32/f16`
+    /// with a mask other than pure `±Inf` `0x204`), requiring strict transitive
+    /// non-finiteness checking for `0 * anything = 0` legacy multiplication semantics.
     has_class_check: bool,
 }
 
@@ -3773,12 +3774,7 @@ impl<'a> Lower<'a> {
         {
             alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
         }
-        let has_class_check = insts().any(|i| {
-            matches!(
-                i.name(),
-                "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
-            )
-        });
+        let has_class_check = insts().any(is_nan_or_finite_class_check);
         Lower {
             s,
             x,
@@ -6449,7 +6445,7 @@ impl<'a> Lower<'a> {
             && if self.has_class_check {
                 !self.s.m.may_be_non_finite_strict(a) && !self.s.m.may_be_non_finite_strict(b)
             } else {
-                !self.s.m.may_be_non_finite(a, 3) && !self.s.m.may_be_non_finite(b, 3)
+                !self.s.m.may_be_non_finite(a, 5) && !self.s.m.may_be_non_finite(b, 5)
             };
         legacy_product(&mut self.s.m, c, a, b, fast)
     }
@@ -9441,17 +9437,22 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
+            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+            let mut raw = Vec::with_capacity(count as usize);
+            for first in (0..count).step_by(4) {
+                let n = (count - first).min(4);
                 let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
+                let a = if first == 0 {
+                    addr
+                } else {
+                    let off = self.s.m.i32(4 * first);
+                    self.s.m.bin(b, Bin::Add, addr, off)
+                };
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
                 let r = self.s.op(
                     b,
                     "rawBufferLoad.f32",
@@ -9460,9 +9461,11 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
+                for k in 0..n {
+                    let x = self.s.m.extract(b, r, k);
+                    let x = self.as_int(x);
+                    raw.push((x, zero));
+                }
             }
             let raw = self.end_guarded(at, &raw);
             let is_cbv = self.s.m.cmp(self.cur, pred::EQ, stride, cbv);
@@ -9500,15 +9503,20 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
+            let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+            for first in (0..count).step_by(4) {
+                let n = (count - first).min(4);
+                let a = if first == 0 {
+                    addr
+                } else {
+                    let off = self.s.m.i32(4 * first);
+                    self.s.m.bin(c, Bin::Add, addr, off)
+                };
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
                 let r = self.s.op(
                     c,
                     "rawBufferLoad.f32",
@@ -9517,9 +9525,11 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                for k in 0..n {
+                    let x = self.s.m.extract(c, r, k);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + (first + k) as u8), x, None);
+                }
             }
             return Ok(());
         }
@@ -17205,6 +17215,32 @@ pub(super) mod int_image_load_tests {
     }
 }
 
+/// Whether `inst` is a float class check (`v_cmp*_class_f32/f16`) that tests
+/// anything beyond pure `±Inf` (`0x204`, bits 2 and 9).
+///
+/// The Xbox RDNA2 compiler routinely emits `v_cmp_class_f32 ..., lit(0x204)` in
+/// deferred PBR/vehicle/pedestrian pixel shaders solely for the `safe_rcp_inf`
+/// idiom (`isinf(1/d) ? abs(1/d) : 1/d`). Treating `0x204` as a shader-wide
+/// `has_class_check` forced `may_be_non_finite_strict` across hundreds of
+/// unrelated finite multiplies per shader; multiplies that actually consume
+/// `v_rcp_f32` / `safe_rcp_inf` / `v_rsq_f32` / `v_log_f32` / `v_exp_f32`
+/// remain guarded per-operand by `Module::may_be_non_finite`.
+fn is_nan_or_finite_class_check(inst: &Inst) -> bool {
+    if !matches!(
+        inst.name(),
+        "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
+    ) {
+        return false;
+    }
+    // `0x204` (516) cannot be encoded as an inline constant (0..64 or -16..-1),
+    // so only a VOP3 32-bit literal `src1` with low 10 bits == `0x204` is a
+    // pure `±Inf` check; VOPC register masks and all other masks stay guarded.
+    !matches!(
+        &inst.fields,
+        Fields::Valu(v) if matches!(v.src.get(1), Some(Operand::Literal(m)) if *m & 0x3ff == 0x204)
+    )
+}
+
 #[cfg(test)]
 mod user_zero_tests {
     use super::user_zero_for;
@@ -17281,5 +17317,774 @@ mod worker_unwind {
             catch_unwind(|| with_lane_pairs(|| panic_any(host_uses_wave32()))).unwrap_err();
         assert_eq!(failed.downcast_ref(), Some(&false));
         assert!(host_uses_wave32());
+    }
+}
+
+#[cfg(test)]
+mod class_check_legacy_mul_tests {
+    use std::collections::{HashMap, HashSet};
+
+    use super::{Lower, Parts, Shared, is_nan_or_finite_class_check};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn s_mov_b32(sdst: u8, ssrc: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | ssrc as u32
+    }
+
+    const fn s_load_dwordx4(sdata: u8, sbase: u8) -> [u32; 2] {
+        [0xF408_0000 | (sdata as u32) << 6 | (sbase as u32 >> 1), 125 << 25]
+    }
+
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | src0 as u32
+    }
+
+    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | src0 as u32
+    }
+
+    const fn vop3(op: u16, dst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0xD400_0000 | (op as u32) << 16 | dst as u32,
+            (src2 as u32) << 18 | (src1 as u32) << 9 | src0 as u32,
+        ]
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    /// Lower a minimal compute shader body (s0..s3 copied into v1..v4, result stored from v0)
+    /// and return `(has_class_check, zero_guard_select_count)`.
+    fn inspect_body(body: &[u32]) -> (bool, usize) {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, i as u16));
+        }
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let shared = Shared::of(&parts);
+        let bad = HashMap::new();
+        let (ask, together, wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let mut lower = Lower::new(&parts, &shared, &bad, &ask, &together, &wavewise);
+        let has_class_check = lower.has_class_check;
+        lower.cur = lower.s.entry;
+        lower.block[0] = Some(lower.s.entry);
+        assert!(lower.inputs().is_ok(), "inputs");
+        for i in 0..p.blocks[0].insts.len() {
+            assert!(lower.inst(0, i).is_ok(), "inst {i}");
+        }
+        let zero_guards = lower.s.m.legacy_mul_zero_guards();
+        (has_class_check, zero_guards)
+    }
+
+    #[test]
+    fn class_check_helper_distinguishes_inf_only_from_nan_and_finite() {
+        let decode_one = |words: &[u32]| {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = ir::build(&bytes, false, 8).expect("ir::build");
+            p.blocks[0].insts[0].clone()
+        };
+        // v_cmp_class_f32 vcc, v1, lit(0x204) (±Inf only) -> does NOT trigger shader-wide guard
+        let mut inf_only = vop3(0x088, 106, 256 + 1, 255, 0).to_vec();
+        inf_only.push(0x0000_0204);
+        inf_only.push(S_ENDPGM);
+        assert!(!is_nan_or_finite_class_check(&decode_one(&inf_only)));
+
+        // v_cmp_class_f16 vcc, v1, lit(0x204) -> also ±Inf only
+        let mut inf_f16 = vop3(0x08f, 106, 256 + 1, 255, 0).to_vec();
+        inf_f16.push(0x0000_0204);
+        inf_f16.push(S_ENDPGM);
+        assert!(!is_nan_or_finite_class_check(&decode_one(&inf_f16)));
+
+        // v_cmp_class_f32 vcc, v1, 3 (0x003 = NaN) -> triggers strict guard
+        let mut nan_check = vop3(0x088, 106, 256 + 1, 128 + 3, 0).to_vec();
+        nan_check.push(S_ENDPGM);
+        assert!(is_nan_or_finite_class_check(&decode_one(&nan_check)));
+
+        // v_cmp_class_f32 vcc, v1, lit(0x1f8) (IsFinite) -> triggers strict guard
+        let mut finite_check = vop3(0x088, 106, 256 + 1, 255, 0).to_vec();
+        finite_check.push(0x0000_01f8);
+        finite_check.push(S_ENDPGM);
+        assert!(is_nan_or_finite_class_check(&decode_one(&finite_check)));
+
+        // v_cmp_class_f32 vcc, v1, v2 (dynamic mask) -> conservative true
+        let mut dyn_check = vop3(0x088, 106, 256 + 1, 256 + 2, 0).to_vec();
+        dyn_check.push(S_ENDPGM);
+        assert!(is_nan_or_finite_class_check(&decode_one(&dyn_check)));
+    }
+
+    #[test]
+    fn inf_only_class_check_keeps_fast_mul_legacy_for_finite_muls() {
+        // v_and_b32 v4, 0x7fffffff, v1; v_cmp_class_f32 vcc, v1, 0x204;
+        // v_cndmask_b32 v1, v1, v4, vcc; v_mul_legacy_f32 v0, v2, v3
+        let mut body = vec![vop2(0x1b, 4, 1, 255), 0x7fff_ffff];
+        body.extend_from_slice(&vop3(0x088, 106, 256 + 1, 255, 0));
+        body.push(0x0000_0204);
+        body.push(vop2(0x01, 1, 4, 256 + 1)); // v_cndmask_b32 v1, v1, v4, vcc
+        body.push(vop2(0x07, 0, 3, 256 + 2)); // v_mul_legacy_f32 v0, v2, v3
+        body.push(vop2(0x03, 0, 1, 256)); // v_add_f32 v0, v0, v1
+        let (has_class_check, zero_guards) = inspect_body(&body);
+        assert!(!has_class_check);
+        assert_eq!(zero_guards, 0, "0x204 ±Inf check must not add legacy zero-guards to finite muls");
+    }
+
+    #[test]
+    fn nan_and_finite_class_checks_preserve_strict_legacy_mul_guards() {
+        // v_rcp_f32 v2, v1; v_add_f32 v2, v2, v4 (transitively non-finite through arithmetic,
+        // which shallow `may_be_non_finite` skips but `may_be_non_finite_strict` guards);
+        // v_cmp_class_f32 vcc, v1, 3 (NaN); v_cndmask_b32 v1, v1, v4, vcc;
+        // v_mul_legacy_f32 v0, v2, v3
+        let mut nan_body = vec![
+            vop1(0x02a, 2, 256 + 1), // v_rcp_f32 v2, v1
+            vop2(0x03, 2, 4, 256 + 2), // v_add_f32 v2, v2, v4
+        ];
+        nan_body.extend_from_slice(&vop3(0x088, 106, 256 + 1, 128 + 3, 0));
+        nan_body.push(vop2(0x01, 1, 4, 256 + 1));
+        nan_body.push(vop2(0x07, 0, 3, 256 + 2));
+        nan_body.push(vop2(0x03, 0, 1, 256));
+        let (has_class_check, zero_guards) = inspect_body(&nan_body);
+        assert!(has_class_check);
+        assert_eq!(
+            zero_guards, 1,
+            "NaN class check must keep strict transitive legacy zero-guard"
+        );
+
+        // v_cmp_class_f32 vcc, v1, 0x1f8 (IsFinite); same transitively non-finite consumer
+        let mut fin_body = vec![
+            vop1(0x02a, 2, 256 + 1), // v_rcp_f32 v2, v1
+            vop2(0x03, 2, 4, 256 + 2), // v_add_f32 v2, v2, v4
+        ];
+        fin_body.extend_from_slice(&vop3(0x088, 106, 256 + 1, 255, 0));
+        fin_body.push(0x0000_01f8);
+        fin_body.push(vop2(0x01, 1, 4, 256 + 1));
+        fin_body.push(vop2(0x07, 0, 3, 256 + 2));
+        fin_body.push(vop2(0x03, 0, 1, 256));
+        let (has_class_check, zero_guards) = inspect_body(&fin_body);
+        assert!(has_class_check);
+        assert_eq!(
+            zero_guards, 1,
+            "IsFinite class check must keep strict transitive legacy zero-guard"
+        );
+
+        // Proven-finite `v_cvt_f32_u32` (`UiToFp`) operands remain unguarded under `may_be_non_finite_strict`.
+        let mut finite_nan_body = vec![
+            vop1(0x006, 2, 256 + 2), // v_cvt_f32_u32 v2, v2
+            vop1(0x006, 3, 256 + 3), // v_cvt_f32_u32 v3, v3
+        ];
+        finite_nan_body.extend_from_slice(&vop3(0x088, 106, 256 + 1, 128 + 3, 0));
+        finite_nan_body.push(vop2(0x01, 1, 4, 256 + 1));
+        finite_nan_body.push(vop2(0x07, 0, 3, 256 + 2));
+        finite_nan_body.push(vop2(0x03, 0, 1, 256));
+        let (has_class_check, zero_guards) = inspect_body(&finite_nan_body);
+        assert!(has_class_check);
+        assert_eq!(
+            zero_guards, 0,
+            "proven-finite UiToFp operands stay fast under may_be_non_finite_strict"
+        );
+    }
+
+    #[test]
+    fn safe_rcp_inf_consumer_still_gets_per_operand_legacy_mul_guard() {
+        // Exact PS_InteractionFoam pattern:
+        // v_rcp_f32 v1, v1; v_and_b32 v4, 0x7fffffff, v1;
+        // v_cmp_class_f32 vcc, v1, 0x204; v_cndmask_b32 v1, v1, v4, vcc;
+        // v_mul_legacy_f32 v0, v1, v2  <-- consumes safe_rcp_inf(v_rcp_f32)
+        let mut body = vec![
+            vop1(0x02a, 1, 256 + 1), // v_rcp_f32 v1, v1
+            vop2(0x1b, 4, 1, 255),
+            0x7fff_ffff,
+        ];
+        body.extend_from_slice(&vop3(0x088, 106, 256 + 1, 255, 0));
+        body.push(0x0000_0204);
+        body.push(vop2(0x01, 1, 4, 256 + 1)); // v_cndmask_b32 v1, v1, v4, vcc
+        body.push(vop2(0x07, 0, 2, 256 + 1)); // v_mul_legacy_f32 v0, v1, v2
+        let (has_class_check, zero_guards) = inspect_body(&body);
+        assert!(!has_class_check);
+        assert_eq!(
+            zero_guards, 1,
+            "v_mul_legacy_f32 consuming safe_rcp_inf(v_rcp_f32) must remain guarded via may_be_non_finite"
+        );
+
+        // Sign-flip bit-hack (`v_xor_b32 0x80000000`, stored sign-extended as i64::from(i32::MIN))
+        // on `v_rcp_f32` must also stay guarded.
+        let xor_body = vec![
+            vop1(0x02a, 1, 256 + 1), // v_rcp_f32 v1, v1
+            vop2(0x1d, 1, 1, 255),   // v_xor_b32 v1, 0x80000000, v1
+            0x8000_0000,
+            vop2(0x07, 0, 2, 256 + 1), // v_mul_legacy_f32 v0, v1, v2
+        ];
+        let (xor_class, xor_guards) = inspect_body(&xor_body);
+        assert!(!xor_class);
+        assert_eq!(
+            xor_guards, 1,
+            "v_mul_legacy_f32 consuming sign-flipped v_rcp_f32 must remain guarded via may_be_non_finite"
+        );
+    }
+}
+
+#[cfg(test)]
+mod s_buffer_load_tests {
+    use std::collections::HashMap;
+
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    const fn s_xor_b32(sdst: u8, src0: u8, src1: u8) -> u32 {
+        0x8000_0000 | 0x12 << 23 | (sdst as u32) << 16 | (src1 as u32) << 8 | src0 as u32
+    }
+
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25,
+        ]
+    }
+
+    const fn s_buffer_load(op: u8, dst: u8, srsrc: u8, soffset: u8, offset: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | (op as u32) << 18 | (dst as u32) << 6 | (srsrc as u32 >> 1),
+            (soffset as u32) << 25 | (offset & 0x1F_FFFF),
+        ]
+    }
+
+    const fn v_mov_b32(vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | 0x001 << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    #[derive(Debug)]
+    struct RawLoadInfo {
+        mask: u8,
+        has_umin_clamp: bool,
+        has_view_shift: bool,
+        const_offset: u32,
+    }
+
+    /// Parse DXIL bitcode written by `emit::bitcode::Module` and extract all
+    /// `dx.op.rawBufferLoad.f32` calls along with their mask, Blackwell 2 GiB
+    /// clamp (`UMin`), `view_shift` guard (either direct `UMin(UMax(off, off + shift), 0x7fff_ffc0)`
+    /// or the `share_view_shift_bounds` rewrite `UMin(off, 0x7fff_ffc0 - shift) + shift`),
+    /// and constant byte offset.
+    fn inspect_raw_f32_loads(dxil: &[u8]) -> Vec<RawLoadInfo> {
+        let start = dxil
+            .windows(4)
+            .position(|w| w == b"BC\xc0\xde")
+            .expect("BC magic in DXIL");
+        let bc = &dxil[start + 4..];
+        struct Bits<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl Bits<'_> {
+            fn read(&mut self, n: usize) -> u64 {
+                let mut v = 0u64;
+                for i in 0..n {
+                    let byte = self.data[self.pos / 8];
+                    let bit = (byte >> (self.pos % 8)) & 1;
+                    v |= u64::from(bit) << i;
+                    self.pos += 1;
+                }
+                v
+            }
+            fn vbr(&mut self, width: usize) -> u64 {
+                let mask = (1u64 << (width - 1)) - 1;
+                let mut v = 0u64;
+                let mut shift = 0;
+                loop {
+                    let chunk = self.read(width);
+                    v |= (chunk & mask) << shift;
+                    if chunk >> (width - 1) == 0 {
+                        return v;
+                    }
+                    shift += width - 1;
+                }
+            }
+            fn align32(&mut self) {
+                let rem = self.pos % 32;
+                if rem != 0 {
+                    self.pos += 32 - rem;
+                }
+            }
+        }
+        fn unsign(v: u64) -> i64 {
+            let mag = (v >> 1) as i64;
+            if v & 1 != 0 { -mag } else { mag }
+        }
+
+        #[derive(Clone)]
+        enum Def {
+            Add(u32, u32),
+            Sub(u32, u32),
+            Call(String, Vec<u32>),
+        }
+
+        let mut b = Bits { data: bc, pos: 0 };
+        let mut stack: Vec<(u64, usize)> = Vec::new();
+        let mut void_ty: Option<u64> = None;
+        let mut type_count = 0u64;
+        let mut func_ret_ty: HashMap<u64, u64> = HashMap::new();
+        let mut val_count = 0u32;
+        let mut func_void: HashMap<u32, bool> = HashMap::new();
+        let mut const_int: HashMap<u32, i64> = HashMap::new();
+        let mut symtab: HashMap<u32, String> = HashMap::new();
+        let mut defs: HashMap<u32, Def> = HashMap::new();
+        let mut raw_loads: Vec<(u32, u32)> = Vec::new(); // (addr_id, mask_id)
+        let mut inst_id = 0u32;
+
+        while b.pos + 2 <= bc.len() * 8 {
+            let width = stack.last().map_or(2, |s| s.1);
+            let abbrev = b.read(width);
+            match abbrev {
+                0 => {
+                    b.align32();
+                    if stack.pop().is_none() {
+                        break;
+                    }
+                }
+                1 => {
+                    let id = b.vbr(8);
+                    let w = b.vbr(4) as usize;
+                    b.align32();
+                    let _len = b.read(32);
+                    if id == 12 {
+                        inst_id = val_count;
+                    }
+                    stack.push((id, w));
+                }
+                3 => {
+                    let code = b.vbr(6);
+                    let n = b.vbr(6) as usize;
+                    let mut ops = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        ops.push(b.vbr(6));
+                    }
+                    match stack.last().map(|s| s.0) {
+                        Some(17) => match code {
+                            2 => {
+                                void_ty = Some(type_count);
+                                type_count += 1;
+                            }
+                            21 => {
+                                func_ret_ty.insert(type_count, ops[1]);
+                                type_count += 1;
+                            }
+                            3 | 4 | 7 | 8 | 11 | 18 | 20 => {
+                                type_count += 1;
+                            }
+                            _ => {}
+                        },
+                        Some(8) => match code {
+                            7 => val_count += 1,
+                            8 => {
+                                let is_void = func_ret_ty.get(&ops[0]).copied() == void_ty;
+                                func_void.insert(val_count, is_void);
+                                val_count += 1;
+                            }
+                            _ => {}
+                        },
+                        Some(11) => match code {
+                            3 | 6 | 7 => val_count += 1,
+                            4 => {
+                                const_int.insert(val_count, unsign(ops[0]));
+                                val_count += 1;
+                            }
+                            _ => {}
+                        },
+                        Some(14) if code == 1 && ops.len() > 1 => {
+                            let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                            symtab.insert(ops[0] as u32, s);
+                        }
+                        Some(12) => match code {
+                            1 | 10 | 11 | 44 => {}
+                            2 => {
+                                let lhs = inst_id - ops[0] as u32;
+                                let rhs = inst_id - ops[1] as u32;
+                                match ops[2] {
+                                    0 => {
+                                        defs.insert(inst_id, Def::Add(lhs, rhs));
+                                    }
+                                    1 => {
+                                        defs.insert(inst_id, Def::Sub(lhs, rhs));
+                                    }
+                                    _ => {}
+                                }
+                                inst_id += 1;
+                            }
+                            34 => {
+                                let callee = inst_id - ops[3] as u32;
+                                let args: Vec<u32> =
+                                    ops[4..].iter().map(|&r| inst_id - r as u32).collect();
+                                let name = symtab.get(&callee).cloned().unwrap_or_default();
+                                if name == "dx.op.rawBufferLoad.f32" {
+                                    raw_loads.push((args[2], args[4]));
+                                }
+                                if !func_void.get(&callee).copied().unwrap_or(false) {
+                                    defs.insert(inst_id, Def::Call(name, args));
+                                    inst_id += 1;
+                                }
+                            }
+                            3 | 16 | 20 | 26 | 28 | 29 | 38 | 43 | 46 => {
+                                inst_id += 1;
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        raw_loads
+            .into_iter()
+            .map(|(addr_id, mask_id)| {
+                let mask = *const_int.get(&mask_id).expect("constant rawBufferLoad mask") as u8;
+                let mut cur = addr_id;
+                let mut has_umin_clamp = false;
+                let mut has_view_shift = false;
+
+                // Peel `share_view_shift_bounds` rewrite:
+                // Add(UMin(off, Sub(0x7fff_ffc0, shift)), shift)
+                if let Some(Def::Add(lhs, rhs)) = defs.get(&cur) {
+                    for (clamped, shift) in [(*lhs, *rhs), (*rhs, *lhs)] {
+                        if let Some(Def::Call(name, args)) = defs.get(&clamped)
+                            && name == "dx.op.binary.i32"
+                            && const_int.get(&args[0]) == Some(&40)
+                        {
+                            for (off, bound) in [(args[1], args[2]), (args[2], args[1])] {
+                                if let Some(Def::Sub(limit, s)) = defs.get(&bound)
+                                    && const_int.get(limit) == Some(&0x7fff_ffc0)
+                                    && *s == shift
+                                {
+                                    has_umin_clamp = true;
+                                    has_view_shift = true;
+                                    cur = off;
+                                    break;
+                                }
+                            }
+                            if has_view_shift {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Fallback: unrewritten Blackwell 2 GiB clamp + view_shift UMax:
+                // UMin(UMax(off, off + shift), 0x7fff_ffc0)
+                if !has_umin_clamp
+                    && let Some(Def::Call(name, args)) = defs.get(&cur)
+                    && name == "dx.op.binary.i32"
+                    && const_int.get(&args[0]) == Some(&40)
+                    && const_int.get(&args[2]) == Some(&0x7fff_ffc0)
+                {
+                    has_umin_clamp = true;
+                    cur = args[1];
+                }
+
+                if !has_view_shift
+                    && let Some(Def::Call(name, args)) = defs.get(&cur)
+                    && name == "dx.op.binary.i32"
+                    && const_int.get(&args[0]) == Some(&39)
+                {
+                    let (a, b) = (args[1], args[2]);
+                    let shifted_add = match defs.get(&b) {
+                        Some(Def::Add(x, y)) if *x == a || *y == a => Some(a),
+                        _ => match defs.get(&a) {
+                            Some(Def::Add(x, y)) if *x == b || *y == b => Some(b),
+                            _ => None,
+                        },
+                    };
+                    if let Some(off) = shifted_add {
+                        has_view_shift = true;
+                        cur = off;
+                    }
+                }
+
+                // Sum any constant addends on the unwrapped byte offset.
+                let mut const_offset = 0u32;
+                let mut walk = cur;
+                for _ in 0..4 {
+                    if let Some(&k) = const_int.get(&walk) {
+                        const_offset = const_offset.wrapping_add(k as u32);
+                        break;
+                    }
+                    match defs.get(&walk) {
+                        Some(Def::Add(x, y)) => {
+                            if let Some(&k) = const_int.get(y) {
+                                const_offset = const_offset.wrapping_add(k as u32);
+                                walk = *x;
+                            } else if let Some(&k) = const_int.get(x) {
+                                const_offset = const_offset.wrapping_add(k as u32);
+                                walk = *y;
+                            } else {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+
+                RawLoadInfo {
+                    mask,
+                    has_umin_clamp,
+                    has_view_shift,
+                    const_offset,
+                }
+            })
+            .collect()
+    }
+
+    fn emit_s_buffer_load_cs(
+        op: u8,
+        count: u8,
+        offset: u32,
+        resource_heap: bool,
+    ) -> Vec<RawLoadInfo> {
+        // s0..s3: root constants (s0 = dynamic soffset)
+        // s4: UAV output table -> s[8:11]
+        // s6: SRV table or ResourceHeap -> s[16:19]
+        // s[32..32+count]: loaded dwords, XOR-folded into s32 and stored to UAV
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx4(16, 6));
+        words.extend_from_slice(&s_buffer_load(op, 32, 16, 0, offset));
+        for k in 1..count {
+            words.push(s_xor_b32(32, 32, 32 + k));
+        }
+        words.push(v_mov_b32(0, 32));
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+
+        let mut used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }];
+        if !resource_heap {
+            used.push(UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 6,
+                slot: 2,
+            });
+        }
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: if resource_heap {
+                        RootType::ResourceHeap
+                    } else {
+                        RootType::Table
+                    },
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used,
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        let shader = super::super::emit(&c, &native, &p, &st, &stage_io, &res).expect("emit");
+        if let Ok(mut v) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        inspect_raw_f32_loads(&shader.dxil)
+    }
+
+    #[test]
+    fn s_buffer_load_dword_stays_scalar_mask1_with_view_shift() {
+        let loads = emit_s_buffer_load_cs(0x08, 1, 0, false);
+        assert_eq!(loads.len(), 1, "{loads:?}");
+        assert_eq!(loads[0].mask, 1);
+        assert_eq!(loads[0].const_offset, 0);
+        assert!(loads[0].has_view_shift);
+        assert!(loads[0].has_umin_clamp);
+    }
+
+    #[test]
+    fn s_buffer_load_dwordx2_emits_single_mask3_with_view_shift() {
+        let loads = emit_s_buffer_load_cs(0x09, 2, 0, false);
+        assert_eq!(loads.len(), 1, "{loads:?}");
+        assert_eq!(loads[0].mask, 3);
+        assert_eq!(loads[0].const_offset, 0);
+        assert!(loads[0].has_view_shift);
+        assert!(loads[0].has_umin_clamp);
+    }
+
+    #[test]
+    fn s_buffer_load_dwordx4_emits_single_mask15_with_offset_and_view_shift() {
+        let loads = emit_s_buffer_load_cs(0x0a, 4, 16, false);
+        assert_eq!(loads.len(), 1, "{loads:?}");
+        assert_eq!(loads[0].mask, 15);
+        assert_eq!(loads[0].const_offset, 16);
+        assert!(loads[0].has_view_shift);
+        assert!(loads[0].has_umin_clamp);
+    }
+
+    #[test]
+    fn s_buffer_load_dwordx8_emits_two_mask15_at_0_and_16() {
+        let loads = emit_s_buffer_load_cs(0x0b, 8, 0, false);
+        assert_eq!(loads.len(), 2, "{loads:?}");
+        assert_eq!(loads.iter().map(|l| l.mask).collect::<Vec<_>>(), vec![15, 15]);
+        assert_eq!(
+            loads.iter().map(|l| l.const_offset).collect::<Vec<_>>(),
+            vec![0, 16]
+        );
+        assert!(loads.iter().all(|l| l.has_view_shift && l.has_umin_clamp));
+    }
+
+    #[test]
+    fn s_buffer_load_dwordx16_emits_four_mask15_at_0_16_32_48() {
+        let loads = emit_s_buffer_load_cs(0x0c, 16, 0, false);
+        assert_eq!(loads.len(), 4, "{loads:?}");
+        assert_eq!(
+            loads.iter().map(|l| l.mask).collect::<Vec<_>>(),
+            vec![15, 15, 15, 15]
+        );
+        assert_eq!(
+            loads.iter().map(|l| l.const_offset).collect::<Vec<_>>(),
+            vec![0, 16, 32, 48]
+        );
+        assert!(loads.iter().all(|l| l.has_view_shift && l.has_umin_clamp));
+    }
+
+    #[test]
+    fn s_buffer_load_dwordx4_resource_heap_emits_single_mask15() {
+        let loads = emit_s_buffer_load_cs(0x0a, 4, 0, true);
+        assert_eq!(loads.len(), 1, "{loads:?}");
+        assert_eq!(loads[0].mask, 15);
+        assert_eq!(loads[0].const_offset, 0);
+        assert!(loads[0].has_view_shift);
+        assert!(loads[0].has_umin_clamp);
     }
 }

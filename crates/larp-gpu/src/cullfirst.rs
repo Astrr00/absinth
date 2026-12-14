@@ -62,6 +62,26 @@ pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
 }
 
+/// Whether a program draws the title's shadows, by its name (`CS_`/`MS_`/`VS_`/`PS_` programs of
+/// cascaded, cached, local and tiled shadows): its pipeline is waited for, never skipped while it
+/// is made ([`shadow_wait`]). From SousaTrashBin/larp 908203b (cuddlyblanket/larp-frontier 803d9a4).
+pub(crate) fn shadow_container(container: &[u8]) -> bool {
+    program_name(container).is_some_and(|n| n.contains("Shadow"))
+}
+
+/// `LARP_SHADOW_WAIT` (on; `=0` or `=off` disables): a draw of the title's shadows whose pipeline
+/// is still being made waits for it instead of being skipped. The far shadow cascades are drawn
+/// once and kept: a caster skipped there stayed missing until the cascade was drawn again, so
+/// shadows came and went or stayed missing.
+pub(crate) fn shadow_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::enabled_by_default("LARP_SHADOW_WAIT");
+        tracing::info!(on, "pipelines: shadow draws wait for their pipeline, never skipped while it is made (LARP_SHADOW_WAIT)");
+        on
+    })
+}
+
 /// `LARP_CULL_FIRST` (on by default).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -108,5 +128,23 @@ mod tests {
         }
         assert!(of_container("compute", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
         assert!(!of_container("vertex", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
+    }
+
+    #[test]
+    fn shadow_programs_are_recognised_by_name() {
+        for container in [
+            b"\0shadows:MS_VS_CascadeShadows_draw_deadbeef_Wrapped\0".as_slice(),
+            b"local:CS_LocalShadow_0123abcd_Wrapped".as_slice(),
+            b"tiled:PS_ShadowAlphaTest_Wrapped".as_slice(),
+        ] {
+            assert!(shadow_container(container), "{:?}", std::str::from_utf8(container));
+        }
+        for container in [
+            b"g:CS_InitDepthPyramid3x3_0123abcd_Wrapped".as_slice(),
+            b"g:PS_Tonemap_deadbeef_Wrapped".as_slice(),
+            b"no_wrapped_suffix_Shadow".as_slice(),
+        ] {
+            assert!(!shadow_container(container), "{:?}", std::str::from_utf8(container));
+        }
     }
 }

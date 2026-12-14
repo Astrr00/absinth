@@ -51,6 +51,7 @@ import {
   gameTabPathKeys,
   graphicsTabFields,
   fovSlider, fovSetting,
+  hdrSliderFields,
   icons,
   isBinarySwitchDef,
   keybindGroups,
@@ -1687,6 +1688,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use DLSS-G HUD recomposition.') }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
   }
+  if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') {
+    return { disabled: true, offHint: t('Turn on HDR10 above to adjust this.') }
+  }
   return { disabled: false }
 }
 
@@ -2276,6 +2280,13 @@ function formatSliderReadout(
 ): { text: string; isDefault: boolean; index: number; min: number; max: number; pct: number } {
   if (key === 'first_person_fov') {
     return fovSlider(definitions.get(key)?.choices ?? [], val, t('Default'))
+  }
+  if (hdrSliderFields.includes(key)) {
+    const def = definitions.get(key)
+    const nits = key === 'hdr_peak_brightness'
+    const format = (choice: string) => nits ? t('{0} nits', choice) : choice
+    const defaultLabel = def?.defaultDetail ? t('Auto ({0})', format(def.defaultDetail)) : t('Default')
+    return fovSlider(def?.choices ?? [], val, defaultLabel, format)
   }
   if (key === 'upscaler_sharpening') {
     const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
@@ -3002,7 +3013,7 @@ function renderTitleSettingRow(def: Definition): string {
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
 
-  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'first_person_fov')) {
+  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'first_person_fov' || hdrSliderFields.includes(def.key))) {
     const sl = formatSliderReadout(def.key, current)
     controlHtml = `
       <div class="slider-control">
@@ -6959,7 +6970,7 @@ function updateLocksClose(): boolean {
 function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()
-  const version = boot?.appVersion || '0.5.0'
+  const version = boot?.appVersion || '0.5.1'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -7610,7 +7621,7 @@ function wireEvents(): void {
         const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
         saveTitleSetting(key, steps[idx] ?? 'default', undefined, 180)
         syncSliderInPlace(key)
-      } else if (key === 'first_person_fov') {
+      } else if (key === 'first_person_fov' || hdrSliderFields.includes(key)) {
         saveTitleSetting(key, fovSetting(definitions.get(key)?.choices ?? [], idx), undefined, 180)
         syncSliderInPlace(key)
       } else if (key === 'gamma') {
@@ -7960,7 +7971,7 @@ function mountShell(): void {
           </nav>
           <div class="rail-footer">
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates (GitHub, mirror git.gtahub.st)')}">
-              <span class="rail-update-ver">v0.5.0</span>
+              <span class="rail-update-ver">v0.5.1</span>
               <span class="rail-update-label">${tx('Check updates')}</span>
             </button>
           </div>

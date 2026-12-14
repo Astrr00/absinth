@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { graphicsTabFields, icons, launchFields } from '../src/controls.ts'
+import { graphicsTabFields, hdrSliderFields, icons, launchFields } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
 
@@ -1547,6 +1547,7 @@ test('F9 Overlay Location selector is grouped beside Position & Opacity and loca
     config,
     boot: { defaultLaunch: { perfOverlayLoc: 'off' } },
     launchFields,
+    hdrSliderFields,
     getLanguage,
     t,
     esc,
@@ -2509,6 +2510,55 @@ test('Console Live Search filters lines, highlights WARN/ERROR severity, and cyc
       assert.ok(translated.trim(), `${code}: ${key}`)
       assert.doesNotMatch(translated, /\bVODKA\b/, `${code}: ${key}`)
     }
+  }
+  await setLanguage('en', null)
+})
+
+test('Upstream PR #1287 HDR sliders & PR #2064 missing game DLL diagnostics integrate cleanly across all 12 locales', async () => {
+  // 1. HDR sliders sit between HDR10 and Absinth's preserved HDR UI brightness selector.
+  assert.deepEqual(hdrSliderFields, ['hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness'])
+  const hdrAt = graphicsTabFields.indexOf('hdr')
+  assert.ok(hdrAt >= 0)
+  assert.deepEqual(graphicsTabFields.slice(hdrAt + 1, hdrAt + 4), hdrSliderFields)
+  assert.equal(graphicsTabFields[hdrAt + 4], 'hdr_paper_white')
+
+  // 2. PC Setup requires all four title DLLs from PR #2064.
+  const pcsetup = read('../src-tauri/src/pcsetup.rs')
+  for (const dll of ['XboxBvhBuilder.dll', 'amd_fidelityfx_loader_xbox.dll', 'libHttpClient.GDK.dll', 'Bink2Scarlett.dll']) {
+    assert.ok(pcsetup.includes(`"${dll}"`), `pcsetup.rs missing ${dll}`)
+  }
+
+  // 3. All new HDR and missing-DLL strings exist in all 12 locales with exact {0} parity and zero VODKA leaks.
+  const plainKeys = [
+    'HDR peak brightness',
+    'HDR black level',
+    'HDR brightness',
+    'Set this to the peak brightness of your display.',
+    'Lower gives deeper blacks. Raise it if shadows lose detail.',
+    'Overall brightness of the picture in HDR.',
+    'Turn on HDR10 above to adjust this.',
+  ]
+  const argKeys = [
+    ['{0} nits', '1000'],
+    ['Missing game DLL {0} in your game folder (0xC0000409). Re-copy your game dump.', 'XboxBvhBuilder.dll'],
+  ]
+  for (const code of languages) {
+    await setLanguage(code, null)
+    for (const key of plainKeys) {
+      const translated = t(key)
+      assert.ok(translated.trim(), `${code}: ${key}`)
+      assert.notEqual(translated, key, `${code}: untranslated ${key}`)
+      assert.doesNotMatch(translated, /\bVODKA\b/, `${code}: ${key}`)
+    }
+    for (const [key, sample] of argKeys) {
+      const translated = t(key, sample)
+      assert.ok(translated.includes(sample), `${code}: missing placeholder in ${key}`)
+      assert.doesNotMatch(translated, /\{0\}/, `${code}: unresolved placeholder in ${key}`)
+      assert.doesNotMatch(translated, /\bVODKA\b/, `${code}: ${key}`)
+    }
+    const diag = backendText('Missing game DLL XboxBvhBuilder.dll in your game folder (0xC0000409). Re-copy your game dump.')
+    assert.ok(diag.includes('XboxBvhBuilder.dll') && diag.includes('0xC0000409'), `${code}: backendText`)
+    assert.doesNotMatch(diag, /\bVODKA\b/, `${code}: backendText`)
   }
   await setLanguage('en', null)
 })

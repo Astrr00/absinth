@@ -348,8 +348,8 @@ pub enum When {
 /// The page of the menu and the section of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
-    /// Fields whose effect was read in the title's code, and the layer's
-    /// own option.
+    /// Fields whose effect was read in the title's code or measured, and
+    /// the layer's own options.
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
@@ -496,6 +496,15 @@ const DENSITY_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
+/// Nits for the title's HDR peak brightness.
+const HDR_PEAKS: &[Choice] = numbers![
+    400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000,
+    2500, 3000, 4000,
+];
+/// The title's 0 to 100 HDR sliders, in steps of 5.
+const HDR_LEVELS: &[Choice] = numbers![
+    0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100,
+];
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -517,8 +526,10 @@ const fn untested(
 /// the one given at the launch alone. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
-/// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// resolutions, refresh rate, the window, triple buffering) and, of the
+/// HDR fields, whether HDR is on (the layer's `hdr` decides), the defaults
+/// the title's own menu starts from, and the filmic switch (no effect on
+/// the picture was measured).
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "resolution",
@@ -581,6 +592,40 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("the title queries HDR capability once at startup"),
         env: Some("LARP_HDR"),
+    },
+    // The title's HDR fields, in its graphics part beside gamma: the
+    // hdrPeakBrightness, hdrBlackLevels and hdrIntensity of its
+    // settings.xml. Written into a live block they change nothing; the
+    // title takes them at its settings manager's apply (upstream PR #1287).
+    Setting {
+        key: "hdr_peak_brightness",
+        page: Page::Picture,
+        label: "HDR peak brightness",
+        about: "Brightest highlights in HDR, in nits. Set it to your display's peak brightness. The game's default is 1000.",
+        target: field(0x484, Kind::U32),
+        choices: HDR_PEAKS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_black_level",
+        page: Page::Picture,
+        label: "HDR black level",
+        about: "How dark the shadows get in HDR. Lower gives deeper blacks. The game's default is 50.",
+        target: field(0x488, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_brightness",
+        page: Page::Picture,
+        label: "HDR brightness",
+        about: "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50.",
+        target: field(0x474, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "hdr_paper_white",
@@ -1270,6 +1315,29 @@ mod tests {
         }
         assert!(def.about.contains("Absinth overlays"));
         assert!(!def.about.contains("VODKA"));
+    }
+
+    #[test]
+    fn hdr_picture_settings_are_live_and_fit_the_menu() {
+        for (key, offset, first, last) in [
+            ("hdr_peak_brightness", 0x484, 400.0, 4000.0),
+            ("hdr_black_level", 0x488, 0.0, 100.0),
+            ("hdr_brightness", 0x474, 0.0, 100.0),
+        ] {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(def.page, Page::Picture, "{key}");
+            assert_eq!(def.when, When::Now, "{key}");
+            assert_eq!(def.target, field(offset, Kind::U32), "{key}");
+            assert!(def.target.in_block() && !def.at_launch() && !def.ini_only(), "{key}");
+            assert_eq!(def.env, None, "{key}");
+            assert_eq!(def.choices.first().map(|c| c.value), Some(first), "{key}");
+            assert_eq!(def.choices.last().map(|c| c.value), Some(last), "{key}");
+            assert!(def.choices.windows(2).all(|w| w[0].value < w[1].value), "{key}");
+            assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{key}: {}", def.about);
+        }
+        let hdr = SETTINGS.iter().position(|s| s.key == "hdr").unwrap();
+        let keys: Vec<_> = SETTINGS[hdr + 1..hdr + 5].iter().map(|s| s.key).collect();
+        assert_eq!(keys, ["hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white"]);
     }
 
     #[test]

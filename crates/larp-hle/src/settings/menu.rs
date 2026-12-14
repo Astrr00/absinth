@@ -2660,4 +2660,56 @@ mod tests {
         unregister_coop_menu();
         unregister_world_menu();
     }
+
+    #[test]
+    fn hdr_picture_rows_fit_menu_width_and_preserve_absinth_rows() {
+        let s = State {
+            path: std::path::PathBuf::new(),
+            file: file::File::parse(""),
+            opts: crate::settings::options(std::path::Path::new("settings.ini"), &file::File::parse("")),
+            perf_loc_wanted: None,
+            perf_loc_env: None,
+            menu: Menu::default(),
+            manager: None,
+            live: true,
+            applied: false,
+        };
+        let rows = setting_rows(&s, 0);
+        let keys: Vec<&str> = rows
+            .iter()
+            .map(|r| match r {
+                SettingRow::Opt(i) => s.opts[*i].def.key,
+                SettingRow::PerfOverlayLoc => "perf_overlay_loc",
+            })
+            .collect();
+        let hdr_pos = keys.iter().position(|&k| k == "hdr").expect("hdr row");
+        assert_eq!(
+            &keys[hdr_pos + 1..hdr_pos + 5],
+            ["hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white"]
+        );
+        // Existing Absinth Picture rows remain present.
+        for key in ["panel_scale", "panel_pos", "panel_opacity", "perf_overlay_loc"] {
+            assert!(keys.contains(&key), "missing Absinth Picture row {key}");
+        }
+        // Every HDR row label, edit value, and description fits COLUMNS = 76 cleanly.
+        for key in ["hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white"] {
+            let o = s.opts.iter().find(|o| o.def.key == key).expect(key);
+            assert!(
+                o.def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT),
+                "{key} label overflows: {}",
+                o.def.label
+            );
+            assert!(
+                wrap(o.def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS,
+                "{key} about exceeds {ABOUT_ROWS} rows"
+            );
+            for idx in 0..o.def.choices.len() {
+                let edit_text = format!("< {} >", o.text(Some(idx)));
+                assert!(
+                    edit_text.chars().count() < usize::from(WHEN_AT - VALUE_AT),
+                    "{key} value {edit_text:?} overflows value column"
+                );
+            }
+        }
+    }
 }

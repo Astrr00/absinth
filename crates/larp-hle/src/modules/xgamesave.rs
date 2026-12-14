@@ -1837,6 +1837,14 @@ mod photo_export_tests {
         let saved_blobs = read(&full_c, Some(vec![photos::PHOTO_BLOB_NAME.into()])).unwrap();
         assert_eq!(saved_blobs[0].1, full_blob);
 
+        let jpg_count = || {
+            fs::read_dir(&photos_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jpg"))
+                .count()
+        };
+
         // 2. Thumbnail container (flags & 0x800 != 0) -> skipped.
         let thumb_c = provider.container("GA801_1001");
         let thumb_blob = photos::make_test_photo_blob(
@@ -1851,7 +1859,7 @@ mod photo_export_tests {
             changes: vec![(photos::PHOTO_BLOB_NAME.into(), Some(thumb_blob))],
         };
         assert_eq!(thumb_update.submit(), S_OK);
-        assert_eq!(fs::read_dir(&photos_dir).unwrap().count(), 1);
+        assert_eq!(jpg_count(), 1);
 
         // 3. Regular save slot -> skipped.
         let save_c = provider.container("SARC0001");
@@ -1863,7 +1871,7 @@ mod photo_export_tests {
             changes: vec![(photos::PHOTO_BLOB_NAME.into(), Some(b"regular save".to_vec()))],
         };
         assert_eq!(save_update.submit(), S_OK);
-        assert_eq!(fs::read_dir(&photos_dir).unwrap().count(), 1);
+        assert_eq!(jpg_count(), 1);
 
         // 4. Unwritable/blocked Photos path MUST NOT fail XGameSave commit.
         let blocked = fixture.0.join("blocked_photos");

@@ -2364,6 +2364,82 @@ pub(crate) fn drawn() -> u64 {
     DRAW_COUNTERS.iter().map(|s| s.drawn.load(Ordering::Relaxed)).sum()
 }
 
+/// Lock-free tracker of how long every consecutive present has followed 500
+/// draws or more (the title's world; as `LARP_CAPTURE_WORLD` tells it from
+/// menus and loading screens). Stores `elapsed_ms + 1`, with `0` meaning not
+/// currently drawing the world.
+struct WorldTimer {
+    last_drawn: AtomicU64,
+    since_ms: AtomicU64,
+}
+
+impl WorldTimer {
+    const fn new() -> Self {
+        Self { last_drawn: AtomicU64::new(0), since_ms: AtomicU64::new(0) }
+    }
+
+    fn note_present(&self, drawn: u64, now_ms: impl FnOnce() -> u64) {
+        let frame = drawn.saturating_sub(self.last_drawn.swap(drawn, Ordering::Relaxed));
+        if frame >= 500 {
+            if self.since_ms.load(Ordering::Acquire) == 0 {
+                let start = now_ms().saturating_add(1);
+                let _ = self.since_ms.compare_exchange(0, start, Ordering::Release, Ordering::Relaxed);
+            }
+        } else if self.since_ms.load(Ordering::Acquire) != 0 {
+            self.since_ms.store(0, Ordering::Release);
+        }
+    }
+
+    fn drawn_for(&self, now_ms: impl FnOnce() -> u64) -> Option<std::time::Duration> {
+        let since = self.since_ms.load(Ordering::Acquire);
+        if since == 0 {
+            return None;
+        }
+        let now = now_ms().saturating_add(1);
+        Some(std::time::Duration::from_millis(now.saturating_sub(since)))
+    }
+}
+
+static WORLD_TIMER: WorldTimer = WorldTimer::new();
+
+fn world_clock_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let epoch = EPOCH.get_or_init(std::time::Instant::now);
+    u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX - 1)
+}
+
+/// At a present: `drawn`, the draws run on the host so far.
+pub(crate) fn presented(drawn: u64) {
+    WORLD_TIMER.note_present(drawn, world_clock_ms);
+}
+
+/// How long the title has drawn its world without a break (every present
+/// after 500 draws or more), if the last present did.
+pub fn world_drawn_for() -> Option<std::time::Duration> {
+    WORLD_TIMER.drawn_for(world_clock_ms)
+}
+
+#[test]
+fn world_timer_tracks_continuous_world_presents_and_resets_on_menus() {
+    let timer = WorldTimer::new();
+    assert_eq!(timer.drawn_for(|| 0), None);
+    // Loading/menu frame (< 500 draws) stays None.
+    timer.note_present(120, || 100);
+    assert_eq!(timer.drawn_for(|| 150), None);
+    // First world frame (>= 500 draws since last present) starts the timer.
+    timer.note_present(700, || 1000);
+    assert_eq!(timer.drawn_for(|| 1000), Some(std::time::Duration::from_millis(0)));
+    // Steady-state world frames keep the original start without resetting.
+    timer.note_present(1400, || 3500);
+    assert_eq!(timer.drawn_for(|| 3500), Some(std::time::Duration::from_millis(2500)));
+    // Dropping back below 500 draws clears the timer immediately.
+    timer.note_present(1500, || 4000);
+    assert_eq!(timer.drawn_for(|| 4000), None);
+    // Re-entering the world starts fresh at the new timestamp.
+    timer.note_present(2200, || 5000);
+    assert_eq!(timer.drawn_for(|| 7200), Some(std::time::Duration::from_millis(2200)));
+}
+
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]

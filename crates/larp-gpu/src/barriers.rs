@@ -231,6 +231,67 @@ pub(crate) struct Texture {
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
+// Adapted from mattebad/larp 2f595611 + 190a2c28 (issue 1816).
+
+/// Whether a title texture entry with `flags` that leaves the texture in
+/// host layout `after` hands shaders a texture they may read where they
+/// have not written it: a discard into unordered access (the only kind
+/// seen read so, #1816; a depth texture's unordered access is its twin's
+/// and COMMON here).
+fn discards_to_shaders(flags: u32, after: u32) -> bool {
+    flags & BARRIER_FLAG_DISCARD != 0 && after == LAYOUT_UNORDERED_ACCESS
+}
+
+/// Whether a texture barrier qualifies to be split around a zero-buffer
+/// copy: pooled single-subresource shoreline target, discard into
+/// unordered access, not a D3D12 split barrier, targeting subresource 0.
+fn should_zero_discard(shore_target: bool, flags: u32, after_layout: u32, sync: [u32; 2], sub: [u32; 6]) -> bool {
+    shore_target
+        && discards_to_shaders(flags, after_layout)
+        && !sync.contains(&SYNC_SPLIT)
+        && (sub == WHOLE || (sub[0] == 0 && (sub[1] == 0 || (sub[2] == 0 && sub[4] == 0))))
+}
+
+impl Texture {
+    /// Splits the barrier in two around a copy into the texture: this one
+    /// now ends where a copy writes it (a discard stays with it), the one
+    /// returned goes on from there to where this one ended.
+    fn around_copy(&mut self) -> Texture {
+        let behind = Texture {
+            sync: [SYNC_COPY, self.sync[1]],
+            access: [ACCESS_COPY_DEST, self.access[1]],
+            layout: [LAYOUT_COPY_DEST, self.layout[1]],
+            flags: 0,
+            ..*self
+        };
+        (self.sync[1], self.access[1], self.layout[1]) = (SYNC_COPY, ACCESS_COPY_DEST, LAYOUT_COPY_DEST);
+        behind
+    }
+}
+
+/// Whether the call names subresources of entry `at` again in a later
+/// entry: that one starts from where the title's entry ends, so the entry
+/// cannot be split around a copy. (An index and a range are taken to meet.)
+fn named_again(textures: &[Texture], at: usize) -> bool {
+    let a = textures[at].sub;
+    let meet = |b: [u32; 6]| match (a[1], b[1]) {
+        (0, 0) => a[0] == b[0] || a[0] == ALL_SUBRESOURCES || b[0] == ALL_SUBRESOURCES,
+        (0, _) | (_, 0) => true,
+        _ => (0..3).all(|i| a[2 * i] < b[2 * i] + b[2 * i + 1].max(1) && b[2 * i] < a[2 * i] + a[2 * i + 1].max(1)),
+    };
+    textures[at + 1..].iter().any(|t| t.resource == textures[at].resource && meet(t.sub))
+}
+
+/// Drops overlapping candidates from `zeroes` and splits each surviving
+/// entry in `textures` around a copy into `behind`.
+fn split_zeroes(textures: &mut [Texture], zeroes: &mut Vec<usize>, behind: &mut Vec<Texture>) {
+    zeroes.retain(|&at| !named_again(textures, at));
+    behind.clear();
+    for &at in zeroes.iter() {
+        behind.push(textures[at].around_copy());
+    }
+}
+
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
 /// queue's of these): a list whose entry takes a texture to one names it
@@ -674,6 +735,12 @@ pub(crate) struct Read {
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
     says: Vec<(usize, bool)>,
+    /// The places in `textures` of the entries that take a pooled shoreline
+    /// target into unordered access with a discard ([`should_zero_discard`]):
+    /// each is recorded in two halves around a copy of zeros (`behind`: the
+    /// second halves, kept between calls for its memory).
+    zeroes: Vec<usize>,
+    behind: Vec<Texture>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
     /// `copies`, its twin and the entry's subresource range. The twin is
@@ -710,6 +777,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
+    read.zeroes.clear();
     read.twins.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
@@ -1084,6 +1152,11 @@ impl Read {
             if let Some(into_twin) = copy {
                 self.twins.push((into_twin, at, twin, r.sub));
             }
+        }
+        // Only a single colour subresource. Never split a D3D12 split
+        // barrier, or a barrier not actually issued with DISCARD.
+        if should_zero_discard(self.copies[at].shore_target, r.flags, after.0, r.sync, r.sub) {
+            self.zeroes.push(self.textures.len());
         }
         self.textures.push(Texture {
             sync: [before.2, after.2],
@@ -1531,6 +1604,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.widen();
         read.host_access();
         dedup_globals(&mut read.kept);
+        // (An entry the call names again is recorded as the title's.)
+        let textures = &read.textures;
+        read.zeroes.retain(|&at| !named_again(textures, at));
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1562,13 +1638,22 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            if read.twins.is_empty() {
+            if read.twins.is_empty() && read.zeroes.is_empty() {
                 list.note_barriers(&read.kept, &read.textures);
             } else {
                 list.note_gpu_barrier_work();
             }
             list.bump_indirect_epoch();
+            // (Until here the entries stood as the title's: what the list
+            // was told above.)
+            split_zeroes(&mut read.textures, &mut read.zeroes, &mut read.behind);
             record(&list.list7, &read.kept, &read.textures);
+            if !read.zeroes.is_empty() {
+                for &at in &read.zeroes {
+                    list.zero(&read.copies[read.says[at].0]);
+                }
+                record(&list.list7, &[], &read.behind);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1581,6 +1666,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();
+        read.zeroes.clear();
+        read.behind.clear();
         read.twins.clear();
         read.orders_indirect
     })
@@ -2138,6 +2225,99 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_discard_into_unordered_access_is_given_zeros() {
+        assert!(discards_to_shaders(BARRIER_FLAG_DISCARD, LAYOUT_UNORDERED_ACCESS));
+        // Without the flag the texture keeps what it holds.
+        assert!(!discards_to_shaders(0, LAYOUT_UNORDERED_ACCESS));
+        assert!(!discards_to_shaders(BARRIER_FLAG_DISCARD, LAYOUT_RENDER_TARGET));
+        // (A depth texture's unordered access on the host.)
+        assert!(!discards_to_shaders(BARRIER_FLAG_DISCARD, LAYOUT_COMMON));
+    }
+
+    #[test]
+    fn a_discard_split_around_a_copy_ends_where_the_title_said() {
+        let title = Texture {
+            sync: [SYNC_NONE, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS],
+            resource: std::ptr::null_mut(),
+            sub: [2, 1, 0, 1, 0, 1],
+            flags: BARRIER_FLAG_DISCARD,
+        };
+        let mut first = title;
+        let behind = first.around_copy();
+        // The discard leaves UNDEFINED once; the zeros copied between the
+        // halves are not discarded by the second.
+        assert_eq!(
+            (first.layout, first.access, first.sync, first.flags),
+            ([LAYOUT_UNDEFINED, LAYOUT_COPY_DEST], [ACCESS_NO_ACCESS, ACCESS_COPY_DEST], [SYNC_NONE, SYNC_COPY], BARRIER_FLAG_DISCARD)
+        );
+        assert_eq!(
+            (behind.layout, behind.access, behind.sync, behind.flags),
+            (
+                [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS],
+                [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+                [SYNC_COPY, SYNC_COMPUTE_SHADING],
+                0
+            )
+        );
+        assert_eq!((first.sub, behind.sub), (title.sub, title.sub));
+    }
+
+    #[test]
+    fn an_entry_named_again_later_in_the_call_is_not_split() {
+        let entry = |resource: usize, sub| Texture {
+            sync: [0; 2],
+            access: [0; 2],
+            layout: [0; 2],
+            resource: resource as *mut core::ffi::c_void,
+            sub,
+            flags: 0,
+        };
+        let mip = |m| [m, 1, 0, 1, 0, 1];
+        // The mips of a chain, each named once.
+        assert!(!named_again(&[entry(1, mip(0)), entry(1, mip(1))], 0));
+        assert!(named_again(&[entry(1, mip(1)), entry(1, [0, 3, 0, 1, 0, 1])], 0));
+        assert!(named_again(&[entry(1, WHOLE), entry(1, mip(2))], 0));
+        assert!(named_again(&[entry(1, [3, 0, 0, 0, 0, 0]), entry(1, WHOLE)], 0));
+        assert!(!named_again(&[entry(1, [3, 0, 0, 0, 0, 0]), entry(1, [4, 0, 0, 0, 0, 0])], 0));
+        // Another texture, or an entry ahead of it, leaves it as it is.
+        assert!(!named_again(&[entry(1, WHOLE), entry(2, WHOLE)], 0));
+        assert!(!named_again(&[entry(1, WHOLE), entry(1, WHOLE)], 1));
+    }
+
+    #[test]
+    fn qualifying_shore_discards_split_while_splits_and_overlaps_stay_untouched() {
+        assert!(should_zero_discard(true, BARRIER_FLAG_DISCARD, LAYOUT_UNORDERED_ACCESS, [SYNC_NONE, SYNC_COMPUTE_SHADING], WHOLE));
+        assert!(should_zero_discard(true, BARRIER_FLAG_DISCARD, LAYOUT_UNORDERED_ACCESS, [SYNC_NONE, SYNC_COMPUTE_SHADING], [0, 0, 0, 0, 0, 0]));
+        assert!(should_zero_discard(true, BARRIER_FLAG_DISCARD, LAYOUT_UNORDERED_ACCESS, [SYNC_NONE, SYNC_COMPUTE_SHADING], [0, 1, 0, 1, 0, 1]));
+        assert!(!should_zero_discard(false, BARRIER_FLAG_DISCARD, LAYOUT_UNORDERED_ACCESS, [SYNC_NONE, SYNC_COMPUTE_SHADING], WHOLE));
+        assert!(!should_zero_discard(true, BARRIER_FLAG_DISCARD, LAYOUT_UNORDERED_ACCESS, [SYNC_SPLIT, SYNC_COMPUTE_SHADING], WHOLE));
+        assert!(!should_zero_discard(true, BARRIER_FLAG_DISCARD, LAYOUT_UNORDERED_ACCESS, [SYNC_NONE, SYNC_SPLIT], WHOLE));
+        assert!(!should_zero_discard(true, BARRIER_FLAG_DISCARD, LAYOUT_UNORDERED_ACCESS, [SYNC_NONE, SYNC_COMPUTE_SHADING], [1, 0, 0, 0, 0, 0]));
+
+        let mk = |res: usize, flags: u32| Texture {
+            sync: [SYNC_NONE, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS],
+            resource: res as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags,
+        };
+        let mut textures = vec![mk(1, BARRIER_FLAG_DISCARD), mk(2, BARRIER_FLAG_DISCARD), mk(1, 0)];
+        let mut zeroes = vec![0, 1];
+        let mut behind = Vec::new();
+        split_zeroes(&mut textures, &mut zeroes, &mut behind);
+        // Entry 0 overlaps entry 2 (same resource 1) so it stays unsplit; entry 1 splits around COPY_DEST.
+        assert_eq!(zeroes, [1]);
+        assert_eq!(textures[0].layout, [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS]);
+        assert_eq!(textures[1].layout, [LAYOUT_UNDEFINED, LAYOUT_COPY_DEST]);
+        assert_eq!(behind.len(), 1);
+        assert_eq!(behind[0].layout, [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS]);
+        assert_eq!(behind[0].flags, 0);
+    }
 
     #[test]
     fn only_discard_or_undefined_layout_invalidates_twin_contents_at_a_barrier() {

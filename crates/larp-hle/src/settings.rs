@@ -18,6 +18,10 @@
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
 //!
+//! The same way, once the world draws, the HDR black level is given one
+//! step off for a frame and then back, so the title's HDR picture takes its
+//! HDR settings at a start where it would not (`hdr_step`).
+//!
 //! An option the title takes only at its start (the output size) is given
 //! at the launch by its environment variable and is in neither the file nor
 //! the menu (`larp_game::settings::Setting::at_launch`).
@@ -27,7 +31,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{
@@ -139,7 +143,9 @@ impl Opt {
             }
             .to_owned(),
             Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
-            Some(i) if self.def.target == Target::HdrPaperWhite => format!("{} nits", self.def.choices[i].text),
+            Some(i) if self.def.target == Target::HdrPaperWhite || self.def.key == "hdr_peak_brightness" => {
+                format!("{} nits", self.def.choices[i].text)
+            }
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
             }
@@ -1659,6 +1665,7 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let step_given = HDR_STEP.is_given();
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
@@ -1671,6 +1678,7 @@ pub unsafe fn applying(block: *mut u8) {
                 if first
                     || o.title.is_none()
                     || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
+                        && !(step_given && o.def.key == "hdr_black_level")
                 {
                     o.title = Some(was);
                 }
@@ -1706,6 +1714,13 @@ pub unsafe fn applying(block: *mut u8) {
     }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
+    if let Some(to) = HDR_STEP.on_apply() {
+        // The apply of the step: our own black level, if set, would undo it.
+        if let Some(at) = black_level_at() {
+            // SAFETY: the caller's block, writable; a field of the table.
+            unsafe { write(block, at, Kind::U32, f64::from(to)) };
+        }
+    }
     if first {
         println!(
             "settings       the title's first settings apply: {}",
@@ -1937,6 +1952,10 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
+    if !HDR_STEP.is_done() {
+        // SAFETY: the caller's.
+        unsafe { hdr_step(manager) };
+    }
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -2032,6 +2051,221 @@ pub unsafe fn asking(manager: usize) {
         }
     );
     drop(copy);
+}
+
+/// Where the one-frame step of the title's HDR black level stands
+/// ([`hdr_step`]).
+struct HdrStep {
+    stage: AtomicU8,
+    /// The black level the step went from.
+    from: AtomicU32,
+}
+
+/// For the world to draw.
+const STEP_WAITING: u8 = 0;
+/// Given with the level one step off; [`applying`] keeps the step.
+const STEP_GIVEN: u8 = 1;
+/// Applied; the level goes back at the next frame.
+const STEP_BACK: u8 = 2;
+const STEP_DONE: u8 = 3;
+
+static HDR_STEP: HdrStep = HdrStep::new();
+
+#[derive(Clone, Copy)]
+struct HdrStepInput {
+    world_drawn: bool,
+    hdr_active: bool,
+    busy: bool,
+    any_queued: bool,
+    black_level_queued: bool,
+}
+
+impl HdrStep {
+    const fn new() -> Self {
+        Self {
+            stage: AtomicU8::new(STEP_WAITING),
+            from: AtomicU32::new(0),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.stage.load(Ordering::Acquire) == STEP_DONE
+    }
+
+    fn is_given(&self) -> bool {
+        self.stage.load(Ordering::Acquire) == STEP_GIVEN
+    }
+
+    fn cancel(&self) {
+        self.stage.store(STEP_DONE, Ordering::Release);
+    }
+
+    fn on_apply(&self) -> Option<u32> {
+        if self.stage.load(Ordering::Acquire) == STEP_GIVEN {
+            let to = stepped(self.from.load(Ordering::Relaxed));
+            self.stage.store(STEP_BACK, Ordering::Release);
+            Some(to)
+        } else {
+            None
+        }
+    }
+
+    /// Decides whether to issue the one-frame HDR black-level step or restore,
+    /// returning `(current_level, next_level, is_first_step)` when `set()`
+    /// should be called.
+    fn plan(
+        &self,
+        input: HdrStepInput,
+        read_level: impl FnOnce() -> u32,
+    ) -> Option<(u32, u32, bool)> {
+        let stage = self.stage.load(Ordering::Acquire);
+        if stage == STEP_DONE || (stage == STEP_WAITING && !input.world_drawn) {
+            return None;
+        }
+        if stage == STEP_WAITING && !input.hdr_active {
+            self.stage.store(STEP_DONE, Ordering::Release);
+            return None;
+        }
+        if input.busy {
+            return None;
+        }
+        match stage {
+            STEP_GIVEN => {
+                // Pending/restart flags cleared without an apply firing; cancel
+                // so a later unrelated apply cannot inject a stale stepped value.
+                self.stage.store(STEP_DONE, Ordering::Release);
+                tracing::debug!("settings: HDR startup step did not fire an apply; cancelling");
+                None
+            }
+            STEP_WAITING => {
+                if input.any_queued {
+                    return None;
+                }
+                let level = read_level();
+                let to = stepped(level);
+                self.from.store(level, Ordering::Relaxed);
+                self.stage.store(STEP_GIVEN, Ordering::Release);
+                Some((level, to, true))
+            }
+            STEP_BACK => {
+                self.stage.store(STEP_DONE, Ordering::Release);
+                if input.black_level_queued {
+                    // A live F10 edit to `hdr_black_level` is queued right behind us;
+                    // yield to it rather than restoring the previous value.
+                    return None;
+                }
+                let level = read_level();
+                let from = self.from.load(Ordering::Relaxed);
+                if level != stepped(from) {
+                    // The title's block was already changed away from our stepped value
+                    // (e.g. a live edit in the game's own menu); preserve the new value.
+                    return None;
+                }
+                Some((level, from, false))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// At some starts the title's HDR picture does not follow its HDR
+/// settings until one of them changes, in its menu or ours (upstream PR #1287).
+/// Once the world has drawn continuously for two seconds, the black level goes
+/// one step off for a frame and back, kept off at the apply ([`applying`]).
+///
+/// # Safety
+/// As [`asking`].
+unsafe fn hdr_step(manager: usize) {
+    let stage = HDR_STEP.stage.load(Ordering::Acquire);
+    if stage == STEP_DONE || (stage == STEP_WAITING && !world_drawn()) {
+        return;
+    }
+    let Some(at) = black_level_at() else {
+        HDR_STEP.cancel();
+        return;
+    };
+    let hdr_active = larp_gpu::hdr::hdr_active();
+    if stage == STEP_WAITING && !hdr_active {
+        HDR_STEP.cancel();
+        return;
+    }
+    let (m, black_level_queued) = {
+        let guard = state();
+        let Some(s) = guard.as_ref() else { return };
+        let Some(m) = s.manager else { return };
+        let queued = s
+            .opts
+            .iter()
+            .any(|o| o.def.key == "hdr_black_level" && o.queued.is_some());
+        (m, queued)
+    };
+    // SAFETY: the manager's flag bytes (the caller; offsets of the table).
+    let busy = unsafe {
+        ((manager + m.pending_flag_at) as *const u8).read() != 0
+            || ((manager + m.restart_flag_at) as *const u8).read() != 0
+    };
+    let input = HdrStepInput {
+        world_drawn: true,
+        hdr_active,
+        busy,
+        any_queued: QUEUED.load(Ordering::Acquire),
+        black_level_queued,
+    };
+    let Some((level, to, first_step)) = HDR_STEP.plan(input, || {
+        // SAFETY: the manager's current block, BLOCK_SIZE bytes, as in `asking`.
+        unsafe { read((manager + m.current_at) as *const u8, at, Kind::U32) as u32 }
+    }) else {
+        return;
+    };
+    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    let block = copy.as_mut_ptr().cast::<u8>();
+    // SAFETY: the manager's current block, BLOCK_SIZE bytes, as in `asking`.
+    unsafe {
+        std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE);
+        write(block, at, Kind::U32, f64::from(to));
+    }
+    // SAFETY: as in `asking`.
+    let changed = unsafe {
+        let vtable = *(manager as *const usize);
+        let set: extern "system" fn(usize, usize) -> u8 =
+            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
+        set(manager, block as usize)
+    };
+    if changed & 1 == 0 {
+        // Nothing pending, so no apply comes.
+        HDR_STEP.cancel();
+    }
+    println!(
+        "settings       the title's HDR picture: black level {level} -> {to} {}{}",
+        if first_step {
+            "for a frame, so the picture takes its HDR settings"
+        } else {
+            "(back)"
+        },
+        if changed & 1 != 0 { "" } else { "; it took no change" }
+    );
+    drop(copy);
+}
+
+/// The black level one step off, within 0 to 100.
+fn stepped(level: u32) -> u32 {
+    if level < 100 { level + 1 } else { level - 1 }
+}
+
+/// Where the title's settings block holds its HDR black level.
+fn black_level_at() -> Option<usize> {
+    SETTINGS
+        .iter()
+        .find(|s| s.key == "hdr_black_level")
+        .and_then(|s| match s.target {
+            Target::Field { at, .. } => Some(at),
+            _ => None,
+        })
+}
+
+/// Whether the title has drawn its world for two seconds without a break.
+fn world_drawn() -> bool {
+    larp_gpu::world_drawn_for().is_some_and(|t| t >= std::time::Duration::from_secs(2))
 }
 
 /// The calling thread, for the log.
@@ -3060,5 +3294,87 @@ mod tests {
         }
 
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn hdr_picture_settings_display_and_save_cleanly() {
+        assert_eq!(black_level_at(), Some(0x488));
+        let defaults = file::default_text();
+        for (key, sample, display) in [
+            ("hdr_peak_brightness", "1000", "1000 nits"),
+            ("hdr_black_level", "50", "50"),
+            ("hdr_brightness", "50", "50"),
+            ("hdr_paper_white", "203", "203 nits"),
+        ] {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert!(defaults.contains(&format!("{key} = default\n")), "{key}");
+            let pick = parse(def, sample).expect(key);
+            assert_eq!(pick_save_text(def, pick), sample, "{key}");
+            let opt = Opt { def, wanted: pick, running: pick, queued: None, title: None, env: None };
+            assert_eq!(opt.text(pick), display, "{key}");
+        }
+    }
+
+    #[test]
+    fn hdr_step_cycles_safely_and_guards_stale_apply_and_live_edits() {
+        let ready = HdrStepInput {
+            world_drawn: true,
+            hdr_active: true,
+            busy: false,
+            any_queued: false,
+            black_level_queued: false,
+        };
+
+        // 1. Normal cycle for 50 -> 51 -> 50 and upper-bound 100 -> 99 -> 100.
+        for (start, mid) in [(50, 51), (0, 1), (100, 99)] {
+            let step = HdrStep::new();
+            assert_eq!(step.plan(HdrStepInput { world_drawn: false, ..ready }, || start), None);
+            assert!(!step.is_done());
+            assert_eq!(step.plan(HdrStepInput { busy: true, ..ready }, || start), None);
+            assert_eq!(step.plan(HdrStepInput { any_queued: true, ..ready }, || start), None);
+            assert_eq!(step.plan(ready, || start), Some((start, mid, true)));
+            assert!(step.is_given());
+            // While busy, a repeated poll keeps waiting for the apply.
+            assert_eq!(step.plan(HdrStepInput { busy: true, ..ready }, || start), None);
+            assert!(step.is_given());
+            // Apply sees STEP_GIVEN, returns stepped value, advances to STEP_BACK.
+            assert_eq!(step.on_apply(), Some(mid));
+            assert!(!step.is_given());
+            assert_eq!(step.on_apply(), None);
+            // Next frame restores `start` and finishes.
+            assert_eq!(step.plan(ready, || mid), Some((mid, start, false)));
+            assert!(step.is_done());
+            assert_eq!(step.plan(ready, || start), None);
+        }
+
+        // 2. SDR run completes immediately without touching the manager.
+        let sdr = HdrStep::new();
+        assert_eq!(sdr.plan(HdrStepInput { hdr_active: false, ..ready }, || 50), None);
+        assert!(sdr.is_done());
+
+        // 3. STEP_GIVEN with !busy (apply never fired) cancels cleanly instead of sticking forever.
+        let stuck = HdrStep::new();
+        assert_eq!(stuck.plan(ready, || 50), Some((50, 51, true)));
+        assert!(stuck.is_given());
+        assert_eq!(stuck.plan(ready, || 50), None);
+        assert!(stuck.is_done());
+        assert_eq!(stuck.on_apply(), None);
+
+        // 4. Live edit in the title's own menu before STEP_BACK is preserved.
+        let title_edit = HdrStep::new();
+        assert_eq!(title_edit.plan(ready, || 50), Some((50, 51, true)));
+        assert_eq!(title_edit.on_apply(), Some(51));
+        assert_eq!(title_edit.plan(ready, || 35), None);
+        assert!(title_edit.is_done());
+
+        // 5. Live F10 edit to hdr_black_level before STEP_BACK yields to QUEUED.
+        let f10_edit = HdrStep::new();
+        assert_eq!(f10_edit.plan(ready, || 50), Some((50, 51, true)));
+        assert_eq!(f10_edit.on_apply(), Some(51));
+        assert_eq!(
+            f10_edit.plan(HdrStepInput { any_queued: true, black_level_queued: true, ..ready }, || 51),
+            None
+        );
+        assert!(f10_edit.is_done());
     }
 }

@@ -105,7 +105,9 @@ impl Title {
                 .find(|(p, _)| p == path)
                 .map(|(_, text)| text.as_str())
         };
-        let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
+        let id = get("Game/TitleId")
+            .filter(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|v| u32::from_str_radix(v, 16).ok());
         let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
         Title {
             id: id.unwrap_or(0),
@@ -260,5 +262,15 @@ mod tests {
         };
         assert_eq!(title.saves(), PathBuf::from(r"C:\data\7952987A\saves"));
         assert_eq!(title.photos_dir(), PathBuf::from(r"C:\data\7952987A\Photos"));
+    }
+
+    #[test]
+    fn title_id_is_plain_hex() {
+        let id = |text: &str| Title::from_manifest(&format!("<Game><TitleId>{text}</TitleId></Game>")).id;
+        assert_eq!(id("4D5307E6"), 0x4D5307E6);
+        assert_eq!(id("1f"), 0x1F);
+        // from_str_radix accepts a leading sign; a title id has none.
+        assert_eq!(id("+1F"), 0);
+        assert_eq!(id("+"), 0);
     }
 }

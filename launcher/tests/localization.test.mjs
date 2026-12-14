@@ -7,7 +7,7 @@ import ts from 'typescript'
 import {
   launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, postfxFields, upscalingTabFields,
   friendlyDescriptions, allowsNative, renderDimensions, parseUpscalerPercent, segmentedTitleControls,
-  isBinarySwitchDef, titleSwitchOff,
+  isBinarySwitchDef, titleSwitchOff, fovSlider, hdrSliderFields,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions,
   autoPadLayoutControl, pathsReady,
 } from '../src/controls.ts'
@@ -143,7 +143,7 @@ test('Graphics exposes only supported anisotropy levels and keeps texture mip bi
   const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const config = { launch: { anisotropy: 'default', mipBias: -0.5 } }
   const state = {
-    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, getLanguage,
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, hdrSliderFields, getLanguage,
     t, esc, tx: (...args) => esc(t(...args)), icons: {},
     HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
     setLaunchOptionValue(key, value) { config.launch[key] = value },
@@ -172,18 +172,26 @@ test('HDR UI brightness has its own localized selector with Auto (150) and expli
   const choices = ['80', '100', '120', '150', '180', '203', '250', '300', '350', '400', '450', '500']
   const def = { key, label, description, choices, defaultDetail: '150', launchOnly: false, advanced: false }
   assert.equal(graphicsTabFields.filter(k => k === key).length, 1)
-  assert.equal(graphicsTabFields[graphicsTabFields.indexOf('hdr') + 1], key)
+  const hdrIdx = graphicsTabFields.indexOf('hdr')
+  assert.deepEqual(graphicsTabFields.slice(hdrIdx + 1, hdrIdx + 1 + hdrSliderFields.length), hdrSliderFields)
+  assert.equal(graphicsTabFields[hdrIdx + 1 + hdrSliderFields.length], key)
   const settings = read('../../crates/larp-game/src/settings.rs')
   for (const text of [key, label, description]) assert.ok(settings.includes(JSON.stringify(text)), text)
 
   const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
-  const names = ['renderTitleSettingRow', 'getFieldDimState', 'displayChoice', 'isTitleModified', 'settingValue', 'formatChoiceLabel']
+  const names = ['renderTitleSettingRow', 'getFieldDimState', 'displayChoice', 'isTitleModified', 'settingValue', 'formatChoiceLabel', 'formatSliderReadout']
   const declarations = main.statements.filter(node =>
     (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => d.name.getText() === 'TITLE_CASE')) ||
     (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)))
   const state = {
     config: { launch: {} }, values: { hdr: 'off' }, pendingSettingWrites: {}, isNvidiaGpu: () => false,
-    friendlyDescriptions, segmentedTitleControls, titleSwitchOff, isBinarySwitchDef, icons: {},
+    friendlyDescriptions, segmentedTitleControls, titleSwitchOff, isBinarySwitchDef, hdrSliderFields, fovSlider,
+    definitions: new Map([
+      ['hdr_peak_brightness', { key: 'hdr_peak_brightness', label: 'HDR peak brightness', description: '', choices: ['400', '1000', '4000'], launchOnly: false, advanced: false }],
+      ['hdr_black_level', { key: 'hdr_black_level', label: 'HDR black level', description: '', choices: ['0', '50', '100'], launchOnly: false, advanced: false }],
+      ['hdr_brightness', { key: 'hdr_brightness', label: 'HDR brightness', description: '', choices: ['0', '50', '100'], launchOnly: false, advanced: false }],
+    ]),
+    icons: {},
     t, esc, tx: (...args) => esc(t(...args)),
   }
   runInNewContext(ts.transpileModule(declarations.map(node => node.getText()).join('\n'), {
@@ -206,6 +214,20 @@ test('HDR UI brightness has its own localized selector with Auto (150) and expli
       assert.deepEqual(options.filter(option => option[2]).map(option => option[1]), [selected], code)
       assert.equal(state.values.hdr, 'off')
     }
+    // PR #1287 HDR calibration sliders dim when HDR10 is off and enable with localized units when on.
+    const peakDef = state.definitions.get('hdr_peak_brightness')
+    state.values.hdr = 'off'
+    state.values.hdr_peak_brightness = '1000'
+    const dimmed = state.renderTitleSettingRow(peakDef)
+    assert.ok(dimmed.includes('is-dimmed'), code)
+    assert.ok(dimmed.includes(esc(t('Turn on HDR10 above to adjust this.'))), code)
+    assert.match(dimmed, /<input type="range"[^>]*data-slider="hdr_peak_brightness"[^>]* disabled>/, code)
+    state.values.hdr = 'on'
+    const active = state.renderTitleSettingRow(peakDef)
+    assert.ok(!active.includes('is-dimmed'), code)
+    assert.ok(active.includes(esc(t('Set this to the peak brightness of your display.'))), code)
+    assert.ok(active.includes(esc(t('{0} nits', '1000'))), code)
+    state.values.hdr = 'off'
   }
 })
 
@@ -225,7 +247,7 @@ test('PlayStation input uses one localized select and preserves effects while SD
   const sdl = { id: 'sdl', missing: [], mismatched: [] }
   let notice
   const state = {
-    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields,
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields, hdrSliderFields,
     optionRangeSaveTimer: undefined, window: { clearTimeout() {} },
     getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, renderSwitch,
     HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
@@ -295,6 +317,7 @@ test('Graphics post-FX includes lens flares and Upscaling exposes opt-in DLSS-G 
   const values = { frame_generation: 'default', frame_generator: 'default', upscaler: 'dlss' }
   const state = {
     config: { launch: { autoMipBias: false, dsInput: 'auto' } },
+    hdrSliderFields,
     t, isNvidiaGpu: () => nvidia, settingValue: k => values[k] ?? 'default',
   }
   runInNewContext(ts.transpileModule(fn.getText(), {
@@ -491,7 +514,7 @@ test('auto-soft keeps the manual launcher bias visible and inactive without chan
   const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const config = { launch: { autoMipBias: false, mipBias: -0.5 } }
   const state = {
-    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, getLanguage, renderSwitch,
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, hdrSliderFields, getLanguage, renderSwitch,
     t, esc, tx: (...args) => esc(t(...args)), icons: {},
     HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
     setLaunchOptionValue(key, value) { config.launch[key] = value },
@@ -1101,6 +1124,11 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
     const translated = backendText(trap)
     assert.notEqual(translated, trap, code)
     assert.ok(translated.includes('libHttpClient.GDK.dll!HCInitialize') && translated.includes('0xC0000409'), code)
+    const missingDll = 'Missing game DLL XboxBvhBuilder.dll in your game folder (0xC0000409). Re-copy your game dump.'
+    const translatedDll = backendText(missingDll)
+    assert.notEqual(translatedDll, missingDll, code)
+    assert.ok(translatedDll.includes('XboxBvhBuilder.dll') && translatedDll.includes('0xC0000409'), code)
+    assert.doesNotMatch(translatedDll, /\bVODKA\b/, code)
     for (const reason of ['Certificate verification failed.', 'DNS lookup failed.', 'Connection timed out.',
       'Network request failed.', 'Connection failed.', 'HTTP error 503.']) {
       const message = backendText('Could not download SDL3 3.4.20. ' + reason)

@@ -985,6 +985,19 @@ fn trapped_import(line: &str) -> Option<&str> {
     .then_some(import)
 }
 
+/// Startup line logged by `apps/larp/src/run.rs` when an imported title DLL is
+/// absent from the game folder (PR #2064).
+fn missing_title_dll(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("missing dll")?;
+    let rest = rest.strip_prefix(|c: char| c.is_ascii_whitespace())?.trim_start();
+    let (dll, tail) = rest.split_once(" is not in ")?;
+    (!dll.is_empty()
+        && dll.len() <= 128
+        && dll.bytes().all(|b| b.is_ascii_graphic())
+        && tail.ends_with(": copy your game dump again"))
+    .then_some(dll)
+}
+
 // prepare-shaders can return success without doing useful work. PROGRESS
 // includes skips, and Fast and policy exclusions can legitimately make no
 // pipelines. Correlate the final stdout report with explicit stderr diagnostics
@@ -1115,12 +1128,21 @@ struct Diagnostics {
     nvidia_access: Option<Instant>,
     nvidia_breakpoint: Option<Instant>,
     archive_fault: Option<(Instant, &'static str)>,
+    missing_dlls: Vec<String>,
 }
 
 impl Diagnostics {
     fn observe(&mut self, kind: Kind, line: &Line, lower: &str) {
         if kind == Kind::Shaders {
             self.preparation.observe(line);
+        }
+        if kind == Kind::Play
+            && line.source == "stdout"
+            && let Some(dll) = missing_title_dll(&line.text)
+            && self.missing_dlls.len() < 16
+            && !self.missing_dlls.iter().any(|seen| seen.eq_ignore_ascii_case(dll))
+        {
+            self.missing_dlls.push(dll.to_owned());
         }
         if let Some(at) = lower.find("panicked at ") {
             self.panic = Some(line.text[at..].trim().to_owned());
@@ -1273,6 +1295,26 @@ impl Diagnostics {
         let lower = tail.to_ascii_lowercase();
         (!commit_failure(&lower) && !lower.contains("llvm error: out of memory"))
             .then_some("An access violation in the NVIDIA driver (nvwgf2umx.dll, 0xC0000005) preceded the game breakpoint (0x80000003). Include launcher.log in your report.")
+    }
+
+    fn missing_dll_hint(&self, kind: Kind, code: Option<i32>, tail: &str) -> Option<String> {
+        if kind != Kind::Play
+            || code.map(|c| c as u32) != Some(0xC000_0409)
+            || self.panic.is_some()
+            || self.missing_dlls.is_empty()
+        {
+            return None;
+        }
+        let import = loader_failure_header(tail).and_then(trapped_import)?;
+        let (dll, _) = import.split_once('!')?;
+        self.missing_dlls
+            .iter()
+            .find(|seen| seen.eq_ignore_ascii_case(dll))
+            .map(|matched| {
+                format!(
+                    "Missing game DLL {matched} in your game folder (0xC0000409). Re-copy your game dump."
+                )
+            })
     }
 
     fn observe_storage(&mut self, trace: &str) {
@@ -1853,6 +1895,9 @@ fn diagnose_exit(
     if let Some(hint) = diagnostics.nvidia_breakpoint_hint(kind, code, &tail) {
         return (hint.to_owned(), None);
     }
+    if let Some(hint) = diagnostics.missing_dll_hint(kind, code, &tail) {
+        return (hint, None);
+    }
     // Keep the original diagnosis in launcher.log even when the UI offers recovery.
     let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
     (message, diagnostics.startup_error(kind, code, &tail))
@@ -2142,6 +2187,41 @@ mod tests {
 
     fn diagnostics(stderr: &[&str]) -> Diagnostics {
         diagnostics_for(Kind::Play, stderr)
+    }
+
+    #[test]
+    fn missing_title_dll_lines_correlate_with_matching_import_traps() {
+        assert_eq!(
+            missing_title_dll(
+                "missing dll    XboxBvhBuilder.dll is not in F:\\Games\\Title: copy your game dump again"
+            ),
+            Some("XboxBvhBuilder.dll")
+        );
+        assert_eq!(missing_title_dll("title dll      XboxBvhBuilder.dll at 0x1000"), None);
+        assert_eq!(missing_title_dll("missing dll    bad name is not in F:\\Games: copy your game dump again"), None);
+
+        let mut d = Diagnostics::default();
+        let stdout_line = Line {
+            source: "stdout",
+            text: "missing dll    XboxBvhBuilder.dll is not in F:\\Games\\Title: copy your game dump again".into(),
+        };
+        d.observe(Kind::Play, &stdout_line, &stdout_line.text.to_ascii_lowercase());
+        let trap_line = Line {
+            source: "stderr",
+            text: "larp: unimplemented import xboxbvhbuilder.dll!??0XboxBvhBuilder@@QEAA@XZ called".into(),
+        };
+        d.observe(Kind::Play, &trap_line, &trap_line.text.to_ascii_lowercase());
+        let tail = d.fault.join("\n");
+        let fastfail = Some(0xC000_0409_u32 as i32);
+        assert_eq!(
+            d.missing_dll_hint(Kind::Play, fastfail, &tail).as_deref(),
+            Some("Missing game DLL XboxBvhBuilder.dll in your game folder (0xC0000409). Re-copy your game dump.")
+        );
+        assert_eq!(d.missing_dll_hint(Kind::Shaders, fastfail, &tail), None);
+        assert_eq!(
+            d.missing_dll_hint(Kind::Play, fastfail, "larp: unimplemented import KERNEL32.dll!Missing called"),
+            None
+        );
     }
 
     fn recovery(kind: Kind, code: i32, stderr: &[&str]) -> Option<StartupError> {
